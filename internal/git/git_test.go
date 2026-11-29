@@ -1,0 +1,214 @@
+package git
+
+import (
+	"archive/tar"
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// newRepo makes a repo with one commit of the given files (path → content; a "->" prefix makes a symlink).
+func newRepo(t *testing.T, files map[string]string, exec755 ...string) (*Repo, string) {
+	t.Helper()
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q", "-b", "main")
+	mustGit(t, dir, "config", "user.email", "t@example.com")
+	mustGit(t, dir, "config", "user.name", "t")
+	mustGit(t, dir, "config", "commit.gpgsign", "false")
+	for p, c := range files {
+		full := filepath.Join(dir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if target, ok := strings.CutPrefix(c, "->"); ok {
+			if err := os.Symlink(target, full); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.WriteFile(full, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range exec755 {
+		if err := os.Chmod(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(t, dir, "add", "-A")
+	mustGit(t, dir, "commit", "-q", "-m", "init")
+	r, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := r.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, head
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = cleanEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+type tarFile struct {
+	mode     int64
+	typ      byte
+	content  string
+	linkname string
+}
+
+func readTar(t *testing.T, data []byte) map[string]tarFile {
+	t.Helper()
+	files := map[string]tarFile{}
+	tr := tar.NewReader(bytes.NewReader(data))
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return files
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(tr)
+		files[h.Name] = tarFile{mode: h.Mode, typ: h.Typeflag, content: string(b), linkname: h.Linkname}
+	}
+}
+
+func TestWriteTreeTarIsExactlyTheTree(t *testing.T) {
+	r, head := newRepo(t, map[string]string{
+		".gitattributes":      "tests/** export-ignore\nversion.txt export-subst\n",
+		"tests/a_test.js":     "test\n",
+		"version.txt":         "$Format:%H$\n",
+		"bin/run.sh":          "#!/bin/sh\n",
+		"link":                "->version.txt",
+		"dir with space/ü.md": "unicode\n",
+	}, "bin/run.sh")
+	var buf bytes.Buffer
+	if err := r.WriteTreeTar(head, &buf); err != nil {
+		t.Fatal(err)
+	}
+	files := readTar(t, buf.Bytes())
+	if f, ok := files["tests/a_test.js"]; !ok || f.content != "test\n" {
+		t.Errorf("export-ignore file missing or wrong: %+v", f)
+	}
+	if got := files["version.txt"].content; got != "$Format:%H$\n" {
+		t.Errorf("export-subst applied: %q", got)
+	}
+	if got := files["bin/run.sh"].mode; got != 0o755 {
+		t.Errorf("executable mode = %o", got)
+	}
+	if got := files[".gitattributes"].mode; got != 0o644 {
+		t.Errorf("regular mode = %o", got)
+	}
+	if f := files["link"]; f.typ != tar.TypeSymlink || f.linkname != "version.txt" {
+		t.Errorf("symlink = %+v", f)
+	}
+	if got := files["dir with space/ü.md"].content; got != "unicode\n" {
+		t.Errorf("unicode path content = %q", got)
+	}
+	if f, ok := files["dir with space/"]; !ok || f.typ != tar.TypeDir {
+		t.Error("parent directory entry missing")
+	}
+
+	var again bytes.Buffer
+	if err := r.WriteTreeTar(head, &again); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), again.Bytes()) {
+		t.Error("same tree gave different tar bytes")
+	}
+}
+
+func TestWriteTreeTarRefusesSubmodules(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"a": "a"})
+	sub, _ := newRepo(t, map[string]string{"b": "b"})
+	mustGit(t, r.Dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.Dir, "sub")
+	mustGit(t, r.Dir, "commit", "-q", "-m", "sub")
+	head, _ := r.Head()
+	err := r.WriteTreeTar(head, io.Discard)
+	if !errors.Is(err, ErrSubmodule) {
+		t.Fatalf("err = %v, want ErrSubmodule", err)
+	}
+}
+
+func TestOpenFromLinkedWorktreeFindsCommonDir(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"a": "a"})
+	wt := filepath.Join(t.TempDir(), "wt")
+	mustGit(t, r.Dir, "worktree", "add", "-q", wt)
+	w, err := Open(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.CommonDir != r.CommonDir {
+		t.Errorf("CommonDir = %s, want %s", w.CommonDir, r.CommonDir)
+	}
+	if w.GitDir == r.GitDir {
+		t.Error("linked worktree should have its own GitDir")
+	}
+	wantDir, _ := filepath.EvalSymlinks(wt)
+	if gotDir, _ := filepath.EvalSymlinks(w.Dir); gotDir != wantDir {
+		t.Errorf("Dir = %s, want %s", gotDir, wantDir)
+	}
+}
+
+func TestOpenIgnoresInheritedGitDir(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"a": "a"})
+	other, _ := newRepo(t, map[string]string{"b": "b"})
+	t.Setenv("GIT_DIR", other.GitDir)
+	t.Setenv("GIT_WORK_TREE", other.Dir)
+	got, err := Open(r.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CommonDir != r.CommonDir {
+		t.Errorf("CommonDir = %s, want %s (GIT_DIR leaked)", got.CommonDir, r.CommonDir)
+	}
+}
+
+func TestDirty(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"a": "a"})
+	if n, err := r.Dirty(); err != nil || n != 0 {
+		t.Fatalf("clean repo: %d, %v", n, err)
+	}
+	os.WriteFile(filepath.Join(r.Dir, "a"), []byte("changed"), 0o644)
+	os.WriteFile(filepath.Join(r.Dir, "new"), []byte("x"), 0o644)
+	if n, _ := r.Dirty(); n != 2 {
+		t.Errorf("dirty = %d, want 2", n)
+	}
+}
+
+func TestParseGitHubURL(t *testing.T) {
+	for url, want := range map[string]string{
+		"git@github.com:koficodedat/duly.git":       "koficodedat/duly",
+		"https://github.com/koficodedat/duly":       "koficodedat/duly",
+		"https://github.com/koficodedat/duly.git":   "koficodedat/duly",
+		"https://x-access-token@github.com/o/r.git": "o/r",
+		"ssh://git@github.com/o/my.repo.git":        "o/my.repo",
+		"https://gitlab.com/o/r.git":                "",
+		"git@github.com.evil.com:o/r.git":           "",
+		"https://github.com/o/r/extra":              "",
+	} {
+		o, n, ok := ParseGitHubURL(url)
+		got := ""
+		if ok {
+			got = o + "/" + n
+		}
+		if got != want {
+			t.Errorf("ParseGitHubURL(%q) = %q, want %q", url, got, want)
+		}
+	}
+}
