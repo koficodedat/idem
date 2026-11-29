@@ -2,7 +2,7 @@
 
 > Same commit, same result, on any machine.
 
-Status: **draft for review, revision 4** (after two CodeRabbit reviews and two independent review passes; see
+Status: **draft for review, revision 5** (after three CodeRabbit reviews and two independent review passes; see
 §14). Decisions referenced as D-n are in the Trigger decisions log (to be copied into this repo as
 `docs/decisions.md`). Anything marked **Proposed** is a choice this document makes that has not been confirmed
 yet; comment on it.
@@ -234,8 +234,11 @@ The cache is still writable state shared between runs of different branches; `id
 
 **Install time (Proposed, decided by measurement).** Every container run installs into a fresh workspace, and
 on reuse install runs again for audit. If that makes pushes much slower than today, the fallback is a
-`node_modules` volume keyed by (platform digest, lockfile hash), filled once by a normal install and mounted into
-later runs. The measurement spike in the implementation plan comes first.
+`node_modules` volume filled once by a normal install and mounted into later runs. Its key must cover every
+tracked file the install can read, not just the lockfile: platform digest + the lockfile, every `package.json`,
+`pnpm-workspace.yaml`, `.npmrc`, `patches/`, and any file a lifecycle script names. Later runs get a private copy
+(never the shared volume), so one run's writes can't reach the next. The measurement spike in the implementation
+plan comes first; if the plain install is fast enough, none of this is built.
 
 ### 4.4 Environment and network
 
@@ -326,7 +329,8 @@ Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error, 3 refused
 commit). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
 Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
 format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
-installable with `go install github.com/koficodedat/idem/cmd/idem@v0.1.x`.
+installable with `go install github.com/koficodedat/idem/cmd/idem@v0.1` (latest v0.1.z) or an exact
+`@v0.1.0`.
 
 **Server-made commits.** "Update branch" on GitHub and Dependabot rebases create commits without a push from
 this machine, so no hook runs and `ci` waits for a status. The flow is: `git fetch`, check the branch out,
@@ -486,8 +490,9 @@ change, in layers:
 1. **Ruleset requires the `idem` status context itself**, next to `ci`. Posting a commit status needs write
    access, so fork PRs and outside contributors can't satisfy it; deleting the verify step no longer helps them.
 2. **Ruleset + CODEOWNERS:** changes under `.github/workflows/`, `.github/CODEOWNERS` itself, `.idem/` and
-   `.idem.yml` require a code-owner review (CODEOWNERS must own itself, or a writer could first remove the rule). This also guards the image (§8): a PR's image workflow could push a bad image under some future
-   inputs hash.
+   `.idem.yml` require a code-owner review (CODEOWNERS must own itself, or a writer could first remove the rule). This controls
+   **merging** only: it doesn't stop a PR's own edited workflow from publishing an image. Image publishing has
+   its own rules (§8).
 3. Residual: a collaborator with write access who is not trusted could both post an `idem` status and edit
    `ci.yml`; layer 2 catches the edit. The ruleset accepts an `idem` status from any source with write access,
    including any installed GitHub App with `statuses: write`; only the verify step checks *who* posted it. On a solo repo (addo, duly, puhls today) every writer is trusted, so this
@@ -505,17 +510,23 @@ change, in layers:
 (the Dockerfile, `.nvmrc`), `package.json` fields (`packageManager`), and package versions resolved from the
 lockfile (`@playwright/test`). `idem image inputs` hashes them (canonical: sorted entries of name + content or
 value); the workflow runs that same command, so there is one implementation. The workflow builds
-`linux/amd64,linux/arm64` with buildx only when no image tagged `inputs-<hash>` exists in
-`ghcr.io/<owner>/<repo>-ci`. Ordinary dependency bumps don't rebuild. `.idem.yml` stores the hash it was bumped
+`linux/amd64,linux/arm64` with buildx. Ordinary dependency bumps don't rebuild.
+
+**Tags and trust.** Only runs on the default branch (which use the default branch's own, reviewed workflow) push
+the shared tag `inputs-<hash>`, and only those tags are reused to skip a build. PR runs push `pr-<n>-<hash>`,
+which nothing else reuses. So a PR that edits `idem-image.yml` can publish an image for itself, but never under a
+tag another PR or `main` would pick up, and its pin reaches `main` only through a reviewed merge (layer 2, §7.4). `.idem.yml` stores the hash it was bumped
 for, and every run checks it against the tree (§4.2), so a pin can never silently vouch for other inputs.
 
 **A PR that changes image inputs** (a Playwright or Node bump):
 
 1. Push. idem sees the inputs hash differ, runs nothing, posts nothing, and lets the push through (§4.2).
 2. `idem-image.yml` runs on that same-repo PR (`pull_request`, plus `workflow_dispatch` for any branch), builds
-   the image for the PR's inputs and pushes it under its `inputs-<hash>` tag.
+   the image for the PR's inputs and pushes it as `pr-<n>-<hash>`.
 3. `idem image bump` on the branch pins it (it waits for the build if needed); push again; the gates run on the
-   new image and post. Merging keeps the pin; main never rebuilds the same inputs.
+   new image and post. Merging keeps the pin (a digest never changes). After the merge, main's workflow builds
+   `inputs-<hash>` for later PRs; that is a second build of the same inputs, with a different digest, and
+   `idem image bump` on main may move the pin to it in a normal PR.
 
 Dependabot and forks can't do steps 1–3 themselves (Dependabot PR runs get a read-only token, forks get no
 package write). The owner: run the image workflow on the branch (`workflow_dispatch`), check the branch out,
@@ -523,8 +534,12 @@ package write). The owner: run the image workflow on the branch (`workflow_dispa
 `rebase-strategy` config), or the bump commit is lost. Two PRs that both bump the image conflict in `.idem.yml`;
 whichever merges second is rebased and bumped again, and the inputs check catches a mis-merged pin.
 
-`idem image bump` also checks the image's build provenance (`gh attestation verify` against this repo's
-`idem-image.yml`) when the repo has artifact attestations; availability on private repos is to be checked.
+`idem image bump` checks the image's build provenance (`gh attestation verify`, signer = this repo's
+`idem-image.yml`) and prints which workflow revision and ref built it. Writing the pin requires that the workflow
+file at that revision is byte-identical to the default branch's; otherwise bump refuses and names the
+difference, and only `--accept-workflow <sha>` overrides it, recording the override in the commit message. On a
+PR that itself changes `idem-image.yml`, that override is the reviewer's signal. Artifact attestation availability
+on private repos is to be checked; without it, bump says provenance is unverified.
 Pinned digests must stay in GHCR, including the per-platform manifests, which are untagged: no "delete
 untagged versions" cleanup on these packages. `idem doctor` warns when a pinned digest is gone.
 
@@ -615,7 +630,7 @@ record; the job no longer needs to restore `pnpm-workspace.yaml` because the wor
 
 ## 14. Review log
 
-Revisions 2–4 addressed every finding below; items marked *declined* were not adopted, with the reason.
+Revisions 2–5 addressed every finding below; items marked *declined* were not adopted, with the reason.
 
 | Source | Finding | Change |
 |---|---|---|
@@ -665,3 +680,6 @@ Revisions 2–4 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (rev 2) | Required check judged on the test merge commit | §7.3: only if it has a status; idem posts on heads; `doctor` warns |
 | CodeRabbit (rev 2) | CODEOWNERS must own itself | §7.4 layer 2 |
 | CodeRabbit (rev 2) | Bootstrap for image-input changes | Already in rev 3: §4.2 inputs check lets the push through, §8 flow |
+| CodeRabbit (rev 4) | `node_modules` volume keyed only by lockfile could carry stale install output | §4.3: key covers every install input; private copy per run |
+| CodeRabbit (rev 4) | `@v0.1.x` is not a valid Go version query | §5: `@v0.1` or `@v0.1.0` |
+| CodeRabbit (rev 4) | CODEOWNERS doesn't stop a PR's workflow publishing an image | §7.4 claim narrowed; §8 PR-scoped tags, bump checks the workflow revision |
