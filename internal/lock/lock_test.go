@@ -63,7 +63,7 @@ func TestCreateAndRemoveStale(t *testing.T) {
 		t.Fatal("removed a lock that no longer holds what was judged")
 	}
 	if _, err := os.Stat(file); err != nil {
-		t.Fatal("a lock that didn't match was not put back")
+		t.Fatal("a lock that didn't match was touched")
 	}
 	if !removeStale(file, inode(st), []byte("first\n")) {
 		t.Fatal("did not remove the judged stale lock")
@@ -71,7 +71,7 @@ func TestCreateAndRemoveStale(t *testing.T) {
 	if removeStale(file, inode(st), []byte("first\n")) {
 		t.Fatal("removeStale of a missing lock returned true")
 	}
-	leftovers, _ := filepath.Glob(filepath.Join(dir, "*.stale.*"))
+	leftovers, _ := filepath.Glob(filepath.Join(dir, "*.new.*"))
 	if len(leftovers) != 0 {
 		t.Errorf("aside files left: %v", leftovers)
 	}
@@ -259,5 +259,32 @@ func TestSetPGID(t *testing.T) {
 	json.Unmarshal(b, &h)
 	if h.PGID != 4242 || h.Nonce == "" {
 		t.Errorf("holder %+v", h)
+	}
+}
+
+func TestCancelledBeforeFirstAttempt(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid()}, pidAlive, nil); err == nil {
+		t.Fatal("acquired a free lock with a cancelled context")
+	}
+	if _, err := os.Stat(Path(dir, "e2e")); !os.IsNotExist(err) {
+		t.Error("lock file created despite cancellation")
+	}
+}
+
+func TestRemoveStaleNeverRemovesANewerHolder(t *testing.T) {
+	dir := t.TempDir()
+	file := Path(dir, "e2e")
+	create(file, []byte("dead\n"))
+	st, _ := os.Stat(file)
+	os.Remove(file)                // the dead holder's lock went away...
+	create(file, []byte("live\n")) // ...and a live holder took the name
+	if removeStale(file, inode(st), []byte("dead\n")) {
+		t.Fatal("removed the live holder's lock")
+	}
+	if b, _ := os.ReadFile(file); string(b) != "live\n" {
+		t.Fatalf("lock now %q", b)
 	}
 }

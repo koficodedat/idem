@@ -110,6 +110,9 @@ func newLock() *cobra.Command {
 					werr = <-done
 				}
 			}
+			// The leader has exited; descendants it left (a server, a browser) may still run. The lock is
+			// released (deferred) only once the whole group is gone.
+			lock.ReapGroup(child.Process.Pid, 10*time.Second)
 			var ee *exec.ExitError
 			if errors.As(werr, &ee) {
 				return &ExitError{Code: ee.ExitCode()}

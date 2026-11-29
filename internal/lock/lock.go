@@ -78,6 +78,9 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 	started := time.Now()
 	var lastNote time.Time
 	for {
+		if err := ctx.Err(); err != nil { // before every attempt, the first included
+			return nil, err
+		}
 		me.Since = time.Now().UTC()
 		me.Nonce = nonce()
 		record, _ := json.Marshal(me)
@@ -145,9 +148,29 @@ func privateName(file, tag string) string {
 	return fmt.Sprintf("%s.%s.%d.%s", file, tag, os.Getpid(), hex.EncodeToString(b))
 }
 
+// guard serializes every change to a lock file (create, release, stale removal, pgid update) across processes
+// with flock on a companion file: a stale-removal can then never remove a record created after it judged.
+// flock is released by the kernel if the process dies.
+func guard(file string) (func(), error) {
+	f, err := os.OpenFile(file+".guard", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
 // create makes the lock atomically: write a private file, hard-link it into place (link fails if the lock
 // exists), so nobody ever reads a half-written lock.
 func create(file string, record []byte) (bool, error) {
+	unlock, err := guard(file)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	tmp := privateName(file, "new")
 	if err := os.WriteFile(tmp, record, 0o644); err != nil {
 		return false, err
@@ -162,24 +185,31 @@ func create(file string, record []byte) (bool, error) {
 	return true, nil
 }
 
-// removeStale removes the lock only if it is still the file judged stale (same inode and content). Renaming
-// makes it ours alone; if what we renamed isn't what we judged, it is linked back unless someone took the lock.
+// removeStale removes the lock only if, under the guard, it is still the file judged stale (same inode and
+// content). Nothing else can change the file meanwhile, so a newer holder's record is never removed.
 func removeStale(file string, ino uint64, raw []byte) bool {
-	aside := privateName(file, "stale")
-	if err := os.Rename(file, aside); err != nil {
+	unlock, err := guard(file)
+	if err != nil {
 		return false
 	}
-	defer os.Remove(aside)
-	st, err := os.Stat(aside)
-	now, _ := os.ReadFile(aside)
-	if err == nil && inode(st) == ino && string(now) == string(raw) {
-		return true
+	defer unlock()
+	st, err := os.Stat(file)
+	if err != nil {
+		return false
 	}
-	_ = os.Link(aside, file) // fails if someone took the lock meanwhile; theirs stands
-	return false
+	now, err := os.ReadFile(file)
+	if err != nil || inode(st) != ino || string(now) != string(raw) {
+		return false
+	}
+	return os.Remove(file) == nil
 }
 
 func release(file string, me Holder) {
+	unlock, err := guard(file)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	raw, _ := os.ReadFile(file)
 	if h := parse(raw); h != nil && h.Nonce == me.Nonce && h.PID == me.PID {
 		_ = os.Remove(file)
@@ -212,6 +242,11 @@ func short(sha string) string {
 // SetPGID records a host command's process group in the lock this process holds (idem lock).
 func SetPGID(dir, name string, pgid int) error {
 	file := Path(dir, name)
+	unlock, err := guard(file)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -227,4 +262,21 @@ func SetPGID(dir, name string, pgid int) error {
 		return err
 	}
 	return os.Rename(tmp, file)
+}
+
+// ReapGroup stops whatever is left of a process group: SIGTERM, SIGKILL after grace, and returns once no member
+// remains (or after grace+5s). A lock protecting the group's work is released only after this returns.
+func ReapGroup(pgid int, grace time.Duration) {
+	if pgid <= 0 || syscall.Kill(-pgid, 0) != nil {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	killAt := time.Now().Add(grace)
+	giveUp := killAt.Add(5 * time.Second)
+	for syscall.Kill(-pgid, 0) == nil && time.Now().Before(giveUp) {
+		if time.Now().After(killAt) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

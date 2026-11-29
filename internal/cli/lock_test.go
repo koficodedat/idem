@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/lock"
@@ -39,5 +40,19 @@ func TestHolderAliveRules(t *testing.T) {
 	}
 	if !HolderAlive(nil)(lock.Holder{PID: dead, PGID: syscall.Getpgrp()}) {
 		t.Error("holder with a live process group counted as dead")
+	}
+}
+
+func TestLockHeldUntilDescendantsExit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	// The leader exits at once and leaves a background child; idem lock must not return while it runs.
+	start := time.Now()
+	code := Execute([]string{"lock", "e2e", "--", "sh", "-c", "(trap '' TERM; sleep 2) >/dev/null 2>&1 & exit 0"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if time.Since(start) < 1500*time.Millisecond {
+		t.Errorf("returned after %s, before the background child ended", time.Since(start))
 	}
 }
