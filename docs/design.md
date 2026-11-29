@@ -2,7 +2,7 @@
 
 > Same commit, same result, on any machine.
 
-Status: **draft for review, revision 3** (after CodeRabbit's review and two independent review passes; see
+Status: **draft for review, revision 4** (after two CodeRabbit reviews and two independent review passes; see
 §14). Decisions referenced as D-n are in the Trigger decisions log (to be copied into this repo as
 `docs/decisions.md`). Anything marked **Proposed** is a choice this document makes that has not been confirmed
 yet; comment on it.
@@ -362,7 +362,10 @@ Key = `(tree, image platform digest, idem version)`. Jobs receive only the tree 
 the same key give the jobs identical declared inputs. Not in the key, and so outside the claim: the clock (date-
 dependent tests), scheduling between parallel jobs, the runtime's kernel, seccomp profile and CPU count, the
 content of a `ca:` file, and network jobs' registry responses beyond the lockfile's hashes. "Same commit, same
-result" means same declared inputs; flaky or time-dependent tests stay the repo's problem.
+result" means same declared inputs; flaky tests stay the repo's problem. Two contract rules follow, stated in the
+config docs and flagged by `doctor` where it can: a job whose result depends on the date must be `live: true`;
+and a non-live job with `network: true` may only download content pinned by hash (a lockfile install) —
+anything else must be `live: true`, or reuse would vouch for content that has since changed.
 
 Lookup: `pass/<sha>.json` for the sha itself, else `by-tree/<tree>` (a small index file pointing at the shas
 with that tree), so reuse never scans every record. A record for the same sha, or another sha with the same key, is
@@ -399,8 +402,10 @@ failure: idem/1 tree=<40 hex> failed: e2e,audit
 ```
 
 `img` names the platform; its digest is the one `.idem.yml` lists for it at that commit, and the full digest is in
-the pass record. Success is posted by the hook or `idem attest`; failure only by `idem run` on a sha already on
-GitHub (§5). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`).
+the pass record. Success is posted by the hook or `idem attest`. Failure is posted by any full container run (pre-push
+or `idem run`) on a sha that already exists on the GitHub remote, so a later failure — a newer advisory, or
+another machine on the other platform — supersedes an earlier success as the newest status, and verify sees it.
+A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`).
 
 ### 7.2 After posting
 
@@ -428,6 +433,12 @@ steps:
       GH_TOKEN: ${{ github.token }}
       IDEM_TRUSTED: ${{ vars.IDEM_TRUSTED }}
 ```
+
+GitHub judges required checks on the PR's **head** commit unless something has posted a status on the test merge
+commit, in which case it judges the merge commit
+([docs](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)).
+idem posts only on heads, and duly's required `ci` works this way today. `idem doctor` warns if any status
+appears on a PR's test merge commit, because the required `idem` context would then never be satisfied.
 
 "The commit" is the PR head (`github.event.pull_request.head.sha`) on `pull_request` runs, never GitHub's
 synthetic merge commit: the status is posted on the head, and a head status can't vouch for a merge result it
@@ -465,8 +476,8 @@ change, in layers:
 
 1. **Ruleset requires the `idem` status context itself**, next to `ci`. Posting a commit status needs write
    access, so fork PRs and outside contributors can't satisfy it; deleting the verify step no longer helps them.
-2. **Ruleset + CODEOWNERS:** changes under `.github/workflows/`, `.idem/` and `.idem.yml` require a code-owner
-   review. This also guards the image (§8): a PR's image workflow could push a bad image under some future
+2. **Ruleset + CODEOWNERS:** changes under `.github/workflows/`, `.github/CODEOWNERS` itself, `.idem/` and
+   `.idem.yml` require a code-owner review (CODEOWNERS must own itself, or a writer could first remove the rule). This also guards the image (§8): a PR's image workflow could push a bad image under some future
    inputs hash.
 3. Residual: a collaborator with write access who is not trusted could both post an `idem` status and edit
    `ci.yml`; layer 2 catches the edit. The ruleset accepts an `idem` status from any source with write access,
@@ -598,7 +609,7 @@ record; the job no longer needs to restore `pnpm-workspace.yaml` because the wor
 
 ## 14. Review log
 
-Revisions 2 and 3 addressed every finding below; items marked *declined* were not adopted, with the reason.
+Revisions 2–4 addressed every finding below; items marked *declined* were not adopted, with the reason.
 
 | Source | Finding | Change |
 |---|---|---|
@@ -642,3 +653,9 @@ Revisions 2 and 3 addressed every finding below; items marked *declined* were no
 | Review pass 2 | "Same result" overclaims | §6.3 non-inputs listed; §4.6 install wording |
 | Review pass 2 | Image `ENV` wording | §4.4 |
 | Review pass 2 | Implementer guesses (tree index, partial runs, secrets range, gitleaks config, `docker cp`, truncation, multi-branch, fetch, GHCR cleanup) | §6.3, §6.4, §5, §8, §9 |
+| CodeRabbit (rev 2) | Clock not in the reuse key | §6.3: date-dependent jobs must be `live` |
+| CodeRabbit (rev 2) | Non-live network jobs could download mutable content | §6.3: only hash-pinned downloads may be non-live |
+| CodeRabbit (rev 2) | A later failed run doesn't revoke an earlier success | §7.1: full runs post failure on shas GitHub has |
+| CodeRabbit (rev 2) | Required check judged on the test merge commit | §7.3: only if it has a status; idem posts on heads; `doctor` warns |
+| CodeRabbit (rev 2) | CODEOWNERS must own itself | §7.4 layer 2 |
+| CodeRabbit (rev 2) | Bootstrap for image-input changes | Already in rev 3: §4.2 inputs check lets the push through, §8 flow |
