@@ -46,10 +46,17 @@ func newInit() *cobra.Command {
 				paths = append(paths, p)
 			}
 			sort.Strings(paths)
+			// Every write goes through an os.Root scoped to the checkout: a symlink in the repo can't redirect
+			// a write outside it.
+			repoRoot, err := os.OpenRoot(a.Repo.Dir)
+			if err != nil {
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			defer repoRoot.Close()
 			if !force {
 				var exist []string
 				for _, p := range paths {
-					if _, err := os.Stat(filepath.Join(a.Repo.Dir, p)); err == nil {
+					if _, err := repoRoot.Lstat(p); err == nil {
 						exist = append(exist, p)
 					}
 				}
@@ -59,16 +66,15 @@ func newInit() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			for _, p := range paths {
-				full := filepath.Join(a.Repo.Dir, p)
-				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				if err := repoRoot.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 					return &ExitError{Code: ExitUsage, Err: err}
 				}
-				if err := os.WriteFile(full, files[p], 0o644); err != nil {
-					return &ExitError{Code: ExitUsage, Err: err}
+				if err := repoRoot.WriteFile(p, files[p], 0o644); err != nil {
+					return &ExitError{Code: ExitUsage, Err: fmt.Errorf("writing %s: %w", p, err)}
 				}
 				fmt.Fprintln(w, "wrote "+p)
 			}
-			hooks, err := a.InstallHooks(".githooks")
+			hooks, err := a.InstallHooks(".githooks", force)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
