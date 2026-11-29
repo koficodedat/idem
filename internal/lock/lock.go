@@ -1,0 +1,282 @@
+// Package lock is the machine-wide `exclusive:` lock (design §4.5), ported from duly's e2e lock: one holder at
+// a time across repos and worktrees, taken atomically, stale only when its holder is provably gone.
+package lock
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Holder is what a lock file records.
+type Holder struct {
+	PID   int       `json:"pid"`
+	PGID  int       `json:"pgid,omitempty"` // a host command's process group (idem lock), alive while it is
+	RunID string    `json:"run"`
+	Nonce string    `json:"nonce"` // unique per acquisition: release removes only its own lock
+	Repo  string    `json:"repo"`
+	Sha   string    `json:"sha"`
+	Since time.Time `json:"since"`
+}
+
+const (
+	// PIDReuse: a lock held this long by a live pid is treated as stale (the pid was almost certainly reused).
+	PIDReuse = 6 * time.Hour
+	// UnreadableGrace: an unreadable lock this young may be mid-rename; treat it as live.
+	UnreadableGrace = 5 * time.Second
+	pollEvery       = time.Second
+	retryEvery      = 50 * time.Millisecond
+	remindEvery     = 30 * time.Second
+)
+
+// Alive decides whether a holder still protects anything: its pid exists, or one of its run's containers is
+// still running (an idem killed outright leaves containers behind, design §4.5).
+type Alive func(Holder) bool
+
+// StaleReason says why a lock no longer protects anything, or "" while its holder is live. Pure.
+func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) string {
+	if h == nil || h.PID <= 0 {
+		if fileAge < UnreadableGrace {
+			return ""
+		}
+		return "unreadable lock file"
+	}
+	if !alive(*h) {
+		return fmt.Sprintf("pid %d has exited and none of its containers is running", h.PID)
+	}
+	if h.Since.IsZero() || now.Sub(h.Since) > PIDReuse {
+		return fmt.Sprintf("pid %d has held it for over 6 hours (its pid was probably reused)", h.PID)
+	}
+	return ""
+}
+
+// Path is the lock file for name under dir.
+func Path(dir, name string) string { return filepath.Join(dir, name+".lock") }
+
+// Acquire waits for the lock and takes it. It returns a release function, or ctx's error if ctx ends first.
+// note, when non-nil, receives progress lines ("waiting for e2e …", "removed a stale lock …").
+func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note func(string)) (func(), error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if note == nil {
+		note = func(string) {}
+	}
+	if !lockName.MatchString(name) {
+		return nil, fmt.Errorf("lock name %q: use a-z, 0-9 and -", name)
+	}
+	file := Path(dir, name)
+	started := time.Now()
+	var lastNote time.Time
+	for {
+		if err := ctx.Err(); err != nil { // before every attempt, the first included
+			return nil, err
+		}
+		me.Since = time.Now().UTC()
+		me.Nonce = nonce()
+		record, _ := json.Marshal(me)
+		ok, err := create(file, append(record, '\n'))
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if !lastNote.IsZero() {
+				note(fmt.Sprintf("%s lock taken after %s", name, time.Since(started).Round(time.Second)))
+			}
+			held := me
+			var once sync.Once
+			return func() { once.Do(func() { release(file, held) }) }, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		st, err := os.Stat(file)
+		if err != nil {
+			sleep(ctx, retryEvery) // released between our attempt and now
+			continue
+		}
+		raw, _ := os.ReadFile(file)
+		holder := parse(raw)
+		if why := StaleReason(holder, time.Now(), alive, time.Since(st.ModTime())); why != "" {
+			if removeStale(file, inode(st), raw) {
+				note(fmt.Sprintf("removed a stale %s lock (%s)", name, why))
+			} else {
+				sleep(ctx, retryEvery)
+			}
+			continue
+		}
+		if now := time.Now(); lastNote.IsZero() || now.Sub(lastNote) >= remindEvery {
+			who := "a run starting up"
+			if holder != nil {
+				who = fmt.Sprintf("%s @ %s, pid %d", holder.Repo, short(holder.Sha), holder.PID)
+			}
+			note(fmt.Sprintf("waiting for %s (%s, %s so far)", name, who, time.Since(started).Round(time.Second)))
+			lastNote = now
+		}
+		sleep(ctx, pollEvery)
+	}
+}
+
+func parse(raw []byte) *Holder {
+	var h Holder
+	if len(raw) == 0 || json.Unmarshal(raw, &h) != nil {
+		return nil
+	}
+	return &h
+}
+
+var lockName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+func nonce() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func privateName(file, tag string) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s.%s.%d.%s", file, tag, os.Getpid(), hex.EncodeToString(b))
+}
+
+// guard serializes every change to a lock file (create, release, stale removal, pgid update) across processes
+// with flock on a companion file: a stale-removal can then never remove a record created after it judged.
+// flock is released by the kernel if the process dies.
+func guard(file string) (func(), error) {
+	f, err := os.OpenFile(file+".guard", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
+// create makes the lock atomically: write a private file, hard-link it into place (link fails if the lock
+// exists), so nobody ever reads a half-written lock.
+func create(file string, record []byte) (bool, error) {
+	unlock, err := guard(file)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	tmp := privateName(file, "new")
+	if err := os.WriteFile(tmp, record, 0o644); err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(tmp, file); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// removeStale removes the lock only if, under the guard, it is still the file judged stale (same inode and
+// content). Nothing else can change the file meanwhile, so a newer holder's record is never removed.
+func removeStale(file string, ino uint64, raw []byte) bool {
+	unlock, err := guard(file)
+	if err != nil {
+		return false
+	}
+	defer unlock()
+	st, err := os.Stat(file)
+	if err != nil {
+		return false
+	}
+	now, err := os.ReadFile(file)
+	if err != nil || inode(st) != ino || string(now) != string(raw) {
+		return false
+	}
+	return os.Remove(file) == nil
+}
+
+func release(file string, me Holder) {
+	unlock, err := guard(file)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	raw, _ := os.ReadFile(file)
+	if h := parse(raw); h != nil && h.Nonce == me.Nonce && h.PID == me.PID {
+		_ = os.Remove(file)
+	}
+}
+
+func inode(st os.FileInfo) uint64 {
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		return uint64(s.Ino)
+	}
+	return 0
+}
+
+func sleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// SetPGID records a host command's process group in the lock this process holds (idem lock).
+func SetPGID(dir, name string, pgid int) error {
+	file := Path(dir, name)
+	unlock, err := guard(file)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	h := parse(raw)
+	if h == nil || h.PID != os.Getpid() {
+		return errors.New("lock is not held by this process")
+	}
+	h.PGID = pgid
+	b, _ := json.Marshal(h)
+	tmp := privateName(file, "pgid")
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, file)
+}
+
+// ReapGroup stops whatever is left of a process group: SIGTERM, SIGKILL after grace, and returns once no member
+// remains (or after grace+5s). A lock protecting the group's work is released only after this returns.
+func ReapGroup(pgid int, grace time.Duration) {
+	if pgid <= 0 || syscall.Kill(-pgid, 0) != nil {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	killAt := time.Now().Add(grace)
+	giveUp := killAt.Add(5 * time.Second)
+	for syscall.Kill(-pgid, 0) == nil && time.Now().Before(giveUp) {
+		if time.Now().After(killAt) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
