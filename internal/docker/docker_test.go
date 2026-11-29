@@ -90,6 +90,14 @@ func TestNetHolderIsOnlineButReachesNothing(t *testing.T) {
 	}
 	t.Cleanup(func() { d.Remove(context.Background(), []string{vm}, nil) })
 	gw, _ := d.output(ctx, nil, "network", "inspect", "bridge", "--format", "{{range .IPAM.Config}}{{.Gateway}}{{end}}")
+	// Positive control: the service answers from a container on the default bridge network.
+	var ctl bytes.Buffer
+	d.Run(ctx, RunSpec{Name: "idem-" + run + "-ctl", Image: busybox, Network: true, Labels: d.labels(run, os.Getpid()),
+		Script: "for i in 1 2 3 4 5; do nc -w 2 " + gw + " 18099 </dev/null | grep -q vmsvc && { echo UP; exit; }; sleep 0.5; done"}, &ctl)
+	_ = d.Remove(ctx, []string{"idem-" + run + "-ctl"}, nil)
+	if !strings.Contains(ctl.String(), "UP") {
+		t.Fatalf("control: host service not reachable from the bridge network (%s): %s", gw, ctl.String())
+	}
 	var log bytes.Buffer
 	code, _ := d.Run(ctx, RunSpec{Name: "idem-" + run + "-probe", Image: busybox, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()),
 		Script: "ip -o -4 addr | grep -q idem0 && echo IFACE; ip route | grep -q default && echo ROUTE; " +
@@ -121,12 +129,20 @@ func TestRunsCantReachEachOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Remove(context.Background(), []string{srv}, nil) })
-	var log bytes.Buffer
-	d.Run(ctx, RunSpec{Name: "idem-" + run + "-cli", Image: busybox, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()),
-		Script: "nc -w 2 10.254.254.1 8080 </dev/null | grep -q other && echo REACHED || echo isolated"}, &log)
-	d.Remove(ctx, []string{"idem-" + run + "-cli"}, nil)
-	if !strings.Contains(log.String(), "isolated") {
-		t.Errorf("one run reached another's server: %s", log.String())
+	probe := func(name, holder string) string {
+		var log bytes.Buffer
+		d.Run(ctx, RunSpec{Name: name, Image: busybox, NetHolder: holder, Labels: d.labels(run, os.Getpid()),
+			Script: "for i in 1 2 3 4 5; do nc -w 2 10.254.254.1 8080 </dev/null | grep -q other && { echo REACHED; exit; }; sleep 0.5; done; echo isolated"}, &log)
+		d.Remove(ctx, []string{name}, nil)
+		return log.String()
+	}
+	// Positive control: from the server's own run the listener answers, so a failure below is isolation,
+	// not a server that never started.
+	if out := probe("idem-"+other+"-ctl", "idem-"+other+"-net"); !strings.Contains(out, "REACHED") {
+		t.Fatalf("control: server not reachable from its own run: %s", out)
+	}
+	if out := probe("idem-"+run+"-cli", "idem-"+run+"-net"); !strings.Contains(out, "isolated") {
+		t.Errorf("one run reached another's server: %s", out)
 	}
 }
 
