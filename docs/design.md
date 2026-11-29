@@ -514,8 +514,10 @@ change, in layers:
 `packageManager` version, the Playwright browsers and OS packages for the repo's Playwright version) and
 `.github/workflows/idem-image.yml`. Measured requirements (docs/measurements.md): the Dockerfile runs pnpm once at
 build time in a directory whose `packageManager` names the version, because pnpm 12 otherwise downloads its own
-binary on first use, which fails without network; and it ends with `USER node`, so jobs don't run as root
-(permission tests can't fail as root). `init` writes `timeout: 8m` on the e2e job (measured e2e: 207–375 s).
+binary on first use, which fails without network. It sets `COREPACK_HOME=/opt/corepack` (readable by all) before
+that warm-up, so the cached pnpm is visible to the non-root user, and ends with `USER node`, so jobs don't run as
+root (permission tests can't fail as root). The image workflow's last step checks `pnpm --version` as `node`
+with `--network none`. `init` writes `timeout: 8m` on the e2e job (measured e2e: 207–375 s).
 
 **Image inputs** are what the Dockerfile uses, declared in `.idem.yml` under `image.inputs`: whole files
 (the Dockerfile, `.nvmrc`), `package.json` fields (`packageManager`), and package versions resolved from the
@@ -617,10 +619,13 @@ One PR per repo, branched from `main`, open PRs untouched (D-8: addo #27, #31):
    never overlap. Point `pnpm e2e` at `idem run e2e --native`. Update RUNBOOK "Local CI".
 5. Status context changes from `<repo>/local-ci` to `idem`. Ruleset: add the `idem` context as required next to
    `ci` (§7.4); the owner makes this change by hand.
-6. Expected behaviour changes, triaged in each PR: e2e now runs on Linux Chromium and Linux WebKit (addo's
+6. Builds that stamp a marker read `IDEM_TREE` in idem runs: addo's `data-build` becomes the first 12 characters of
+   `IDEM_TREE` when it is set (its `host.spec.ts` RG16 test expects 12 hex), duly's sha stamp likewise; deployed
+   builds keep the commit sha from Actions.
+7. Expected behaviour changes, triaged in each PR: e2e now runs on Linux Chromium and Linux WebKit (addo's
    `webkit-ipad` project passes on macOS WebKit today; Linux WebKit may differ), `CI=1` reporter/`forbidOnly`,
    the build stamps no sha, TZ/locale now explicit.
-7. Run on this Mac, merge only on green CI.
+8. Run on this Mac, merge only on green CI.
 
 `audit-ignore.json` moves into the audit job's command (`--ignore <ghsa>`), still requiring the repo's approval
 record; the job no longer needs to restore `pnpm-workspace.yaml` because the workspace is thrown away.
