@@ -1,0 +1,67 @@
+package docker
+
+import (
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestRunArgs(t *testing.T) {
+	got := RunArgs(RunSpec{
+		Name: "idem-r1-check", Image: "img@sha256:aa", Workdir: "/work", Script: "pnpm run check",
+		Env:    map[string]string{"TZ": "UTC", "HTTPS_PROXY": "http://proxy:3128"},
+		Shm:    "1g",
+		Mounts: []Mount{{Source: "idem-vol", Target: "/work", Volume: true}, {Source: "/host/ca.pem", Target: "/ca.pem"}},
+		Labels: map[string]string{LabelRun: "r1", LabelPID: "42", LabelHost: "mac-1"},
+	})
+	joined := strings.Join(got, " ")
+	for _, want := range []string{
+		"run --name idem-r1-check --init --network none --shm-size 1g --workdir /work",
+		"--env HTTPS_PROXY=http://proxy:3128",
+		"--env HTTP_PROXY= ",
+		"--env http_proxy= ",
+		"--env TZ=UTC",
+		"--label idem.host=mac-1 --label idem.pid=42 --label idem.run=r1",
+		"--mount type=volume,source=idem-vol,target=/work",
+		"--mount type=bind,source=/host/ca.pem,target=/ca.pem,readonly",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in\n%s", want, joined)
+		}
+	}
+	if tail := got[len(got)-4:]; !reflect.DeepEqual(tail, []string{"img@sha256:aa", "sh", "-c", "pnpm run check"}) {
+		t.Errorf("tail = %v", tail)
+	}
+	if slices.Contains(got, "--rm") {
+		t.Error("--rm must not be used: artifacts are copied out after the job")
+	}
+	if again := RunArgs(RunSpec{Name: "idem-r1-check", Image: "img@sha256:aa", Workdir: "/work", Script: "pnpm run check",
+		Env: map[string]string{"HTTPS_PROXY": "http://proxy:3128", "TZ": "UTC"}, Shm: "1g",
+		Mounts: []Mount{{Source: "idem-vol", Target: "/work", Volume: true}, {Source: "/host/ca.pem", Target: "/ca.pem"}},
+		Labels: map[string]string{LabelHost: "mac-1", LabelRun: "r1", LabelPID: "42"}}); !reflect.DeepEqual(again, got) {
+		t.Error("argv is not deterministic")
+	}
+}
+
+func TestRunArgsNetwork(t *testing.T) {
+	if slices.Contains(RunArgs(RunSpec{Name: "n", Image: "i", Script: "x", Network: true}), "none") {
+		t.Error("network job got --network none")
+	}
+}
+
+func TestParseLabels(t *testing.T) {
+	got := parseLabels("idem.pid=42,idem.host=mac-1,idem.run=r1")
+	if got[LabelPID] != "42" || got[LabelHost] != "mac-1" || got[LabelRun] != "r1" {
+		t.Errorf("%v", got)
+	}
+}
+
+func TestPIDAlive(t *testing.T) {
+	if !PIDAlive(1) {
+		t.Error("pid 1 reported dead")
+	}
+	if PIDAlive(0) || PIDAlive(-5) || PIDAlive(1<<30) {
+		t.Error("impossible pid reported alive")
+	}
+}
