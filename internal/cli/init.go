@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/initcmd"
 	"github.com/koficodedat/idem/internal/version"
 )
@@ -37,7 +40,8 @@ func newInit() *cobra.Command {
 			if minIdem == "0.0.0" {
 				minIdem = "0.1.0"
 			}
-			files, err := d.Files(minIdem, version.ActionSha, strings.TrimSuffix(version.Version, "-dev"))
+			actionSha := resolveActionSha(cmd)
+			files, err := d.Files(minIdem, actionSha, strings.TrimSuffix(version.Version, "-dev"))
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
@@ -83,10 +87,28 @@ func newInit() *cobra.Command {
 			}
 			fmt.Fprintln(w, "core.hooksPath = .githooks")
 			fmt.Fprintln(w)
-			fmt.Fprint(w, d.Guidance(version.ActionSha, strings.TrimSuffix(version.Version, "-dev")))
+			fmt.Fprint(w, d.Guidance(actionSha, strings.TrimSuffix(version.Version, "-dev")))
 			return nil
 		},
 	}
 	c.Flags().BoolVar(&force, "force", false, "overwrite files that already exist")
 	return c
+}
+
+// resolveActionSha is the commit of this release's actions (setup, verify): the actions-v<version> tag, which
+// the release process puts on the commit that pins this version's checksums (docs/releasing.md). A
+// development build, or a lookup that fails, falls back to main with a warning: pin it before relying on it.
+func resolveActionSha(cmd *cobra.Command) string {
+	if version.ActionSha != "main" {
+		return version.ActionSha
+	}
+	if !strings.HasSuffix(version.Version, "-dev") {
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
+		if sha, err := github.TagCommit(ctx, "koficodedat", "idem", "actions-v"+version.Version); err == nil {
+			return sha
+		}
+	}
+	fmt.Fprintln(cmd.ErrOrStderr(), "idem: warning: the workflows reference koficodedat/idem actions at main; pin them to a release commit")
+	return "main"
 }

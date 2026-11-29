@@ -315,3 +315,29 @@ func SelectRerun(runs []Run, workflowPath string) (rerun, pushOnly []Run) {
 	}
 	return rerun, pushOnly
 }
+
+// TagCommit resolves a tag of a public repository to its commit sha (no token needed; annotated tags followed).
+func TagCommit(ctx context.Context, owner, repo, tag string) (string, error) {
+	c := &Client{}
+	var ref struct {
+		Object struct {
+			Sha  string `json:"sha"`
+			Type string `json:"type"`
+		} `json:"object"`
+	}
+	if err := c.do(ctx, http.MethodGet, repoPath(owner, repo)+"/git/ref/tags/"+url.PathEscape(tag), nil, &ref); err != nil {
+		return "", err
+	}
+	if ref.Object.Type == "tag" {
+		var t struct {
+			Object struct {
+				Sha string `json:"sha"`
+			} `json:"object"`
+		}
+		if err := c.do(ctx, http.MethodGet, repoPath(owner, repo)+"/git/tags/"+ref.Object.Sha, nil, &t); err != nil {
+			return "", err
+		}
+		return t.Object.Sha, nil
+	}
+	return ref.Object.Sha, nil
+}
