@@ -106,6 +106,21 @@ func validateJob(c *Config, j *Job) error {
 	if err := validateEnv(at+".env", j.Env); err != nil {
 		return err
 	}
+	for _, list := range []struct {
+		field string
+		paths []string
+	}{{"outputs", j.Outputs}, {"artifacts", j.Artifacts}} {
+		for _, p := range list.paths {
+			if !workspacePath(p) {
+				return fmt.Errorf("%s.%s: %q must be a relative path inside the workspace (no .., not absolute)", at, list.field, p)
+			}
+		}
+	}
+	for _, p := range j.Cache {
+		if !strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.ContainsAny(p, ",") {
+			return fmt.Errorf("%s.cache: %q must be an absolute container path", at, p)
+		}
+	}
 	if len(j.Cache) > 0 && !j.Network {
 		return fmt.Errorf("%s: cache is only allowed on network jobs", at)
 	}
@@ -131,6 +146,19 @@ func validateJob(c *Config, j *Job) error {
 		seen[n] = true
 	}
 	return nil
+}
+
+// workspacePath: a relative path that stays inside the workspace.
+func workspacePath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\\x00") {
+		return false
+	}
+	for _, c := range strings.Split(strings.TrimSuffix(p, "/"), "/") {
+		if c == ".." || c == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // checkCycles reports the first cycle found, in file order, as "cycle: a → b → a".

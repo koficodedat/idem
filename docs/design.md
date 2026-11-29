@@ -245,7 +245,7 @@ The cache is still writable state shared between runs of different branches; `id
   and `IDEM_TREE=<tree sha>`; `HOME` is the image user's. No host variable crosses over: a compromised dependency finds no token, SSH agent or cloud credential to take. idem passes every proxy
   variable explicitly (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and lower-case forms), empty unless the config sets
   them, because the docker CLI otherwise injects the proxies from `~/.docker/config.json`. A proxy URL with
-  credentials in it is refused, as today. A private CA is a config entry (`ca: <host path>`), mounted read-only
+  credentials in it is refused, as today. A private CA is a machine setting, the host's `IDEM_CA` (a file path), mounted read-only
   and exposed as `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`.
 - Nothing commit-specific (sha, commit time, branch) is passed, and `.git` is not in the workspace: jobs see only
   the tree, which is what makes reuse by tree sound (§6.3). `IDEM_TREE` is the one identity jobs get, and it is
@@ -267,7 +267,8 @@ The cache is still writable state shared between runs of different branches; `id
   audit) set `network: true` and use the default bridge.
 - `shm:` sets `--shm-size` (default `1g`): Docker's 64 MB default crashes Chromium under parallel workers.
 - No host sockets, no Docker socket, no privileged mode, no `--ipc=host`; bind mounts are read-only and limited
-  to `idem/secrets` (§4.6) and `ca:`.
+  to `idem/secrets` (§4.6) and the `IDEM_CA` file. No mount source ever comes from `.idem.yml`: a PR must not choose
+  host files to expose to jobs.
 
 ### 4.5 Exclusive jobs and timeouts
 
@@ -382,7 +383,7 @@ mismatch is information about the build (embedded paths, timestamps, platform-sp
 Key = `(tree, image platform digest, idem version)`. Jobs receive only the tree (§4.3, §4.4), so two commits with
 the same key give the jobs identical declared inputs. Not in the key, and so outside the claim: the clock (date-
 dependent tests), scheduling between parallel jobs, the runtime's kernel, seccomp profile and CPU count, the
-content of a `ca:` file, and network jobs' registry responses beyond the lockfile's hashes. "Same commit, same
+content of the `IDEM_CA` file, and network jobs' registry responses beyond the lockfile's hashes. "Same commit, same
 result" means same declared inputs; flaky tests stay the repo's problem. Two contract rules follow, stated in the
 config docs and flagged by `doctor` where it can: a job whose result depends on the date must be `live: true`;
 and a non-live job with `network: true` may only download content pinned by hash (a lockfile install) —
@@ -715,3 +716,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network holder per run |
 | CodeRabbit (plan PR) | `--internal` network still reaches host services via the gateway | §4.4: per-run network holder; measured |
 | Task 0 measurement | pnpm 12 downloads its binary at first use; jobs ran as root; no build marker | §8 Dockerfile bakes pnpm, `USER node`; §4.4 `IDEM_TREE` |
+| Security review (Task 8) | A committed `ca:` path let a PR mount any host file into jobs | §4.4: `IDEM_CA` host setting; outputs/artifacts must stay in the workspace |

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -370,5 +371,23 @@ func TestSymlinkTargetsCheckedAsRawBytes(t *testing.T) {
 	links, err := r.linkTargets(sha, []treeEntry{{mode: "120000", oid: nl, path: "b"}})
 	if err != nil || links["b"] != "a\n" {
 		t.Errorf("checked target %q, want the raw bytes", links["b"])
+	}
+}
+
+func TestTreeFSReadsCommittedContent(t *testing.T) {
+	r, head := newRepo(t, map[string]string{".nvmrc": "24.19.0\n", "dir/a": "a"})
+	os.WriteFile(filepath.Join(r.Dir, ".nvmrc"), []byte("edited\n"), 0o644)
+	fsys := r.TreeFS(head)
+	if b, err := fs.ReadFile(fsys, ".nvmrc"); err != nil || string(b) != "24.19.0\n" {
+		t.Fatalf("read %q %v: want the committed content", b, err)
+	}
+	if _, err := fs.ReadFile(fsys, "missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file: %v", err)
+	}
+	if _, err := fs.ReadFile(fsys, "dir"); err == nil {
+		t.Error("read a directory as a file")
+	}
+	if _, err := fs.ReadFile(fsys, "../x"); err == nil {
+		t.Error("invalid path accepted")
 	}
 }
