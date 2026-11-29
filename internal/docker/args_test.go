@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -66,5 +67,17 @@ func TestNetHolderArgs(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %s", want, got)
 		}
+	}
+}
+
+func TestHostIDStableWithoutHostname(t *testing.T) {
+	dir := t.TempDir()
+	a, b := HostID(dir), HostID(dir)
+	host, _ := os.Hostname()
+	if a == "" || a != b {
+		t.Errorf("host id %q then %q", a, b)
+	}
+	if host != "" && strings.Contains(a, host) {
+		t.Errorf("host id %q contains the hostname", a)
 	}
 }

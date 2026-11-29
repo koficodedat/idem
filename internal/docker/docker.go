@@ -3,6 +3,8 @@ package docker
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -127,7 +129,18 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		return exitCode(err)
+		code, err := exitCode(err)
+		if code == 125 {
+			// 125 is docker's own failure code, but a step can exit 125 too: ask the container.
+			if state, ierr := d.output(context.WithoutCancel(ctx), nil, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", s.Name); ierr == nil {
+				if st, c, ok := strings.Cut(state, " "); ok && st == "exited" {
+					if n, cerr := strconv.Atoi(c); cerr == nil {
+						return n, nil
+					}
+				}
+			}
+		}
+		return code, err
 	case <-ctx.Done():
 		// The container may not exist yet when the kill is first tried: keep trying until `docker run` returns.
 		kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
@@ -272,14 +285,24 @@ func PIDAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// HostID is "<hostname>-<machine id>", stable for this machine.
-func HostID() string {
-	host, _ := os.Hostname()
-	id := machineID()
-	if id == "" {
-		return host
+// HostID identifies this machine in the idem.host label. It must not change while objects exist (a renamed
+// Mac would otherwise never reap its own leftovers), so it is the hardware/OS machine id when there is one,
+// else an id generated once and kept in the state directory. The hostname is never part of it: macOS
+// hostnames change with the network.
+func HostID(stateDir string) string {
+	if id := machineID(); id != "" {
+		return id
 	}
-	return host + "-" + id
+	file := stateDir + "/host-id"
+	if b, err := os.ReadFile(file); err == nil && strings.TrimSpace(string(b)) != "" {
+		return strings.TrimSpace(string(b))
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	id := hex.EncodeToString(b)
+	_ = os.MkdirAll(stateDir, 0o755)
+	_ = os.WriteFile(file, []byte(id+"\n"), 0o644)
+	return id
 }
 
 func machineID() string {

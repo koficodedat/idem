@@ -233,3 +233,27 @@ func TestCancelBeforeStart(t *testing.T) {
 		t.Fatalf("err %v after %s: an early cancel must still stop the container", err, time.Since(start))
 	}
 }
+
+func TestStepExitCode125IsTheStepsOwn(t *testing.T) {
+	d, run, ctx := setup(t)
+	code, err := d.Run(ctx, RunSpec{Name: "idem-" + run + "-125", Image: busybox, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()), Script: "exit 125"}, &bytes.Buffer{})
+	d.Remove(ctx, []string{"idem-" + run + "-125"}, nil)
+	if err != nil || code != 125 {
+		t.Errorf("code %d err %v: a step's own 125 must be its exit code", code, err)
+	}
+}
+
+func TestReapRemovesDeadRunsVolume(t *testing.T) {
+	d, run, ctx := setup(t)
+	vol := "idem-" + run + "-deadvol"
+	if _, err := d.output(ctx, nil, append(append([]string{"volume", "create"}, LabelArgs(d.labels(run, 1<<30))...), vol)...); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Reap(ctx, PIDAlive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.output(ctx, nil, "volume", "inspect", vol); err == nil {
+		t.Error("dead run's volume not reaped")
+		d.Remove(ctx, nil, []string{vol})
+	}
+}
