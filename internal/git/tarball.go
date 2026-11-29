@@ -29,11 +29,12 @@ func (r *Repo) WriteTreeTar(sha string, w io.Writer) error {
 	if !objectID.MatchString(sha) {
 		return fmt.Errorf("not a full object id: %q", sha)
 	}
-	list, err := r.Run("ls-tree", "-r", "-z", "--full-tree", "--end-of-options", sha)
+	list, err := r.Run("ls-tree", "-r", "-t", "-z", "--full-tree", "--end-of-options", sha)
 	if err != nil {
 		return err
 	}
 	var entries []treeEntry
+	var dirs []string
 	for _, rec := range strings.Split(list, "\x00") {
 		if rec == "" {
 			continue
@@ -49,11 +50,24 @@ func (r *Repo) WriteTreeTar(sha string, w io.Writer) error {
 		if err := checkPath(p); err != nil {
 			return err
 		}
+		if f[1] == "tree" { // directories, so empty ones are kept too
+			dirs = append(dirs, p)
+			continue
+		}
 		entries = append(entries, treeEntry{mode: f[0], kind: f[1], oid: f[2], path: p})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 	if err := checkEntries(entries); err != nil {
 		return err
+	}
+	links, err := r.linkTargets(sha, entries)
+	if err != nil {
+		return err
+	}
+	for p := range links {
+		if err := checkLink(p, links); err != nil {
+			return err
+		}
 	}
 
 	cmd := r.Command("cat-file", "--batch")
@@ -82,11 +96,16 @@ func (r *Repo) WriteTreeTar(sha string, w io.Writer) error {
 
 	tw := tar.NewWriter(w)
 	out := bufio.NewReader(stdout)
-	dirs := map[string]bool{}
+	written := map[string]bool{}
 	epoch := time.Unix(0, 0).UTC()
 	werr := func() error {
+		for _, d := range dirs { // ls-tree -t lists every directory, empty ones included, parents first
+			if err := writeParents(tw, written, d+"/x", epoch); err != nil {
+				return err
+			}
+		}
 		for _, e := range entries {
-			if err := writeParents(tw, dirs, e.path, epoch); err != nil {
+			if err := writeParents(tw, written, e.path, epoch); err != nil {
 				return err
 			}
 			header, err := out.ReadString('\n')
@@ -110,9 +129,6 @@ func (r *Repo) WriteTreeTar(sha string, w io.Writer) error {
 			case "120000":
 				target := make([]byte, size)
 				if _, err := io.ReadFull(out, target); err != nil {
-					return err
-				}
-				if err := checkLink(e.path, string(target)); err != nil {
 					return err
 				}
 				h.Typeflag, h.Mode, h.Linkname = tar.TypeSymlink, 0o777, string(target)
@@ -188,11 +204,62 @@ func checkEntries(entries []treeEntry) error {
 	return nil
 }
 
-// checkLink refuses absolute symlinks and ones that resolve outside the tree.
-func checkLink(p, target string) error {
-	resolved := path.Clean(path.Join(path.Dir(p), target))
-	if path.IsAbs(target) || resolved == ".." || strings.HasPrefix(resolved, "../") {
-		return fmt.Errorf("%w: symlink %q points outside the tree (%q)", ErrUnsafePath, p, target)
+// linkTargets reads every symlink's target (one cat-file per link; trees rarely have many).
+func (r *Repo) linkTargets(sha string, entries []treeEntry) (map[string]string, error) {
+	links := map[string]string{}
+	for _, e := range entries {
+		if e.mode != "120000" {
+			continue
+		}
+		target, err := r.Run("cat-file", "blob", e.oid)
+		if err != nil {
+			return nil, err
+		}
+		links[e.path] = target
+	}
+	return links, nil
+}
+
+// checkLink refuses a symlink that resolves outside the tree, following the tree's own symlinks hop by hop
+// (`a -> .` then `b -> a/../outside` escapes although each target looks harmless on its own). Absolute targets
+// are refused. Links that resolve to a missing path inside the tree are fine.
+func checkLink(p string, links map[string]string) error {
+	escape := func(why string) error {
+		return fmt.Errorf("%w: symlink %q %s", ErrUnsafePath, p, why)
+	}
+	if path.IsAbs(links[p]) {
+		return escape(fmt.Sprintf("is absolute (%q)", links[p]))
+	}
+	// Resolve the target relative to the link's directory, as a stack of components from the root.
+	stack := strings.Split(path.Dir(p), "/")
+	if path.Dir(p) == "." {
+		stack = nil
+	}
+	pending := strings.Split(links[p], "/")
+	for hops := 0; len(pending) > 0; {
+		c := pending[0]
+		pending = pending[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			if len(stack) == 0 {
+				return escape(fmt.Sprintf("points outside the tree (%q)", links[p]))
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, c)
+		if target, ok := links[strings.Join(stack, "/")]; ok {
+			if hops++; hops > 40 {
+				return escape("is part of a symlink loop")
+			}
+			if path.IsAbs(target) {
+				return escape(fmt.Sprintf("resolves through an absolute symlink (%q)", target))
+			}
+			stack = stack[:len(stack)-1]
+			pending = append(strings.Split(target, "/"), pending...)
+		}
 	}
 	return nil
 }

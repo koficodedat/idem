@@ -309,3 +309,43 @@ func TestTarHeadersAreNormalized(t *testing.T) {
 		}
 	}
 }
+
+func TestSymlinkChainEscapeRefused(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"x": "x"})
+	dot := strings.TrimSpace(gitIn(t, r.Dir, ".", "hash-object", "-w", "--stdin"))
+	out := strings.TrimSpace(gitIn(t, r.Dir, "a/../outside", "hash-object", "-w", "--stdin"))
+	tree := strings.TrimSpace(gitIn(t, r.Dir, "120000 blob "+dot+"\ta\n120000 blob "+out+"\tb\n", "mktree"))
+	sha := strings.TrimSpace(mustGit(t, r.Dir, "commit-tree", tree, "-m", "chain"))
+	if err := r.WriteTreeTar(sha, io.Discard); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("err = %v, want ErrUnsafePath", err)
+	}
+}
+
+func TestInTreeSymlinksAllowed(t *testing.T) {
+	r, head := newRepo(t, map[string]string{
+		"lib/real.js":  "x",
+		"lib/alias.js": "->real.js",
+		"up/link":      "->../lib/real.js",
+		"self":         "->.",
+		"via/self/hop": "->../../lib",
+		"dangling":     "->does/not/exist",
+	})
+	if err := r.WriteTreeTar(head, io.Discard); err != nil {
+		t.Fatalf("in-tree links refused: %v", err)
+	}
+}
+
+func TestEmptyDirectoryKept(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"x": "x"})
+	empty := strings.TrimSpace(gitIn(t, r.Dir, "", "mktree"))
+	blob := strings.TrimSpace(gitIn(t, r.Dir, "x\n", "hash-object", "-w", "--stdin"))
+	tree := strings.TrimSpace(gitIn(t, r.Dir, "040000 tree "+empty+"\tempty\n100644 blob "+blob+"\tx\n", "mktree"))
+	sha := strings.TrimSpace(mustGit(t, r.Dir, "commit-tree", tree, "-m", "empty dir"))
+	var buf bytes.Buffer
+	if err := r.WriteTreeTar(sha, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := readTar(t, buf.Bytes())["empty/"]; !ok || f.typ != tar.TypeDir {
+		t.Error("empty directory missing from the tar")
+	}
+}

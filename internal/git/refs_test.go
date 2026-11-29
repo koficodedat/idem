@@ -69,6 +69,16 @@ func TestSelectAndSecretsRange(t *testing.T) {
 			t.Fatal("accepted")
 		}
 	})
+	t.Run("ref with unicode whitespace is not dropped", func(t *testing.T) {
+		ref := "refs/heads/feature\u00a0x"
+		refs := ParsePrePush(line(ref, old, ref, zero))
+		if len(refs) != 1 || refs[0].LocalRef != ref {
+			t.Fatalf("parsed %v", refs)
+		}
+		if _, err := Select(refs, head); err == nil {
+			t.Fatal("non-HEAD push with a unicode ref name was not refused")
+		}
+	})
 	t.Run("malformed lines skipped", func(t *testing.T) {
 		if got := ParsePrePush("garbage\n\n" + line("refs/heads/a", head, "refs/heads/a", old)); len(got) != 1 {
 			t.Fatalf("%v", got)

@@ -17,7 +17,8 @@ func IsZero(sha string) bool { return sha != "" && strings.Trim(sha, "0") == "" 
 func ParsePrePush(stdin string) []PushedRef {
 	var refs []PushedRef
 	for _, line := range strings.Split(stdin, "\n") {
-		f := strings.Fields(line)
+		// The protocol separates fields with single ASCII spaces; ref names may contain other whitespace.
+		f := strings.Split(strings.TrimRight(line, "\r"), " ")
 		if len(f) != 4 {
 			continue
 		}
