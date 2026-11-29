@@ -591,7 +591,7 @@ before implementation.
 - **Integration (`go test -tags docker`):** a temp git repo and worktree, a tiny public image pinned by digest,
   real hooks, and an `httptest` fake of the GitHub API; covers push → run → record → post → verify, reuse with a
   live job's needs, a failed later audit blocking attest, timeout, Ctrl-C and SIGKILL cleanup (orphan reaping),
-  `--network none`, proxy variables not leaking, hooks with idem missing.
+  the internal network (no route out, browsers online), proxy variables not leaking, hooks with idem missing.
 - **CI for idem itself:** idem dogfoods idem once v0 can (bootstrap: plain Actions until then).
 
 ## 11. Migration of addo, duly, puhls
