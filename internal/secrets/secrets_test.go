@@ -17,8 +17,8 @@ func TestRejectsUnknownWithAndOddRanges(t *testing.T) {
 			t.Errorf("range %q accepted", r)
 		}
 	}
-	if !rangeRe.MatchString("origin/main.." + strings.Repeat("a", 40)) {
-		t.Error("ordinary range rejected")
+	if !rangeRe.MatchString("origin/main.."+strings.Repeat("a", 40)) || !rangeRe.MatchString(strings.Repeat("a", 40)) {
+		t.Error("ordinary range or whole-history sha rejected")
 	}
 	if code, err := (Scan{}).Run(context.Background(), &log); code != 0 || err != nil {
 		t.Errorf("no ranges: %d %v", code, err)

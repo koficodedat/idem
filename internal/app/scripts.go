@@ -26,6 +26,15 @@ exec idem hook pre-push "$@"
 input=$(cat)
 case "$input" in *" refs/remotes/"*) ;; *) exit 0 ;; esac
 command -v idem >/dev/null 2>&1 || exit 0
+# Start idem only for a remote ref that moved to a commit this machine has run (fetches stay fast).
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
+want=no
+while read -r _old new ref; do
+  case "$ref" in refs/remotes/*) [ -d "$common/idem/runs/$new" ] && want=yes ;; esac
+done <<IDEM_REFS
+$input
+IDEM_REFS
+[ "$want" = yes ] || exit 0
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
 printf '%s\n' "$input" | idem hook reference-transaction committed >&2 || true
 exit 0

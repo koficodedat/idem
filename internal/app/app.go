@@ -186,13 +186,16 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	for _, j := range res.Live {
 		rec.Live = append(rec.Live, jobRec(j))
 	}
-	if errors.Is(runErr, runner.ErrInputsChanged) || errors.Is(runErr, runner.ErrImageMissing) || errors.Is(runErr, runner.ErrNotPinned) {
-		return out, runErr // nothing ran: no record
+	if runner.IsPrecondition(runErr) {
+		return out, runErr // nothing ran: no record, nothing to post
 	}
 	if err := a.Store.WriteRun(rec); err != nil {
 		return out, errors.Join(runErr, err)
 	}
 	out.Run = rec
+	if !rec.OK && rec.Mode == record.ModeContainer && !rec.Partial {
+		a.Store.ClearPosted(o.Sha) // a later success must be posted again
+	}
 	if rec.OK && !o.Native && !res.Partial {
 		p := record.Pass{Sha: o.Sha, Tree: tree, Image: record.ImageRef{Index: res.Index, Platform: res.Platform, Digest: res.Digest},
 			Idem: a.Version, StartedAt: rec.At.Add(-res.Duration), DurationMs: res.Duration.Milliseconds()}
@@ -251,20 +254,71 @@ func (a *App) DefaultBranch(remote string) string {
 	return "main"
 }
 
-// OnRemote reports whether sha is reachable from a remote-tracking branch (GitHub has the commit).
-func (a *App) OnRemote(sha string) (remote string, ok bool) {
-	out, err := a.Repo.Run("branch", "-r", "--contains", sha, "--format=%(refname:short)")
-	if err != nil || out == "" {
-		return "", false
-	}
-	for _, line := range strings.Split(out, "\n") {
-		if r, _, found := strings.Cut(strings.TrimSpace(line), "/"); found {
-			if _, _, gh := a.Repo.RemoteRepo(r); gh {
-				return r, true
-			}
+// Remotes lists the configured remote names.
+func (a *App) Remotes() []string {
+	out, _ := a.Repo.Run("remote")
+	return strings.Fields(out)
+}
+
+// RemoteOf splits a remote-tracking ref name ("<remote>/<branch>") into its remote, matching configured remote
+// names (which may contain "/"), longest first.
+func (a *App) RemoteOf(tracking string) (string, bool) {
+	best := ""
+	for _, r := range a.Remotes() {
+		if strings.HasPrefix(tracking, r+"/") && len(r) > len(best) {
+			best = r
 		}
 	}
-	return "", false
+	return best, best != ""
+}
+
+// RemotesHolding lists the GitHub remotes whose remote-tracking branches contain sha, one per GitHub repo.
+func (a *App) RemotesHolding(sha string) []string {
+	out, err := a.Repo.Run("branch", "-r", "--contains", sha, "--format=%(refname:short)")
+	if err != nil || out == "" {
+		return nil
+	}
+	var remotes []string
+	seenRepo := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		r, ok := a.RemoteOf(strings.TrimSpace(line))
+		if !ok {
+			continue
+		}
+		owner, name, gh := a.Repo.RemoteRepo(r)
+		if !gh || seenRepo[owner+"/"+name] {
+			continue
+		}
+		seenRepo[owner+"/"+name] = true
+		remotes = append(remotes, r)
+	}
+	return remotes
+}
+
+// Holds reports whether remote's tracking branches contain sha.
+func (a *App) Holds(remote, sha string) bool {
+	out, err := a.Repo.Run("branch", "-r", "--contains", sha, "--list", remote+"/*")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// ScanRange is the secrets range for a push of sha that the remote had at remoteSha (zeros or empty for a new
+// branch): <remote sha>..sha, else <remote>/<default>..sha when that resolves, else sha's whole history (an
+// empty repo, or no <remote>/HEAD). Never an empty scan.
+func (a *App) ScanRange(sha, remote, remoteSha string) string {
+	if remoteSha != "" && !git.IsZero(remoteSha) && a.Repo.HasCommit(remoteSha) {
+		return remoteSha + ".." + sha
+	}
+	if remote != "" {
+		base := remote + "/" + a.DefaultBranch(remote)
+		if _, err := a.Repo.Run("rev-parse", "--verify", "--quiet", "--end-of-options", base+"^{commit}"); err == nil {
+			return base + ".." + sha
+		}
+	}
+	return sha
+}
+
+func versionOK(have, min string) bool {
+	return min == "" || strings.HasSuffix(have, "-dev") || semver.Compare("v"+have, "v"+min) >= 0
 }
 
 func (a *App) github() (*github.Client, error) {
@@ -300,7 +354,10 @@ func (a *App) Attest(ctx context.Context, sha, remote string) (bool, string, err
 	}
 	var pass *record.Pass
 	if latest != nil && latest.OK {
-		if p := a.Store.ReadPass(sha); p != nil && p.Tree == tree {
+		// The pass must cover the whole key: this tree, the digest .idem.yml pins at this commit for the pass's
+		// platform, and an idem version the commit accepts.
+		if p := a.Store.ReadPass(sha); p != nil && p.Tree == tree && p.Image.Digest != "" &&
+			c.Image.Platforms[p.Image.Platform] == p.Image.Digest && versionOK(p.Idem, c.Idem) {
 			pass = p
 		}
 	}
@@ -316,7 +373,7 @@ func (a *App) Attest(ctx context.Context, sha, remote string) (bool, string, err
 	if err := gh.PostStatus(ctx, owner, name, sha, "success", desc, status.Context); err != nil {
 		return false, "", err
 	}
-	_ = a.Store.MarkPosted(sha, a.Now())
+	_ = a.Store.MarkPosted(owner, name, sha, a.Now())
 	a.repairCI(ctx, owner, name, sha)
 	return true, desc, nil
 }
@@ -342,6 +399,7 @@ func (a *App) PostFailure(ctx context.Context, sha, remote, tree string, failed 
 		failed = []string{"aborted"}
 	}
 	desc := status.Format(status.Attestation{Tree: tree, Failed: failed})
+	a.Store.ClearPosted(sha)
 	return gh.PostStatus(ctx, owner, name, sha, "failure", desc, status.Context)
 }
 

@@ -117,10 +117,10 @@ func TestIDsValidated(t *testing.T) {
 	if err := s.WriteRun(Run{ID: "../../x", Sha: shaA}); err == nil {
 		t.Error("run id with a path accepted")
 	}
-	if runs, _ := s.Runs("../.."); runs != nil || s.Posted("../x") {
+	if runs, _ := s.Runs("../.."); runs != nil || s.Posted("o", "r", "../x") {
 		t.Error("path-like sha read")
 	}
-	if err := s.MarkPosted("../x", now); err == nil {
+	if err := s.MarkPosted("o", "r", "../x", now); err == nil {
 		t.Error("path-like sha marked posted")
 	}
 	if s.FindReuse(shaA, Key{Tree: "../x"}, trees(nil)) != nil {
@@ -227,14 +227,21 @@ func TestPrune(t *testing.T) {
 	}
 }
 
-func TestPosted(t *testing.T) {
+func TestPostedPerRepository(t *testing.T) {
 	s := Store{Dir: t.TempDir()}
-	if s.Posted(shaA) {
+	if s.Posted("o", "r", shaA) {
 		t.Fatal("posted before marking")
 	}
-	s.MarkPosted(shaA, now)
-	if !s.Posted(shaA) {
-		t.Fatal("not posted after marking")
+	s.MarkPosted("o", "r", shaA, now)
+	if !s.Posted("o", "r", shaA) || s.Posted("fork", "r", shaA) {
+		t.Fatal("markers are per repository")
+	}
+	s.ClearPosted(shaA)
+	if s.Posted("o", "r", shaA) {
+		t.Fatal("ClearPosted kept a marker")
+	}
+	if err := s.MarkPosted("..", "r", shaA, now); err == nil {
+		t.Error("path-like owner accepted")
 	}
 }
 

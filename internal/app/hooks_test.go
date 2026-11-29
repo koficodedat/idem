@@ -21,6 +21,8 @@ import (
 
 var idemBin string
 
+var fakeDigest = "sha256:" + strings.Repeat("d", 64)
+
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "idem-bin-")
 	if err != nil {
@@ -123,7 +125,7 @@ func setupEnv(t *testing.T, gh *fakeGitHub, withIdem bool) *env {
 	e.mustGit("config", "commit.gpgsign", "false")
 	e.mustGit("remote", "add", "origin", "https://github.com/o/r.git")
 	e.mustGit("config", "url."+e.remote+".insteadOf", "https://github.com/o/r.git")
-	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: 'true'}]}}\n"), 0o644)
+	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte("version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  index: "+fakeDigest+"\n  platforms: {linux/arm64: "+fakeDigest+"}\njobs: {a: {steps: [{run: 'true'}]}}\n"), 0o644)
 	e.mustGit("add", ".idem.yml")
 	e.mustGit("commit", "-q", "-m", "first")
 	// Install the hooks with the real command.
@@ -148,7 +150,7 @@ func (e *env) recordPass(sha string) {
 	tree := e.mustGit("rev-parse", sha+"^{tree}")
 	s := e.store()
 	now := time.Now().UTC()
-	if err := s.WritePass(record.Pass{Sha: sha, Tree: tree, Image: record.ImageRef{Platform: "linux/arm64", Digest: "sha256:x"}, Idem: "0.0.0-dev", StartedAt: now, DurationMs: 9000}); err != nil {
+	if err := s.WritePass(record.Pass{Sha: sha, Tree: tree, Image: record.ImageRef{Platform: "linux/arm64", Digest: fakeDigest}, Idem: "0.0.0-dev", StartedAt: now, DurationMs: 9000}); err != nil {
 		e.t.Fatal(err)
 	}
 	if err := s.WriteRun(record.Run{ID: record.NewRunID(now), Sha: sha, Mode: record.ModeContainer, OK: true, At: now}); err != nil {
@@ -242,16 +244,54 @@ func TestHooksIgnoreAnInheritedGitDir(t *testing.T) {
 	sha := e.commit("inherited")
 	e.recordPass(sha)
 	otherGit := other.mustGit("rev-parse", "--path-format=absolute", "--git-dir")
-	cmd := exec.Command("git", "-C", e.work, "push", "-q", "--no-verify", "origin", "main")
-	cmd.Env = append(append(os.Environ(), e.vars...), "GIT_DIR="+filepath.Join(e.work, ".git"))
+	// Push from e while the environment points git's hooks at another repository: the hook must still act on
+	// e (the checkout it runs in), not on other.
+	cmd := exec.Command("git", "--git-dir="+filepath.Join(e.work, ".git"), "--work-tree="+e.work, "push", "-q", "--no-verify", "origin", "main")
+	cmd.Dir = e.work
+	cmd.Env = append(append(os.Environ(), e.vars...), "GIT_DIR="+otherGit, "GIT_WORK_TREE="+other.work)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	_ = otherGit
-	if gh.count() != 1 {
-		t.Errorf("%d posts", gh.count())
+	if gh.count() != 1 || !strings.HasSuffix(gh.posts[0]["path"], sha) {
+		t.Errorf("posts %v: the hook didn't act on the pushing checkout", gh.posts)
 	}
-	if _, err := os.Stat(filepath.Join(otherGit, "idem")); err == nil {
-		t.Error("records written to another repository")
+	if _, err := os.Stat(filepath.Join(otherGit, "idem", "posted")); err == nil {
+		t.Error("records written to the other repository")
+	}
+}
+
+func TestSecondGitHubRemoteGetsItsOwnStatus(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e := setupEnv(t, gh, true)
+	fork := filepath.Join(t.TempDir(), "fork.git")
+	exec.Command("git", "init", "-q", "--bare", "-b", "main", fork).Run()
+	e.mustGit("remote", "add", "fork", "https://github.com/me/r.git")
+	e.mustGit("config", "url."+fork+".insteadOf", "https://github.com/me/r.git")
+	sha := e.commit("two-remotes")
+	e.recordPass(sha)
+	e.mustGit("push", "-q", "--no-verify", "origin", "main")
+	e.mustGit("push", "-q", "--no-verify", "fork", "main")
+	if gh.count() != 2 || !strings.Contains(gh.posts[0]["path"], "/repos/o/r/") || !strings.Contains(gh.posts[1]["path"], "/repos/me/r/") {
+		t.Fatalf("posts %v", gh.posts)
+	}
+}
+
+func TestFetchDoesNotStartIdemWithoutRuns(t *testing.T) {
+	e := setupEnv(t, newFakeGitHub(t), true)
+	// Replace idem on PATH with a stub that leaves a trace if the hook starts it.
+	stubDir := t.TempDir()
+	trace := filepath.Join(stubDir, "started")
+	os.WriteFile(filepath.Join(stubDir, "idem"), []byte("#!/bin/sh\ntouch "+trace+"\n"), 0o755)
+	e.vars = append(e.vars, "PATH="+stubDir+":"+os.Getenv("PATH"))
+	clone := t.TempDir()
+	exec.Command("git", "clone", "-q", e.remote, clone).Run()
+	for i := range 5 {
+		os.WriteFile(filepath.Join(clone, "f"), []byte{byte('a' + i)}, 0o644)
+		exec.Command("git", "-C", clone, "-c", "user.email=t@x", "-c", "user.name=t", "commit", "-qam", "x", "--allow-empty").Run()
+		exec.Command("git", "-C", clone, "push", "-q", "origin", "HEAD:refs/heads/b"+string(rune('0'+i))).Run()
+	}
+	e.mustGit("fetch", "-q", "origin")
+	if _, err := os.Stat(trace); err == nil {
+		t.Error("the reference-transaction hook started idem for refs with no runs")
 	}
 }

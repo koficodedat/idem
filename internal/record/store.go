@@ -211,21 +211,43 @@ func (s Store) LatestFull(sha string) (*Run, error) {
 	return nil, nil
 }
 
-// MarkPosted records that success was posted for sha (the hook posts once).
-func (s Store) MarkPosted(sha string, at time.Time) error {
-	if !hexID.MatchString(sha) {
-		return fmt.Errorf("record: bad sha %q", sha)
+var repoPart = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func (s Store) postedPath(owner, name, sha string) (string, bool) {
+	if !hexID.MatchString(sha) || !repoPart.MatchString(owner) || !repoPart.MatchString(name) || owner == ".." || name == ".." {
+		return "", false
 	}
-	return writeFile(filepath.Join(s.Dir, "posted", sha), []byte(at.UTC().Format(time.RFC3339)+"\n"))
+	return filepath.Join(s.Dir, "posted", owner, name, sha), true
 }
 
-// Posted reports whether success was posted for sha.
-func (s Store) Posted(sha string) bool {
-	if !hexID.MatchString(sha) {
+// MarkPosted records that success was posted for sha to owner/name (the hook posts once per repository).
+func (s Store) MarkPosted(owner, name, sha string, at time.Time) error {
+	p, ok := s.postedPath(owner, name, sha)
+	if !ok {
+		return fmt.Errorf("record: bad repository %s/%s or sha %q", owner, name, sha)
+	}
+	return writeFile(p, []byte(at.UTC().Format(time.RFC3339)+"\n"))
+}
+
+// Posted reports whether success was posted for sha to owner/name.
+func (s Store) Posted(owner, name, sha string) bool {
+	p, ok := s.postedPath(owner, name, sha)
+	if !ok {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(s.Dir, "posted", sha))
+	_, err := os.Stat(p)
 	return err == nil
+}
+
+// ClearPosted forgets every success posted for sha: after a failure it must be posted again (§7.1).
+func (s Store) ClearPosted(sha string) {
+	if !hexID.MatchString(sha) {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(s.Dir, "posted", "*", "*", sha))
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
 }
 
 func writeJSON(path string, v any) error {

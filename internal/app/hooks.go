@@ -42,15 +42,17 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 		return HookOK // tags and deletions are not gated
 	}
 	_, _, onGitHub := a.Repo.RemoteRepo(remote)
-	named := !strings.Contains(remote, "/") && !strings.Contains(remote, ":")
-	branch := a.DefaultBranch(remote)
+	named := false
+	for _, r := range a.Remotes() {
+		named = named || r == remote
+	}
+	scanRemote := remote
+	if !named {
+		scanRemote = "" // a bare URL has no remote-tracking refs: scan against the remote sha or the whole history
+	}
 	var ranges []string
 	for _, p := range pushes {
-		r := git.SecretsRange(p, remote, branch, a.Repo.HasCommit(p.RemoteSha))
-		if !named { // a bare URL has no remote-tracking refs to scan against
-			r = git.SecretsRange(git.PushedRef{LocalSha: p.LocalSha, RemoteSha: p.RemoteSha}, "origin", a.DefaultBranch("origin"), a.Repo.HasCommit(p.RemoteSha))
-		}
-		ranges = appendUnique(ranges, r)
+		ranges = appendUnique(ranges, a.ScanRange(p.LocalSha, scanRemote, p.RemoteSha))
 	}
 	out, err := a.Run(ctx, RunOptions{Sha: head, Ranges: ranges})
 	defer a.View.Close()
@@ -61,19 +63,18 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	case errors.Is(err, runner.ErrImageMissing):
 		a.View.Footer("idem: " + err.Error() + ". The hook never pulls (a first pull can take minutes); pull, then push again.")
 		return HookRefused
-	case errors.Is(err, ErrTooOld), errors.Is(err, runner.ErrNotPinned):
-		a.View.Footer("idem: " + err.Error())
-		return HookRefused
-	case out == nil:
-		a.View.Footer("idem: " + err.Error())
+	case out == nil || runner.IsPrecondition(err):
+		// Nothing ran (unpinned image, no image for this platform, idem too old, Docker failing at setup…):
+		// nothing is recorded or posted, so another machine's valid status is never overwritten.
+		a.View.Footer("idem: " + err.Error() + "; the push is cancelled (nothing ran)")
 		return HookRefused
 	}
 	res := out.Result
 	failed := !res.OK || err != nil
 	if failed {
-		if r, onRemote := a.OnRemote(head); onRemote {
-			// GitHub already has this commit (a re-push): a failure must supersede any earlier success.
-			if perr := a.PostFailure(ctx, head, r, out.Tree, res.Failed(out.Config.JobOrder)); perr != nil {
+		if onGitHub && named && a.Holds(remote, head) {
+			// The pushed-to repo already has this commit (a re-push): a failure must supersede any earlier success.
+			if perr := a.PostFailure(ctx, head, remote, out.Tree, res.Failed(out.Config.JobOrder)); perr != nil {
 				a.View.Note("idem: could not post the failure status: " + perr.Error())
 			}
 		}
@@ -119,25 +120,26 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 		if len(f) != 3 || !strings.HasPrefix(f[2], "refs/remotes/") || git.IsZero(f[1]) {
 			continue
 		}
-		rest := strings.TrimPrefix(f[2], "refs/remotes/")
-		remote, branch, ok := strings.Cut(rest, "/")
-		if !ok || branch == "HEAD" {
+		tracking := strings.TrimPrefix(f[2], "refs/remotes/")
+		remote, ok := a.RemoteOf(tracking)
+		if !ok || strings.HasSuffix(tracking, "/HEAD") {
 			continue
 		}
 		moves = append(moves, move{remote, f[1]})
 	}
 	seen := map[string]bool{}
 	for _, m := range moves {
-		key := m.remote + " " + m.sha
-		if seen[key] || a.Store.Posted(m.sha) {
+		if seen[m.remote+" "+m.sha] {
 			continue
 		}
-		seen[key] = true
-		if _, _, gh := a.Repo.RemoteRepo(m.remote); !gh {
-			continue
-		}
+		seen[m.remote+" "+m.sha] = true
+		// Cheapest checks first: this hook also runs on fetches.
 		if latest, err := a.Store.LatestFull(m.sha); err != nil || latest == nil || !latest.OK {
-			continue // nothing this machine can vouch for: quiet (this hook also runs on every fetch)
+			continue // nothing this machine can vouch for: quiet
+		}
+		owner, name, gh := a.Repo.RemoteRepo(m.remote)
+		if !gh || a.Store.Posted(owner, name, m.sha) {
+			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		posted, why, err := a.Attest(pctx, m.sha, m.remote)
@@ -146,7 +148,7 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 		case err != nil:
 			fmt.Fprintf(a.Out, "idem: could not post the status for %s (%v); run `idem attest %s`\n", short(m.sha), err, short(m.sha))
 		case posted:
-			fmt.Fprintf(a.Out, "idem: posted idem success for %s\n", short(m.sha))
+			fmt.Fprintf(a.Out, "idem: posted idem success for %s to %s/%s\n", short(m.sha), owner, name)
 		case why != "":
 			fmt.Fprintf(a.Out, "idem: not posting for %s: %s\n", short(m.sha), why)
 		}

@@ -43,10 +43,10 @@ func resolveSha(a *app.App, args []string) (string, error) {
 	return sha, nil
 }
 
-// statusRemote is the GitHub remote that holds sha (or origin when it is a GitHub remote).
+// statusRemote is a GitHub remote that holds sha (or origin when it is a GitHub remote).
 func statusRemote(a *app.App, sha string) string {
-	if r, ok := a.OnRemote(sha); ok {
-		return r
+	if rs := a.RemotesHolding(sha); len(rs) > 0 {
+		return rs[0]
 	}
 	if _, _, ok := a.Repo.RemoteRepo("origin"); ok {
 		return "origin"
@@ -75,16 +75,10 @@ func newRun() *cobra.Command {
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			var ranges []string
-			if r := statusRemote(a, sha); r != "" {
-				base := r + "/" + a.DefaultBranch(r)
-				if _, err := a.Repo.Run("rev-parse", "--verify", "--quiet", base); err == nil {
-					ranges = []string{base + ".." + sha}
-				}
-			}
+			ranges := []string{a.ScanRange(sha, statusRemote(a, sha), "")}
 			out, runErr := a.Run(ctx, app.RunOptions{Sha: sha, Only: args, Native: native, Keep: keep, Parallel: parallel, Ranges: ranges})
-			if out == nil || errors.Is(runErr, runner.ErrInputsChanged) || errors.Is(runErr, runner.ErrImageMissing) {
-				return &ExitError{Code: ExitUsage, Err: runErr}
+			if out == nil || runner.IsPrecondition(runErr) {
+				return &ExitError{Code: ExitUsage, Err: runErr} // nothing ran: nothing recorded or posted
 			}
 			res := out.Result
 			ok := res.OK && runErr == nil
@@ -94,7 +88,7 @@ func newRun() *cobra.Command {
 			}
 			a.View.Footer(verdict)
 			if !native && !res.Partial {
-				if remote, onRemote := a.OnRemote(sha); onRemote {
+				for _, remote := range a.RemotesHolding(sha) {
 					if ok {
 						posted, why, err := a.Attest(ctx, sha, remote)
 						switch {
@@ -148,6 +142,9 @@ func newAttest() *cobra.Command {
 			if remote == "" {
 				return &ExitError{Code: ExitUsage, Err: errors.New("no GitHub remote holds this commit; push it first, or pass --remote")}
 			}
+			if _, _, gh := a.Repo.RemoteRepo(remote); !gh {
+				return &ExitError{Code: ExitUsage, Err: fmt.Errorf("remote %s is not a github.com repository", remote)}
+			}
 			posted, why, err := a.Attest(cmd.Context(), sha, remote)
 			if err != nil {
 				return &ExitError{Code: ExitFailed, Err: err}
@@ -190,7 +187,12 @@ func newStatus() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rep := statusReport{Sha: sha, Pass: a.Store.ReadPass(sha), Posted: a.Store.Posted(sha)}
+			rep := statusReport{Sha: sha, Pass: a.Store.ReadPass(sha)}
+			if r := statusRemote(a, sha); r != "" {
+				if owner, name, ok := a.Repo.RemoteRepo(r); ok {
+					rep.Posted = a.Store.Posted(owner, name, sha)
+				}
+			}
 			rep.Tree, _ = a.Repo.Tree(sha)
 			rep.Latest, _ = a.Store.LatestFull(sha)
 			if r := statusRemote(a, sha); r != "" {

@@ -29,7 +29,8 @@ type Scan struct {
 	Name   string // container name prefix
 }
 
-var rangeRe = regexp.MustCompile(`^[0-9A-Za-z/_.-]+\.\.[0-9a-f]{40,64}$`)
+// A range is <base>..<sha>, or a bare sha for its whole history (when there is no base to scan against).
+var rangeRe = regexp.MustCompile(`^([0-9A-Za-z/_.-]+\.\.)?[0-9a-f]{40,64}$`)
 
 // Run scans every range; it returns 0 when nothing is found, gitleaks' exit code otherwise.
 func (s Scan) Run(ctx context.Context, log io.Writer) (int, error) {
@@ -75,8 +76,11 @@ func (s Scan) Run(ctx context.Context, log io.Writer) (int, error) {
 			return -1, fmt.Errorf("idem/secrets: refusing range %q", r)
 		}
 		// gitleaks treats an unknown revision as an empty scan and passes; both ends must resolve first.
-		base, tip, _ := strings.Cut(r, "..")
-		for _, rev := range []string{base, tip} {
+		revs := []string{r}
+		if base, tip, ok := strings.Cut(r, ".."); ok {
+			revs = []string{base, tip}
+		}
+		for _, rev := range revs {
 			if _, err := s.Repo.Run("rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}"); err != nil {
 				return -1, fmt.Errorf("idem/secrets: %s does not resolve to a commit here (fetch it, or scan another range)", rev)
 			}
