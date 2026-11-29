@@ -2,8 +2,45 @@
 
 > Same commit, same result, on any machine.
 
-idem makes your machine the CI for your own repos: gates run before a push inside a container image pinned by
-digest, the result records what produced it, and a small GitHub Actions step accepts it only for exactly that
-commit.
+idem makes your machine the CI for your own repos. Before a push leaves the machine, idem runs the repo's gates
+inside a container image pinned by digest, on exactly the committed tree, and records what produced the result.
+After the push it posts an `idem` commit status; a small step in GitHub Actions accepts it only when a trusted
+login posted a success naming exactly that commit's tree. The slow checks (end-to-end tests, audits, secret
+scans) stop costing Actions minutes, and anyone with the same commit and image can re-run it and compare.
 
-Status: design phase. See the open design PR.
+- **Reproducible:** one image per platform, pinned by digest; jobs see only the committed tree, no host
+  environment, no network unless a job asks for it (and then only to download what the lockfile pins).
+- **Honest about what it proves:** the status is a claim by a trusted machine, with the tree, image, idem
+  version and output checksums recorded so it can be checked, not a proof.
+- **Fast enough to live with:** a re-push of the same tree reuses the pass and only re-runs the live checks
+  (audit, secrets).
+
+## Install
+
+```sh
+brew install koficodedat/tap/idem
+```
+
+or `go install github.com/koficodedat/idem/cmd/idem@latest`. idem needs `git` and a Docker-API runtime (Docker
+Desktop, OrbStack, Colima or Podman's Docker socket).
+
+## Quick start (a pnpm repo)
+
+```sh
+idem init        # writes .idem.yml, .idem/Dockerfile, the image workflow and the git hooks
+                 # and prints the GitHub settings to add by hand
+git push         # merge the image workflow; it builds the gate image
+idem image bump  # pin the image it built; commit and push
+idem image pull
+git push         # from now on every push runs the gates first
+```
+
+Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`.
+
+## Docs
+
+- [Design](docs/design.md): how it works and why, including what the trust model does and doesn't give.
+- [Measurements](docs/measurements.md): container run times for real repos.
+- [Releasing](docs/releasing.md).
+
+Apache-2.0.
