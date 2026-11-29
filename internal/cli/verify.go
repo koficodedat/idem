@@ -61,12 +61,13 @@ func newVerify() *cobra.Command {
 			api := &github.Client{Token: token}
 			ctx := cmd.Context()
 			ownerType := ""
-			if strings.TrimSpace(os.Getenv("IDEM_TRUSTED")) == "" {
+			listed := verify.ParseTrusted(os.Getenv("IDEM_TRUSTED"))
+			if len(listed) == 0 { // unset, or only commas and spaces: the owner fallback needs the owner type
 				if ownerType, err = api.OwnerType(ctx, owner, name); err != nil {
 					return &ExitError{Code: ExitFailed, Err: fmt.Errorf("reading the repo owner: %w", err)}
 				}
 			}
-			trusted, err := verify.Trusted(os.Getenv("IDEM_TRUSTED"), owner, ownerType)
+			trusted, err := verify.Trusted(listed, owner, ownerType)
 			if err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "::error::%v\n", err)
 				return &ExitError{Code: ExitFailed}

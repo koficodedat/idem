@@ -90,13 +90,62 @@ func TestRunOnMainUsesMergedPR(t *testing.T) {
 }
 
 func TestTrusted(t *testing.T) {
-	if got, _ := Trusted(" a, b ,,", "owner", "User"); strings.Join(got, ",") != "a,b" {
+	if got, _ := Trusted(ParseTrusted(" a, b ,,"), "owner", "User"); strings.Join(got, ",") != "a,b" {
 		t.Errorf("list %v", got)
 	}
-	if got, _ := Trusted("", "kofi", "User"); strings.Join(got, ",") != "kofi" {
+	if got, _ := Trusted(ParseTrusted(""), "kofi", "User"); strings.Join(got, ",") != "kofi" {
 		t.Errorf("owner fallback %v", got)
 	}
-	if _, err := Trusted("", "tuulbelt", "Organization"); err == nil || !strings.Contains(err.Error(), "set the repository variable IDEM_TRUSTED") {
-		t.Errorf("org without IDEM_TRUSTED: %v", err)
+	if len(ParseTrusted(" , ,")) != 0 {
+		t.Error("commas and spaces parsed as logins")
+	}
+	if _, err := Trusted(ParseTrusted(", "), "tuulbelt", "Organization"); err == nil || !strings.Contains(err.Error(), "set the repository variable IDEM_TRUSTED") {
+		t.Errorf("org with an empty IDEM_TRUSTED: %v", err)
+	}
+}
+
+func TestCommitLookupRetriesUntilTheDeadline(t *testing.T) {
+	c := &clock{t0}
+	api := &fakeAPI{tree: tree, treeErrs: 6, statuses: func(string, int) []github.Status {
+		return []github.Status{st(1, "success", ok(tree), "koficodedat", t0)}
+	}}
+	if v := Run(context.Background(), api, params(c)); v.Kind != Pass {
+		t.Fatalf("a lookup that recovers after 30 s must pass within a 4 min wait: %+v", v)
+	}
+}
+
+type flakyPulls struct{ fakeAPI }
+
+func (f *flakyPulls) PullsForCommit(context.Context, string, string, string) ([]github.Pull, error) {
+	return nil, errors.New("pulls broken")
+}
+
+func TestMainOwnStatusDoesNotNeedPulls(t *testing.T) {
+	c := &clock{t0}
+	api := &flakyPulls{fakeAPI{tree: tree, statuses: func(string, int) []github.Status {
+		return []github.Status{st(1, "success", ok(tree), "koficodedat", t0)}
+	}}}
+	p := params(c)
+	p.IsMain = true
+	if v := Run(context.Background(), api, p); v.Kind != Pass || c.t != t0 {
+		t.Fatalf("%+v after %s", v, c.t.Sub(t0))
+	}
+}
+
+type failingStatuses struct{ fakeAPI }
+
+func (f *failingStatuses) Statuses(context.Context, string, string, string) ([]github.Status, error) {
+	f.polls++
+	return nil, errors.New("boom")
+}
+
+func TestCancelStopsTheErrorRetries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	api := &failingStatuses{fakeAPI{tree: tree}}
+	p := params(&clock{t0})
+	p.Sleep = func(context.Context, time.Duration) {} // returns at once, like time.After on a done context
+	if v := Run(ctx, api, p); v.Kind != Fail || !strings.Contains(v.Message, "cancelled") || api.polls > 1 {
+		t.Fatalf("%+v after %d polls", v, api.polls)
 	}
 }
