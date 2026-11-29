@@ -48,7 +48,8 @@ type RunSpec struct {
 	Script    string // run with sh -c
 	Env       map[string]string
 	Network   bool   // true: the default bridge network (internet access)
-	NetHolder string // when !Network: the run's network holder container (see CLI.StartNetHolder); required
+	NetHolder string // when !Network: the run's network holder container (see CLI.StartNetHolder)
+	NetNone   bool   // no network at all (for tools that need no online state, like gitleaks); overrides NetHolder
 	Shm       string
 	Mounts    []Mount
 	Labels    map[string]string
@@ -58,7 +59,11 @@ type RunSpec struct {
 // No --rm: artifacts are copied out after the job, then idem removes the container.
 func RunArgs(s RunSpec) []string {
 	args := []string{"run", "--name", s.Name, "--init"}
-	if !s.Network {
+	switch {
+	case s.Network:
+	case s.NetNone:
+		args = append(args, "--network", "none")
+	default:
 		args = append(args, "--network", "container:"+s.NetHolder)
 	}
 	if s.Shm != "" {
