@@ -1,0 +1,662 @@
+# idem — design (v0)
+
+> Same commit, same result, on any machine.
+
+Status: **draft for review, revision 5** (after three CodeRabbit reviews and two independent review passes; see
+§14). Decisions referenced as D-n are in the project decisions log (to be copied into this repo as
+`docs/decisions.md`). Anything marked **Proposed** is a choice this document makes that has not been confirmed
+yet; comment on it.
+
+## 1. What idem is
+
+idem makes each developer's machine the CI for their own repos. Before a push leaves the machine, idem runs the
+repo's gates inside a container image pinned by digest, records what produced the result, and posts a GitHub
+commit status. A small verify step in GitHub Actions accepts that status only when it names exactly the commit's
+tree and was posted by a trusted login. Expensive checks (e2e, audit, secrets) stop costing Actions minutes, and
+the result is reproducible: anyone with the same commit and image can re-run it and compare.
+
+It replaces the three drifted copies of `local-ci` in alpha, beta and gamma (D-8), and a first adopter uses it from day
+one.
+
+### Goals (v0)
+
+1. One binary (`idem`, Go, D-12) driven by one config file (`.idem.yml`, D-14).
+2. Gates run in an OCI image pinned by digest; arm64 and amd64 both accepted (D-11, D-16).
+3. A pass record keyed by what produced it: tree, per-platform image digest, idem version.
+4. A merge-unlocking commit status, posted by idem only for container-mode runs, accepted only from trusted
+   logins (D-19). §7.4 says what this does and does not guarantee.
+5. A friendly CLI: `init`, live run view, `doctor` (D-13).
+6. Parity with today's T1 in alpha/beta/gamma, so the T1 runner, hooks and verify step can be retired. Most of
+   the shared modules stay until the T2/T3 follow-up, because `tiers.ts` imports them (§11).
+
+### Non-goals (v0)
+
+- Running `.github/workflows` files (D-14; that is nektos/act's job, and it cannot be reproducible).
+- T2/T3 (e2e against preview/production). Very close follow-up as post-deploy jobs (D-18); until then each
+  repo keeps its own T2/T3 scripts (§11).
+- Web UI (near-term roadmap, D-13), terminal dashboard (dropped), GitHub App (D-19).
+- Building gate images locally (D-16). Apple's `container` runtime (D-15).
+- Windows hosts, git submodules, git LFS. idem refuses clearly rather than half-working.
+
+## 2. How a push flows
+
+```
+git push
+  │
+  ├─ .githooks/pre-push ─► idem hook pre-push
+  │     1. select: branch pushes only; each must be HEAD (else refuse, say why)
+  │     2. key = (tree, image platform digest, idem version)
+  │        └─ trusted pass record with this key? → reuse: run live jobs + the jobs they need (§6.3)
+  │     3. export the commit's tree into a fresh container volume (§4.3)
+  │     4. run jobs (DAG from `needs`; live jobs last), live view on the terminal
+  │     5. write a run record; all green → also a pass record; any red → push aborted, log tail shown
+  │
+  ├─ git sends the refs
+  │
+  └─ .githooks/reference-transaction ─► idem hook posted   (never fails; exit 0)
+        refs/remotes/<remote>/<branch> updated to a sha that may be attested (§6.4)
+        → post status `idem` = success to the GitHub repo of <remote>'s URL
+        then rerun any failed `pull_request` ci run on that sha
+
+GitHub Actions (ci.yml, the required `ci` check)
+  └─ uses: koficodedat/idem/verify@<commit sha>
+        polls for the `idem` status (default 4 min), checks poster ∈ trusted, tree, platform, version
+```
+
+The push itself is blocked while the gates run, as today. A run that fails or is interrupted never posts success.
+
+**Remotes.** Any named remote whose URL is a `github.com` repo gets a status, posted to that repo. A push to a
+non-GitHub remote, or to a bare URL (`git push https://…`, which updates no remote-tracking ref, so the
+reference-transaction hook never fires), still runs the gates, and the pre-push output ends with
+"no status posted: run `idem attest` after the push". `idem doctor` lists the remotes and which ones get a status.
+
+**Hooks stay safe** (today's `hooks.test.ts` guarantees, kept as tests): if `idem` is not on `PATH`, pre-push
+refuses with the install command and reference-transaction exits 0 silently, so ordinary git never breaks; an
+inherited `GIT_DIR`/`GIT_WORK_TREE` (git sets these for hooks in linked worktrees) is resolved, never passed on.
+
+## 3. The config file: `.idem.yml`
+
+GitHub Actions vocabulary, strict subset (D-14). Unknown keys are an error, not a warning.
+
+```yaml
+version: 1
+idem: 0.1.0                     # minimum idem version for this repo (§6.3, §7.3)
+
+image:                          # written by `idem image bump`, never by hand (§8)
+  ref: ghcr.io/koficodedat/beta-ci
+  inputs:                       # what the image is built from (§8)
+    files: [.idem/Dockerfile, .nvmrc]
+    package-json: [packageManager]
+    lockfile-packages: ["@playwright/test"]
+  inputs-hash: sha256:77e0…     # of the above at bump time; must match the tree
+  index: sha256:3f1c…
+  platforms:
+    linux/arm64: sha256:9ab0…
+    linux/amd64: sha256:c47d…
+
+env:                            # the jobs' whole environment, besides IDEM=1 and HOME (§4.4)
+  CI: "1"
+  TZ: America/Chicago           # `init` writes the host's values; what the tests were written against
+  LANG: en_US.UTF-8
+
+jobs:
+  install:
+    network: true               # default false
+    cache: [/root/.local/share/pnpm/store]   # only network jobs may mount a cache (§4.3)
+    env:
+      npm_config_side_effects_cache: "false"  # written by init; see §4.3
+    steps:
+      - run: pnpm install --frozen-lockfile
+  check:
+    needs: [install]
+    steps:
+      - run: pnpm run check
+  typecheck:
+    needs: [check]
+    steps:
+      - run: pnpm run typecheck
+  unit:
+    needs: [typecheck]
+    steps:
+      - run: pnpm test
+  build:
+    needs: [unit]
+    outputs: [dist/]            # checksummed into the pass record (§6.2)
+    steps:
+      - run: pnpm build
+  e2e:
+    needs: [build]
+    exclusive: e2e              # one at a time on this machine, across repos and worktrees (§4.5)
+    timeout: 7m
+    shm: 1g                     # /dev/shm for Chromium (§4.4); default 1g
+    artifacts: [test-results/, playwright-report/]   # copied out after the job (§4.3)
+    steps:
+      - run: pnpm exec playwright test
+  audit:
+    live: true                  # every push, even on reuse; outside the reproducibility claim
+    network: true
+    needs: [install]
+    steps:
+      - run: pnpm audit --audit-level high
+  secrets:
+    live: true
+    uses: idem/secrets          # built-in: gitleaks over the pushed range (§4.6)
+
+limits:
+  run: 9m                       # whole run incl. lock waits, excluding the image pull; default 9m
+  job: 5m                       # default per job; a job's `timeout` overrides (lock waits excluded)
+```
+
+These defaults are placeholders until measured (§13): today beta's T1 takes 220–361 s on warm `node_modules`,
+and in a container every run installs from the cache.
+
+Rules:
+
+- `needs` forms a DAG; cycles and unknown names are config errors. Non-live jobs whose needs are met run in
+  parallel, up to `--parallel` (default 2, **Proposed**, to be measured on the three repos). `init` writes
+  today's order (install → check → typecheck → unit → build in sequence, then e2e), so parallelism only helps once
+  a repo relaxes that chain; the measurements decide whether `init` should.
+- **Live jobs run after every non-live job has finished**, each alone. They are quick (seconds) and some write to
+  the workspace (`pnpm audit --ignore` rewrites `pnpm-workspace.yaml`), so they must not interleave with the
+  reproducible jobs.
+- A live job may `need` non-live jobs (audit needs install). On reuse those needed jobs run again so the live
+  job has its inputs (§6.3). A non-live job may not need a live one (config error): the reproducible result must
+  not depend on inputs that change without a commit.
+- A job fails at its first failing step; dependents are skipped; independent jobs still finish, so every
+  failure is reported in one run (today's group B behaviour).
+- Steps: `run` (a shell line, `sh -c` in the image) or `uses` (an idem built-in; v0 has only `idem/secrets`).
+  Marketplace actions are not supported.
+- `env` at top level, job or step level, as in Actions. No `${{ }}` expressions. No secrets: values are plain
+  text committed to the repo.
+- **Different from Actions, on purpose:** all jobs of a run share one workspace (the exported tree), so
+  `install`'s `node_modules` is there for `check`. Jobs that run in parallel can see each other's writes; the
+  config author orders jobs that write the same paths. The docs say this in the first paragraph.
+
+`idem init` drafts this file from the repo (package manager, `.nvmrc`, `package.json` scripts) and, if present,
+from `.github/workflows/ci.yml`'s plain `run:` steps — a starting point, not a promise of identical behaviour.
+
+## 4. Running jobs
+
+### 4.1 Runtime
+
+Any Docker-API runtime: Docker Desktop, OrbStack, Colima, Podman's compatible socket (D-15). idem shells out to
+the `docker` CLI (honours `docker context`), rather than linking the Docker SDK: one code path, fewer
+dependencies, and the user's existing context and credentials just work. `doctor` reports which runtime and
+context are active.
+
+### 4.2 Image resolution and pull
+
+`.idem.yml` lists the index digest and one digest per platform (written by `idem image bump`, which reads the
+index once). idem runs the digest for the host platform (`linux/arm64` on Apple Silicon, `linux/amd64`
+elsewhere) and records it. A host platform not listed is an error naming the platforms that are. Pulls are by
+digest only.
+
+The git hooks never pull: a missing image makes pre-push refuse with "run `idem image pull` (≈ size), then push
+again", so a multi-GB first pull can't push a hook past an agent's 10-minute tool timeout. Interactive
+`idem run` pulls with a progress line before the run clock starts.
+
+**Image inputs check.** Before a container run, idem computes the image inputs hash from the tree (§8). If it
+differs from `image.inputs-hash`, the pinned image was built from other inputs (a `.nvmrc` or Playwright bump not
+yet rebuilt), so a pass would vouch for the wrong toolchain. idem then runs nothing, records nothing, and lets the
+push through with: "image inputs changed: the image for them builds on this PR; then `idem image bump` and push
+again". No status is posted, so `ci` stays red until that second push.
+
+### 4.3 Workspace
+
+The gates never touch the developer's checkout.
+
+1. The commit's tree is streamed into a fresh named volume as a tar idem writes itself from
+   `git ls-tree -r -z` + `git cat-file --batch` (file modes and symlinks kept). Not `git archive`: it honours
+   `.gitattributes` `export-ignore` (committed tests could vanish) and `export-subst` (content would depend on the
+   commit, not the tree). The workspace is exactly the tree. Gitlinks (submodules) are refused (non-goal).
+2. Every job runs in its own container from the pinned image, with that volume at `/work`.
+3. After each job, its `artifacts:` paths are copied out (`docker cp`) to `<git-common-dir>/idem/logs/<sha>/<run>/`
+   — Playwright traces and reports survive the volume.
+4. The volume is deleted after the run (kept with `--keep` for debugging).
+
+Every container and volume carries the labels `idem.run=<run id>` and `idem.pid=<idem's pid>`. At startup idem
+removes labelled containers and volumes whose pid is gone. This covers an idem killed outright (an agent's tool
+timeout sends SIGKILL; containers are not idem's child processes and would otherwise keep running).
+
+Why a volume: the checkout's `node_modules` holds macOS binaries that a Linux container must not overwrite; file
+sharing from macOS into the VM is slow for many small files; and the developer can keep editing, switch branches
+or push from another worktree while gates run. This also removes today's "HEAD moved during the run" abort.
+
+**Dirty trees** are no longer refused, because the gates read only the commit. Instead every run prints, when
+true, "testing commit 3f1c2ab; 3 uncommitted files are not included", so nobody believes they tested edits on
+screen. (`--native` tests the working tree, edits included, and says so.)
+
+**Caches:** a named volume per (image platform digest, cache path), mounted only into network jobs (install).
+Downloaded packages are checked against the lockfile's integrity hashes, but pnpm's side-effects cache stores
+packages *after* their install scripts ran, which those hashes don't cover; `init` turns it off
+(`npm_config_side_effects_cache=false`) so one branch's install scripts can't change what another branch gets.
+The cache is still writable state shared between runs of different branches; `idem cache clear` resets it (§7.4).
+
+**Install time (Proposed, decided by measurement).** Every container run installs into a fresh workspace, and
+on reuse install runs again for audit. If that makes pushes much slower than today, the fallback is a
+`node_modules` volume filled once by a normal install and mounted into later runs. Its key must cover every
+tracked file the install can read, not just the lockfile: platform digest + the lockfile, every `package.json`,
+`pnpm-workspace.yaml`, `.npmrc`, `patches/`, and any file a lifecycle script names. Later runs get a private copy
+(never the shared volume), so one run's writes can't reach the next. The measurement spike in the implementation
+plan comes first; if the plain install is fast enough, none of this is built.
+
+### 4.4 Environment and network
+
+- A container gets the image's own `ENV` (`PATH`, `PLAYWRIGHT_BROWSERS_PATH`, …), the config's `env`, and
+  `IDEM=1`; `HOME` is the image user's. No host variable crosses over: a compromised dependency finds no token, SSH agent or cloud credential to take. idem passes every proxy
+  variable explicitly (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and lower-case forms), empty unless the config sets
+  them, because the docker CLI otherwise injects the proxies from `~/.docker/config.json`. A proxy URL with
+  credentials in it is refused, as today. A private CA is a config entry (`ca: <host path>`), mounted read-only
+  and exposed as `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`.
+- Nothing commit-specific (sha, commit time, branch) is passed, and `.git` is not in the workspace: jobs see only
+  the tree, which is what makes reuse by tree sound (§6.3). Consequence: a build that stamps the commit sha (beta's
+  `vite.config.ts`) stamps its fallback in idem runs; deployed builds still get the sha from Actions. A repo that
+  wants `SOURCE_DATE_EPOCH` sets a constant in `.idem.yml`.
+- `TZ`, `LANG`, `CI` are not forced by idem; they are ordinary config `env`, written by `init` with the values the
+  tests were written against (the host's TZ, `en_US.UTF-8`; `C.UTF-8` makes Node's ICU fall back to POSIX number
+  formatting). Migration notes list what changes for each repo (`CI=1` switches Playwright's reporter and
+  `forbidOnly`).
+- `network: false` (the default) runs the container with `--network none` (loopback still works, so a local
+  `vite preview` + Playwright e2e is fine). Only jobs that must download (install, audit) opt in.
+- `shm:` sets `--shm-size` (default `1g`): Docker's 64 MB default crashes Chromium under parallel workers.
+- No host sockets, no Docker socket, no privileged mode, no `--ipc=host`; bind mounts are read-only and limited
+  to `idem/secrets` (§4.6) and `ca:`.
+
+### 4.5 Exclusive jobs and timeouts
+
+- `exclusive: <name>` takes a machine-wide lock at `~/.local/state/idem/locks/<name>` — today's beta e2e lock
+  (atomic hard-link create, holder record), generalised. A lock is stale only when its holder pid is gone **and**
+  no running container carries its run label. The waiting job shows "waiting for e2e (beta @ 3f1c2ab, 40 s)".
+- `--native` runs take the same locks, so a native e2e and a container e2e never overlap. `idem run e2e --native`
+  replaces the habit of running `pnpm e2e` by hand on the host.
+- Per-job `timeout`, run-wide `limits.run`. On timeout, Ctrl-C or a closed terminal, idem kills and removes
+  every container it started and records the run as failed (never a pass).
+
+### 4.6 Live jobs and the secrets scan
+
+`live: true` jobs check something that changes without a commit (the advisory database, the pushed range).
+Install also downloads, but what it downloads is pinned by the lockfile's integrity hashes, so it stays non-live.
+Live jobs run on every push, also when the reproducible part is reused; their results go in the run record
+(§6.4), not in the reproducible key.
+
+`idem/secrets` runs gitleaks from an image pinned inside idem's release, over `<remote sha>..<sha>` per pushed
+branch (or `<remote>/<default branch>..<sha>` for a new branch or a remote sha this clone lacks). It mounts the
+repo's git common dir, and for a linked worktree its per-worktree git dir too, read-only at their host absolute
+paths, sets `GIT_DIR` and passes `-c safe.directory=*`, so worktrees and uid differences work. Optional
+`with: { config: .gitleaks.toml }`.
+
+### 4.7 Native mode
+
+`idem run --native` runs the same jobs directly on the host, in the checkout, for speed while coding. It shares
+the live view, logs and locks, writes a run record marked native, never a pass record, and cannot post the status
+(D-11). It says so on its last line.
+
+## 5. UX
+
+```
+$ git push
+idem 0.1.0 · beta @ 3f1c2ab · linux/arm64 · beta-ci@sha256:9ab0…
+  ✓ install      14.2s
+  ✓ check         3.1s
+  ✓ typecheck     6.8s
+  ✓ unit         11.0s
+  ✓ build         9.4s
+  ⠼ e2e          41.3s
+  · audit                live, after the rest
+  · secrets              live, after the rest
+```
+
+On failure: the failing job's last 40 log lines, the log and artifacts paths, and one line saying what to do
+next. In a non-terminal (hooks without a TTY, pipes, CI) output is plain lines, no spinners or colour.
+
+Commands (v0):
+
+| Command | What it does |
+|---|---|
+| `idem init` | Detects the repo, writes `.idem.yml`, `.githooks/*`, the image workflow + `Dockerfile` (§8), and the verify step; prints what it wrote and the repo settings to add by hand (§7.4). Never overwrites without asking. Changes no GitHub settings. |
+| `idem run [--native] [--keep] [job…]` | Runs jobs on HEAD. A **full** container-mode run writes a run record and, if green, a pass record; if HEAD is already on a GitHub remote it posts the status, success or failure, and reruns a failed `pull_request` ci run (today's `pnpm local-ci`). Partial runs (`idem run unit`) and native runs never post and don't count as the latest run for §6.4. The secrets scan of a run without a push covers `<remote>/<default branch>..HEAD`. |
+| `idem attest [sha]` | Posts success from records, if §6.4 allows (idempotent). |
+| `idem status [sha]` | Shows the local records and the GitHub status for a commit. |
+| `idem doctor [--pull]` | Checks runtime, image pulled, `gh` login and scopes, hooks, trusted posters, ruleset settings, remotes, platform, idem version against `.idem.yml`; one fix per problem. |
+| `idem image bump` | Reads the image built for the current image inputs (§8) and writes its index and platform digests into `.idem.yml`. |
+| `idem image inputs` | Prints the image inputs hash of the tree; the image workflow calls it, so there is one implementation (§8). |
+| `idem image pull` · `idem cache clear` | Pre-pull the image · drop the cache volumes. |
+| `idem lock <name> -- <cmd>` | Runs a host command under an `exclusive` lock; lets a repo's own scripts (T2 until the follow-up) share idem's e2e lock. |
+| `idem hook <name>` | Entry points for the git hooks. |
+| `idem verify` | The GitHub Actions side (§7.3). |
+
+Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error, 3 refused (records can't vouch for this
+commit). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
+Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
+format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
+installable with `go install github.com/koficodedat/idem/cmd/idem@v0.1` (latest v0.1.z) or an exact
+`@v0.1.0`.
+
+**Server-made commits.** "Update branch" on GitHub and Dependabot rebases create commits without a push from
+this machine, so no hook runs and `ci` waits for a status. The flow is: `git fetch`, check the branch out,
+`idem run` (it posts, §5). With strict up-to-date required, every merge to `main` makes each open PR need this
+once before it can merge; that is the price of testing exactly what merges, and it is the same today.
+
+## 6. Records
+
+### 6.1 Storage
+
+Under `<git-common-dir>/idem/` (shared by worktrees, never committed), each written via temp file + rename:
+`pass/<sha>.json`, `runs/<sha>/<run id>.json`, `logs/<sha>/<run id>/`. Run records and logs are pruned after 30 days (`retention:` in `.idem.yml`); pass records are kept
+(accepted default).
+
+### 6.2 Pass record
+
+```json
+{
+  "version": 1,
+  "sha": "3f1c2ab…",
+  "tree": "a91e…",
+  "image": { "index": "sha256:3f1c…", "platform": "linux/arm64", "digest": "sha256:9ab0…" },
+  "idem": "0.1.0",
+  "startedAt": "2026-12-02T18:04:11Z",
+  "durationMs": 93120,
+  "jobs": [{ "name": "build", "ms": 9400, "outputs": { "dist/": "sha256:51e2…" } }],
+  "reusedFrom": "77de01c…"
+}
+```
+
+**Output checksums.** A job may list `outputs:` paths (`build: outputs: [dist/]`). After the job, idem hashes each
+path inside the container: SHA-256 over the sorted relative file paths, each file's mode bits and bytes (symlinks
+by target; timestamps and owners ignored). The hashes go in the pass record, the run view (`✓ build 9.4s
+dist/ sha256:51e2…`) and `idem status`, and `idem status --compare <record file>` diffs two records, e.g. from an
+arm64 and an amd64 machine. They are **reported, not enforced**: idem can't make a build deterministic (D-11), and a
+mismatch is information about the build (embedded paths, timestamps, platform-specific bundling), not a failure.
+`init` adds `outputs` to the build job.
+
+### 6.3 Reuse
+
+Key = `(tree, image platform digest, idem version)`. Jobs receive only the tree (§4.3, §4.4), so two commits with
+the same key give the jobs identical declared inputs. Not in the key, and so outside the claim: the clock (date-
+dependent tests), scheduling between parallel jobs, the runtime's kernel, seccomp profile and CPU count, the
+content of a `ca:` file, and network jobs' registry responses beyond the lockfile's hashes. "Same commit, same
+result" means same declared inputs; flaky tests stay the repo's problem. Two contract rules follow, stated in the
+config docs and flagged by `doctor` where it can: a job whose result depends on the date must be `live: true`;
+and a non-live job with `network: true` may only download content pinned by hash (a lockfile install) —
+anything else must be `live: true`, or reuse would vouch for content that has since changed.
+
+Lookup: `pass/<sha>.json` for the sha itself, else `by-tree/<tree>` (a small index file pointing at the shas
+with that tree), so reuse never scans every record. A record for the same sha, or another sha with the same key, is
+reused: the workspace is still exported, then only live jobs and the jobs they `need` run (§3). The record is
+trusted only if its file name matches its sha and that commit's real tree equals the record's tree (today's
+`trustedRecords`). The `idem:` range in `.idem.yml` keeps everyone on a repo on compatible versions, so reuse and
+verify see the same version set.
+
+**Amendment to D-11 (accepted 2026-11-29): no separate gate-config hash.** `.idem.yml` lives in the tree, so the tree
+hash already covers it. What the tree does not cover is idem's own version and the resolved platform digest; those
+are in the key instead.
+
+### 6.4 Run records and what may be attested
+
+Every run (pass or fail, full or reuse, container or native) writes a run record with its mode, outcome,
+live-job results and time. The hook and `idem attest <sha>` post success only when:
+
+1. the **latest full** container-mode run for that sha passed (partial and native runs don't count) — a later failed audit or secrets scan blocks
+   attestation even though an older pass record exists;
+2. its live jobs finished less than 24 h ago (default; `attest-window:` in `.idem.yml`); and
+3. a trusted pass record covers the key.
+
+Otherwise attest refuses (exit 3) and says to run `idem run`.
+
+## 7. Status, verify and trust
+
+### 7.1 Status
+
+Context `idem`. Description, version 1, ≤ 140 characters:
+
+```
+success: idem/1 tree=<40 hex> img=linux/arm64 v=0.1.0 93s[ reused=<7 hex>]
+failure: idem/1 tree=<40 hex> failed: e2e,audit
+```
+
+`img` names the platform; its digest is the one `.idem.yml` lists for it at that commit, and the full digest is in
+the pass record. Success is posted by the hook or `idem attest`. Failure is posted by any full container run (pre-push
+or `idem run`) on a sha that already exists on the GitHub remote, so a later failure — a newer advisory, or
+another machine on the other platform — supersedes an earlier success as the newest status, and verify sees it.
+A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`).
+
+### 7.2 After posting
+
+Rerun failed `pull_request` runs of the workflow containing the verify step on that sha. Never rerun a `push`
+run (it may deploy); name it with the exact `gh run rerun` command instead (today's behaviour).
+
+### 7.3 Verify (GitHub Actions)
+
+A composite action in this repo, pinned by commit sha like every other action in these repos
+(`koficodedat/idem/verify@<sha> # v0.1.0`). It downloads the matching idem release binary, checks its SHA-256
+against the value in the action, and runs `idem verify`. Inputs via `env` only.
+
+```yaml
+permissions:
+  contents: read
+  statuses: read
+  pull-requests: read          # main: find the PR merged as this commit
+steps:
+  - uses: actions/checkout@<sha>
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}   # .idem.yml at the head, not the merge commit
+      persist-credentials: false
+  - uses: koficodedat/idem/verify@<sha>   # v0.1.0
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IDEM_TRUSTED: ${{ vars.IDEM_TRUSTED }}
+```
+
+GitHub judges required checks on the PR's **head** commit unless something has posted a status on the test merge
+commit, in which case it judges the merge commit
+([docs](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)).
+idem posts only on heads, and beta's required `ci` works this way today. `idem doctor` warns if any status
+appears on a PR's test merge commit, because the required `idem` context would then never be satisfied.
+
+"The commit" is the PR head (`github.event.pull_request.head.sha`) on `pull_request` runs, never GitHub's
+synthetic merge commit: the status is posted on the head, and a head status can't vouch for a merge result it
+never ran. What reaches `main` is covered by the ruleset's "require branches to be up to date" (squash-merging an
+up-to-date head keeps its tree) plus the `main` route below; `idem doctor` warns when that option is off.
+
+It passes when the newest `idem` status on the commit:
+
+1. was posted by a trusted login: `IDEM_TRUSTED` (comma-separated). Unset: the repo owner if the owner is a
+   user; on an org-owned repo, unset fails with "set IDEM_TRUSTED" (an org never posts statuses);
+2. names the commit's real tree;
+3. names a platform listed under `image.platforms` in `.idem.yml` at that commit;
+4. names an idem version at or above that commit's `idem:` minimum, with a status format verify knows; and
+5. is `success`.
+
+No registry call: verify never depends on GHCR being up or on old images being kept. On `main` it also accepts the
+status on the head of the PR merged as this commit when that head names main's new tree. It polls for 4 min by
+default (`IDEM_WAIT`; gamma needed this long, the status lands shortly after the push), then fails with the one
+command that fixes it. The decision logic is a pure function ported with its tests from beta's `decide.ts`.
+
+### 7.4 What the trust model does and does not give
+
+The status is a claim by a trusted person's machine, not a proof. The recorded tree, image and idem version let
+anyone re-run the commit and compare; they do not stop a trusted login from posting a false pass.
+
+"Posted only for container-mode runs" is idem's own behaviour, not an enforcement: records are files in `.git`,
+and any process running as the user (a dependency's install script run on the host, outside idem) could write
+one, just as it could call `gh` with the user's token directly. Containers reduce that exposure for the gates
+themselves; they do not make the host trustworthy. The shared install cache (§4.3) is writable by install jobs of
+any branch the user runs; `idem cache clear` resets it.
+
+Requiring the posting login to be in a repo variable means a PR can't make its own author trusted. But the verify
+step runs from the PR's own `ci.yml`, so a PR can delete it and `ci` would still pass. Controls a PR branch can't
+change, in layers:
+
+1. **Ruleset requires the `idem` status context itself**, next to `ci`. Posting a commit status needs write
+   access, so fork PRs and outside contributors can't satisfy it; deleting the verify step no longer helps them.
+2. **Ruleset + CODEOWNERS:** changes under `.github/workflows/`, `.github/CODEOWNERS` itself, `.idem/` and
+   `.idem.yml` require a code-owner review (CODEOWNERS must own itself, or a writer could first remove the rule). This controls
+   **merging** only: it doesn't stop a PR's own edited workflow from publishing an image. Image publishing has
+   its own rules (§8).
+3. Residual: a collaborator with write access who is not trusted could both post an `idem` status and edit
+   `ci.yml`; layer 2 catches the edit. The ruleset accepts an `idem` status from any source with write access,
+   including any installed GitHub App with `statuses: write`; only the verify step checks *who* posted it. On a solo repo (alpha, beta, gamma today) every writer is trusted, so this
+   reduces to "the owner can bypass their own CI", which no tool prevents.
+
+`idem init` prints these settings; `idem doctor` checks them. idem changes no repo settings itself.
+
+## 8. Gate images
+
+`idem init` writes `.idem/Dockerfile` (base `node:<.nvmrc>-bookworm` pinned by digest, pnpm via corepack at the
+`packageManager` version, the Playwright browsers and OS packages for the repo's Playwright version) and
+`.github/workflows/idem-image.yml`.
+
+**Image inputs** are what the Dockerfile uses, declared in `.idem.yml` under `image.inputs`: whole files
+(the Dockerfile, `.nvmrc`), `package.json` fields (`packageManager`), and package versions resolved from the
+lockfile (`@playwright/test`). `idem image inputs` hashes them (canonical: sorted entries of name + content or
+value); the workflow runs that same command, so there is one implementation. The workflow builds
+`linux/amd64,linux/arm64` with buildx. Ordinary dependency bumps don't rebuild.
+
+**Tags and trust.** Only runs on the default branch (which use the default branch's own, reviewed workflow) push
+the shared tag `inputs-<hash>`, and only those tags are reused to skip a build. PR runs push `pr-<n>-<hash>`,
+which nothing else reuses. So a PR that edits `idem-image.yml` can publish an image for itself, but never under a
+tag another PR or `main` would pick up, and its pin reaches `main` only through a reviewed merge (layer 2, §7.4). `.idem.yml` stores the hash it was bumped
+for, and every run checks it against the tree (§4.2), so a pin can never silently vouch for other inputs.
+
+**A PR that changes image inputs** (a Playwright or Node bump):
+
+1. Push. idem sees the inputs hash differ, runs nothing, posts nothing, and lets the push through (§4.2).
+2. `idem-image.yml` runs on that same-repo PR (`pull_request`, plus `workflow_dispatch` for any branch), builds
+   the image for the PR's inputs and pushes it as `pr-<n>-<hash>`.
+3. `idem image bump` on the branch pins it (it waits for the build if needed); push again; the gates run on the
+   new image and post. Merging keeps the pin (a digest never changes). After the merge, main's workflow builds
+   `inputs-<hash>` for later PRs; that is a second build of the same inputs, with a different digest, and
+   `idem image bump` on main may move the pin to it in a normal PR.
+
+Dependabot and forks can't do steps 1–3 themselves (Dependabot PR runs get a read-only token, forks get no
+package write). The owner: run the image workflow on the branch (`workflow_dispatch`), check the branch out,
+`idem image bump`, push. For Dependabot, tell it not to rebase that PR afterwards (`@dependabot` commands, or
+`rebase-strategy` config), or the bump commit is lost. Two PRs that both bump the image conflict in `.idem.yml`;
+whichever merges second is rebased and bumped again, and the inputs check catches a mis-merged pin.
+
+`idem image bump` checks the image's build provenance (`gh attestation verify`, signer = this repo's
+`idem-image.yml`) and prints which workflow revision and ref built it. Writing the pin requires that the workflow
+file at that revision is byte-identical to the default branch's; otherwise bump refuses and names the
+difference, and only `--accept-workflow <sha>` overrides it, recording the override in the commit message. On a
+PR that itself changes `idem-image.yml`, that override is the reviewer's signal. Artifact attestation availability
+on private repos is to be checked; without it, bump says provenance is unverified.
+Pinned digests must stay in GHCR, including the per-platform manifests, which are untagged: no "delete
+untagged versions" cleanup on these packages. `idem doctor` warns when a pinned digest is gone.
+
+Cost: public GHCR images are free; private repos' images count against the account's package storage. Builds use
+Actions minutes only when image inputs change. arm64 is built under QEMU emulation unless an arm64 runner is
+available; that is slow (minutes, not seconds) but rare. Free arm64 runners for public repos are to be checked
+before implementation.
+
+## 9. Implementation
+
+- Go (latest stable), module `github.com/koficodedat/idem`. A move to the Tuulbelt org later changes the module
+  path; for a CLI that means a new `go install` path and tap, handled with a release note. No vanity domain in v0
+  (paid resource).
+- Dependencies, kept few: `spf13/cobra` (commands, help), `charmbracelet/lipgloss` + `bubbles/spinner` (live view),
+  `gopkg.in/yaml.v3` with strict decoding. Docker and git via their CLIs; GitHub via `net/http`.
+- Layout: `cmd/idem`, `internal/{config,plan,runner,docker,git,tarball,record,status,verify,github,ui,lock}`. Pure
+  logic (`plan`, `record`, `status`, `verify.Decide`, attest rules) has no I/O and carries most tests.
+- Details an implementer would otherwise guess:
+  - Push selection: every pushed branch must be HEAD. Gates read only the exported tree, but one run tests one
+    commit, so a multi-branch push of different commits is refused with the command to push them one at a time.
+  - `reference-transaction` also fires on `fetch` and `pull`: idem acts only on remote-tracking refs that moved to
+    a sha with an attestable run and no `posted/<sha>` marker, does nothing else, and caps posting at 10 s
+    (then it prints the `idem attest` command and exits 0).
+  - Job containers run without `--rm` so `docker cp` can copy artifacts; idem removes them after the copy.
+  - gitleaks gets `safe.directory=*` via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0`, since it
+    runs git itself.
+  - A failure description lists failed jobs in config order and is cut at 140 characters with a trailing `…`.
+- Releases: GoReleaser on tag → GitHub Releases (darwin/linux × arm64/amd64), checksums, Homebrew tap
+  `koficodedat/tap/idem` (D-17).
+
+## 10. Testing
+
+- **Unit, table-driven:** config parsing and errors, DAG planning and live-last ordering, reuse key, attest rules,
+  status format/parse, the verify decision, push selection and secrets ranges, lock staleness, the tree tar
+  (modes, symlinks, export-ignore ignored). Every case in alpha/beta's TypeScript tests gets a Go counterpart.
+- **Integration (`go test -tags docker`):** a temp git repo and worktree, a tiny public image pinned by digest,
+  real hooks, and an `httptest` fake of the GitHub API; covers push → run → record → post → verify, reuse with a
+  live job's needs, a failed later audit blocking attest, timeout, Ctrl-C and SIGKILL cleanup (orphan reaping),
+  `--network none`, proxy variables not leaking, hooks with idem missing.
+- **CI for idem itself:** idem dogfoods idem once v0 can (bootstrap: plain Actions until then).
+
+## 11. Migrating an existing local CI
+
+Per-repository migration notes are kept outside this repository.
+
+## 12. Roadmap after v0
+
+1. **Post-deploy jobs (T2/T3)** — very close follow-up (D-18): jobs that wait for a deploy and a URL, then run
+   against it; replaces `tiers.ts` in the three repos.
+2. **Local web UI** — near-term (D-13): `idem ui` on localhost, run history across repos, logs, artifacts, re-run.
+   Adds the cross-repo index it needs.
+3. Scale with the machine: measured parallelism and resource limits.
+4. More built-ins (`uses: idem/…`) only when a repo needs one.
+
+## 13. Open questions
+
+- ~~License~~: decided, Apache-2.0 (LICENSE).
+- ~~Amendment to D-11~~: accepted, no separate config hash (§6.3).
+- Defaults: attest window 24 h and retention 30 days accepted (configurable); parallelism decided by the measurements.
+- **Measure first (implementation plan, step 1):** container run time for beta, alpha and gamma (export, install
+  from cache, e2e on Linux Chromium/WebKit) against today's 220–361 s; decides the time limits, parallelism and
+  whether the `node_modules` volume (§4.3) is needed.
+- To check before implementing: free arm64 Actions runners for public repos (§8); artifact attestations on
+  private repos (§8); pnpm's side-effects-cache setting name and behaviour (§4.3).
+
+## 14. Review log
+
+Revisions 2–5 addressed every finding below; items marked *declined* were not adopted, with the reason.
+
+| Source | Finding | Change |
+|---|---|---|
+| CodeRabbit | Pushes to non-origin remotes get no status | §2 Remotes |
+| CodeRabbit | `git archive` drops `export-ignore` files, substitutes `export-subst` | §4.3: idem writes the tar from the tree |
+| CodeRabbit | Attest could post from a stale pass after a later failed live job | §6.4 run records |
+| CodeRabbit | Live jobs' `needs` on reuse undefined | §3, §6.3 |
+| CodeRabbit | `SOURCE_DATE_EPOCH` from commit time breaks reuse by tree | §4.4: nothing commit-specific reaches jobs |
+| CodeRabbit | PR runs use the merge commit | §7.3: verifies the PR head; up-to-date ruleset covers main |
+| CodeRabbit | A PR can delete the verify step | §7.4 layered controls |
+| Review pass 1 | PR needing a new image can't pass | §8 PR image builds |
+| Review pass 1 | Migration broke `pnpm e2e` and T2/T3 | §11 keeps `tiers.ts`, e2e calls Playwright |
+| Review pass 1 | SIGKILLed idem leaves containers; lock goes stale | §4.3 labels + reaping, §4.5 |
+| Review pass 1 | Chromium `/dev/shm`; Linux WebKit differs | §4.4 `shm`, §11 step 6 |
+| Review pass 1 | "Container-only posting" overstated | Goal 4, §7.4 |
+| Review pass 1 | Cache claim overstated | §4.3, §7.4 |
+| Review pass 1 | Docker CLI injects host proxies; proxy/CA support lost | §4.4 |
+| Review pass 1 | `.git` mount breaks in worktrees | §4.6 |
+| Review pass 1 | Playwright artifacts deleted with the volume | §4.3 `artifacts` |
+| Review pass 1 | Parallel jobs race on the workspace | §3 live jobs last, default parallelism 2 |
+| Review pass 1 | idem version not pinned per repo | §3 `idem:`, §7.3 |
+| Review pass 1 | Manual run no longer posts failure | §5 `idem run`, §7.1 |
+| Review pass 1 | Image rebuilt on every lockfile change | §8 image inputs hash |
+| Review pass 1 | Owner fallback fails for org repos | §7.3 |
+| Review pass 1 | Build gets no sha | §4.4 *declined*: a sha input would break reuse by tree; documented instead |
+| Review pass 1 | Forced `LANG=C.UTF-8`/`TZ=UTC`/`CI` change test behaviour | §4.4: explicit config, written by `init` |
+| Review pass 1 | Dirty tree silently ignored | §4.3 warning line |
+| Review pass 1 | 10 min cap equals agents' timeout; pull time | §3 9 min, §4.2 |
+| Review pass 1 | Mutable `@v0`, permissions, private GHCR, hook guarantees, 90 s wait | §7.3, §2, §5 doctor |
+| Review pass 1 | Over-engineering | the global index moved to §12 (`outputs` hashing too, then restored to v0 at the owner's request: it is the "same checksums" requirement); verify's registry check removed; `init` drafting from `ci.yml` kept (D-15) |
+| Review pass 2 | Pin not tied to the tree's image inputs; PR could pass on the old image | §4.2 inputs check, §3 `inputs-hash`, §8 flow, `idem image inputs` |
+| Review pass 2 | Two bumps, Dependabot, forks | §8 owner flow, `workflow_dispatch` |
+| Review pass 2 | Migration broke T2 (context, lock); "delete T1" overstated | §11 step 4, Goal 6, `idem lock` |
+| Review pass 2 | Time cap unrealistic; pull and lock waits | §3 limits, §4.2 hooks never pull, §4.3 install time, §13 measure first |
+| Review pass 2 | pnpm side-effects cache not covered by integrity hashes | §4.3, `init` disables it |
+| Review pass 2 | Verify checked out the merge commit's `.idem.yml` | §7.3 checkout `ref` |
+| Review pass 2 | Server-made commits; partial runs overriding a success | §5 server-made commits; only full runs post |
+| Review pass 2 | `idem:` range made brew upgrades block pushes | §3, §5: a minimum, newer always allowed |
+| Review pass 2 | Image squatting via a PR's workflow | §7.4 layer 2 covers `.idem/`, §8 provenance check |
+| Review pass 2 | Any app with `statuses: write` satisfies the ruleset | §7.4 stated |
+| Review pass 2 | "Same result" overclaims | §6.3 non-inputs listed; §4.6 install wording |
+| Review pass 2 | Image `ENV` wording | §4.4 |
+| Review pass 2 | Implementer guesses (tree index, partial runs, secrets range, gitleaks config, `docker cp`, truncation, multi-branch, fetch, GHCR cleanup) | §6.3, §6.4, §5, §8, §9 |
+| CodeRabbit (rev 2) | Clock not in the reuse key | §6.3: date-dependent jobs must be `live` |
+| CodeRabbit (rev 2) | Non-live network jobs could download mutable content | §6.3: only hash-pinned downloads may be non-live |
+| CodeRabbit (rev 2) | A later failed run doesn't revoke an earlier success | §7.1: full runs post failure on shas GitHub has |
+| CodeRabbit (rev 2) | Required check judged on the test merge commit | §7.3: only if it has a status; idem posts on heads; `doctor` warns |
+| CodeRabbit (rev 2) | CODEOWNERS must own itself | §7.4 layer 2 |
+| CodeRabbit (rev 2) | Bootstrap for image-input changes | Already in rev 3: §4.2 inputs check lets the push through, §8 flow |
+| CodeRabbit (rev 4) | `node_modules` volume keyed only by lockfile could carry stale install output | §4.3: key covers every install input; private copy per run |
+| CodeRabbit (rev 4) | `@v0.1.x` is not a valid Go version query | §5: `@v0.1` or `@v0.1.0` |
+| CodeRabbit (rev 4) | CODEOWNERS doesn't stop a PR's workflow publishing an image | §7.4 claim narrowed; §8 PR-scoped tags, bump checks the workflow revision |
