@@ -1,0 +1,53 @@
+# Releases idem from the owner's machine (no CI secret needed): see docs/releasing.md.
+version: 2
+project_name: idem
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - main: ./cmd/idem
+    binary: idem
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X github.com/koficodedat/idem/internal/version.Version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, README.md]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github
+  sort: asc
+
+release:
+  github:
+    owner: koficodedat
+    name: idem
+
+homebrew_casks:
+  - name: idem
+    repository:
+      owner: koficodedat
+      name: homebrew-tap
+    homepage: https://github.com/koficodedat/idem
+    description: "Same commit, same result, on any machine: your machine is the CI."
+    license: Apache-2.0
+    commit_msg_template: "idem {{ .Tag }}"
+    hooks:
+      post:
+        # The binary isn't signed or notarized: clear the quarantine bit so macOS runs it.
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/idem"]
+          end
