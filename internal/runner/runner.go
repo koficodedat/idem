@@ -496,6 +496,13 @@ func newContainerExec(ctx context.Context, o Options, res *Result) (*containerEx
 		ex.cleanup()
 		return nil, fmt.Errorf("exporting the tree: %w", err)
 	}
+	// The tree is extracted as root; a non-root image (the template's USER node) must own its workspace.
+	if user, err := o.Docker.ImageUser(ctx, image); err == nil && user != "" && user != "root" && user != "0" && !strings.HasPrefix(user, "0:") {
+		if err := o.Docker.ChownVolume(ctx, image, ex.volume, user, ex.labels); err != nil {
+			ex.cleanup()
+			return nil, fmt.Errorf("giving the workspace to %s: %w", user, err)
+		}
+	}
 	return ex, nil
 }
 

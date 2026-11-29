@@ -10,7 +10,7 @@ runs:
     - name: Download idem
       shell: bash
       env:
-        # Filled by the release workflow for each tagged version; the action refuses a binary that doesn't match.
+        # Set for each release (docs/releasing.md, step 2); the action refuses a binary that doesn't match.
         IDEM_VERSION: "0.0.0"
         IDEM_SHA256_LINUX_AMD64: ""
         IDEM_SHA256_LINUX_ARM64: ""

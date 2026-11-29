@@ -313,3 +313,42 @@ func TestParallelLimitAndLiveLast(t *testing.T) {
 		t.Fatalf("%+v %v\n%s", res, err, out)
 	}
 }
+
+func TestNonRootImageOwnsItsWorkspace(t *testing.T) {
+	o, out := setup(t, "  write: {steps: [{run: 'id -u && touch new-file && mkdir -p node_modules/x && test -w src/in.txt'}]}\n")
+	img := "idem-test-nonroot:" + o.RunID
+	build := exec.Command("docker", "build", "-q", "-t", img, "-")
+	build.Stdin = strings.NewReader("FROM busybox@" + busyboxIndex + "\nUSER 1000:1000\n")
+	if b, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	t.Cleanup(func() { exec.Command("docker", "rmi", "-f", img).Run() })
+	// Point the config at the local image by its id (a digest reference to an unpushed image isn't possible).
+	id, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", img).Output()
+	if err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	// A local image is addressable as <name>@<image id> once it carries that name.
+	o.Config.Image.Ref = "idem-test-nonroot"
+	for p := range o.Config.Image.Platforms {
+		o.Config.Image.Platforms[p] = strings.TrimSpace(string(id))
+	}
+	if !o.Docker.HasImage(context.Background(), "idem-test-nonroot@"+strings.TrimSpace(string(id))) {
+		t.Fatalf("the test image isn't addressable as idem-test-nonroot@%s", strings.TrimSpace(string(id)))
+	}
+	res, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	if !res.OK {
+		t.Fatalf("a non-root job couldn't write its workspace:\n%s", out)
+	}
+	if !strings.Contains(out.String(), "1000") && !strings.Contains(readLog(t, o.LogDir, "write"), "1000") {
+		t.Errorf("job didn't run as uid 1000")
+	}
+}
+
+func readLog(t *testing.T, dir, job string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, job+".log"))
+	return string(b)
+}
