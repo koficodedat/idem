@@ -119,7 +119,7 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 	}
 	cmd := exec.Command(d.bin(), RunArgs(s)...)
 	cmd.Stdout, cmd.Stderr = log, log
-	if !s.Network && s.NetHolder == "" {
+	if !s.Network && !s.NetNone && s.NetHolder == "" {
 		return -1, errors.New("run spec: NetHolder is required for a job without network access")
 	}
 	if err := cmd.Start(); err != nil {
