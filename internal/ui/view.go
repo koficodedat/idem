@@ -187,11 +187,38 @@ func (t *tty) redraw() {
 	for _, n := range names {
 		parts = append(parts, n+" "+Secs(time.Since(t.running[n])))
 	}
-	for n, why := range t.waiting {
-		parts = append(parts, n+" "+why)
+	waitNames := make([]string, 0, len(t.waiting))
+	for n := range t.waiting {
+		waitNames = append(waitNames, n)
 	}
-	fmt.Fprint(t.w, "  "+t.style(spinner[t.frame%len(spinner)], "6", false)+" "+t.style(strings.Join(parts, " · "), "", true))
+	sort.Strings(waitNames)
+	for _, n := range waitNames {
+		parts = append(parts, n+" "+t.waiting[n])
+	}
+	// One physical row only: \r and erase-line can't clear a wrapped line.
+	text := truncate(strings.Join(parts, " · "), t.width()-5)
+	fmt.Fprint(t.w, "  "+t.style(spinner[t.frame%len(spinner)], "6", false)+" "+t.style(text, "", true))
 	t.drawn = true
+}
+
+func (t *tty) width() int {
+	if f, ok := t.w.(*os.File); ok {
+		if w, _, err := term.GetSize(int(f.Fd())); err == nil && w > 10 {
+			return w
+		}
+	}
+	return 80
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	if n < 2 {
+		return ""
+	}
+	return string(r[:n-1]) + "…"
 }
 
 func (t *tty) clear() {

@@ -25,21 +25,32 @@ func trimOutput(p string) string { return strings.TrimRight(filepath.ToSlash(p),
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// OutputsScript is the shell script that prints "<output> sha256:<hex>" or "<output> missing" per output.
+// OutputsScript is the shell script that prints "<output> sha256:<hex>" or "<output> missing" per output. Every
+// command's failure fails the script (no partial listing is ever hashed), and a file name with a newline is
+// refused, since the line format can't represent it.
 func OutputsScript(outputs []string) string {
 	var b strings.Builder
-	b.WriteString("set -e; cd /work\n")
+	b.WriteString(outputsPrelude)
 	for _, o := range outputs {
-		p := shQuote(trimOutput(o))
-		fmt.Fprintf(&b, `if [ ! -e %[1]s ] && [ ! -L %[1]s ]; then echo %[2]s" missing"; else
-h=$(find %[1]s \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r f; do
-if [ -L "$f" ]; then printf 'l %%s %%s\n' "$(readlink "$f")" "$f";
-else printf 'f %%s %%s %%s\n' "$(stat -c %%a "$f")" "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"; fi
-done | sha256sum | cut -d' ' -f1); echo %[2]s" sha256:$h"; fi
-`, p, shQuote(o))
+		b.WriteString(strings.NewReplacer("@P@", shQuote(trimOutput(o)), "@O@", shQuote(o)).Replace(outputsBody))
 	}
 	return b.String()
 }
+
+const outputsPrelude = `cd /work || exit 3
+nl=$(printf '\n_'); nl=${nl%_}
+`
+
+const outputsBody = `if [ ! -e @P@ ] && [ ! -L @P@ ]; then echo @O@" missing"; else
+if [ -n "$(find @P@ -name "*$nl*" | head -c 1)" ]; then echo "idem: a file name under "@O@" contains a newline" >&2; exit 4; fi
+find @P@ \( -type f -o -type l \) > /tmp/idem-list || exit 3
+LC_ALL=C sort /tmp/idem-list > /tmp/idem-sorted || exit 3
+while IFS= read -r f; do
+  if [ -L "$f" ]; then t=$(readlink "$f") || exit 3; printf 'l %s %s\n' "$t" "$f"
+  else m=$(stat -c %a "$f") || exit 3; h=$(sha256sum < "$f") || exit 3; printf 'f %s %s %s\n' "$m" "${h%% *}" "$f"; fi
+done < /tmp/idem-sorted > /tmp/idem-lines || exit 3
+h=$(sha256sum < /tmp/idem-lines) || exit 3; echo @O@" sha256:${h%% *}"; fi
+`
 
 // ParseOutputs reads OutputsScript's output back into output → checksum.
 func ParseOutputs(out string, outputs []string) (map[string]string, error) {
@@ -80,6 +91,9 @@ func hashOutputsNative(root string, outputs []string) (map[string]string, error)
 			}
 			r, _ := filepath.Rel(root, path)
 			r = filepath.ToSlash(r)
+			if strings.Contains(r, "\n") {
+				return fmt.Errorf("a file name under %s contains a newline", o)
+			}
 			switch {
 			case info.Mode()&os.ModeSymlink != 0:
 				target, err := os.Readlink(path)
@@ -98,7 +112,7 @@ func hashOutputsNative(root string, outputs []string) (map[string]string, error)
 				if err != nil {
 					return err
 				}
-				lines = append(lines, entry{r, fmt.Sprintf("f %o %s %s", info.Mode().Perm(), hex.EncodeToString(h.Sum(nil)), r)})
+				lines = append(lines, entry{r, fmt.Sprintf("f %o %s %s", unixMode(info.Mode()), hex.EncodeToString(h.Sum(nil)), r)})
 			}
 			return nil
 		})
@@ -113,6 +127,21 @@ func hashOutputsNative(root string, outputs []string) (map[string]string, error)
 		res[o] = "sha256:" + hex.EncodeToString(h.Sum(nil))
 	}
 	return res, nil
+}
+
+// unixMode is the permission bits as `stat -c %a` prints them, setuid/setgid/sticky included.
+func unixMode(m os.FileMode) uint32 {
+	bits := uint32(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		bits |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		bits |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		bits |= 0o1000
+	}
+	return bits
 }
 
 func sortStrings(s []string) []string {

@@ -2,14 +2,19 @@ package git
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"path"
+	"strings"
 	"time"
 )
 
 // TreeFS is a read-only fs.FS over a commit's tree: files read as committed, whatever the working directory
 // holds. It implements fs.ReadFileFS; directories can't be listed (idem only reads named files).
 func (r *Repo) TreeFS(sha string) fs.FS { return treeFS{r: r, sha: sha} }
+
+// ErrSymlink: a symlink where a file is expected (image inputs name real files, read the same way everywhere).
+var ErrSymlink = errors.New("is a symlink; list the file it points to instead")
 
 type treeFS struct {
 	r   *Repo
@@ -23,11 +28,17 @@ func (t treeFS) ReadFile(name string) ([]byte, error) {
 	if !objectID.MatchString(t.sha) {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
 	}
-	kind, err := t.r.Run("cat-file", "-t", t.sha+":"+name)
+	entry, err := t.r.Run("ls-tree", "--full-tree", "--end-of-options", t.sha, "--", name)
 	if err != nil {
-		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
+		return nil, &fs.PathError{Op: "read", Path: name, Err: err}
 	}
-	if kind != "blob" {
+	mode, _, _ := strings.Cut(entry, " ")
+	switch {
+	case entry == "":
+		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
+	case mode == "120000":
+		return nil, &fs.PathError{Op: "read", Path: name, Err: ErrSymlink}
+	case mode != "100644" && mode != "100755":
 		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
 	}
 	cmd := t.r.Command("cat-file", "blob", t.sha+":"+name)

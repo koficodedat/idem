@@ -154,7 +154,7 @@ func workspacePath(p string) bool {
 		return false
 	}
 	for _, c := range strings.Split(strings.TrimSuffix(p, "/"), "/") {
-		if c == ".." || c == "" {
+		if c == ".." || c == "." || c == "" { // one spelling per path: "./dist" and "dist" would hash differently
 			return false
 		}
 	}

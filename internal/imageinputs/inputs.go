@@ -32,6 +32,9 @@ func Hash(root fs.FS, in config.Inputs) (string, error) {
 	}
 	var entries []string
 	for _, p := range in.Files {
+		if err := notSymlink(root, p); err != nil {
+			return "", fmt.Errorf("image.inputs.files: %w", err)
+		}
 		b, err := fs.ReadFile(root, p)
 		if err != nil {
 			return "", fmt.Errorf("image.inputs.files: %w", err)
@@ -76,6 +79,22 @@ func Hash(root fs.FS, in config.Inputs) (string, error) {
 	sort.Strings(entries)
 	sum := sha256.Sum256([]byte(strings.Join(entries, "\n")))
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// notSymlink refuses a symlinked input on file systems that can tell (os.DirFS can; the git tree reader refuses
+// symlinks itself), so a checkout and the commit's tree hash the same inputs or both fail.
+func notSymlink(root fs.FS, p string) error {
+	if _, ok := root.(fs.ReadLinkFS); !ok {
+		return nil
+	}
+	info, err := fs.Lstat(root, p)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink; list the file it points to instead", p)
+	}
+	return nil
 }
 
 func compactJSON(raw json.RawMessage) (string, error) {

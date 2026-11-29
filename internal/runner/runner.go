@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/koficodedat/idem/internal/config"
@@ -121,6 +122,12 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	}
 	if err := os.MkdirAll(o.LogDir, 0o755); err != nil {
 		return nil, err
+	}
+	if !o.Native && !o.Docker.HasImage(ctx, docker.NetHolderImage) {
+		// Pulled before the run clock starts, like the gate image (design §4.2).
+		if err := o.Docker.Pull(ctx, docker.NetHolderImage, io.Discard); err != nil {
+			return res, err
+		}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, o.Config.Limits.Run)
 	defer cancel()
@@ -348,6 +355,10 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 	cmd := exec.CommandContext(ctx, "sh", "-c", s.Run)
 	cmd.Dir = n.o.Repo.Dir
 	cmd.Stdout, cmd.Stderr = log, log
+	// The step runs in its own process group: a timeout or cancel stops everything it started (browsers, dev
+	// servers), and the job's lock is held until the group is gone.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = 10 * time.Second
 	for _, k := range nativeHostVars {
 		if v, ok := os.LookupEnv(k); ok {
@@ -358,6 +369,9 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	err := cmd.Run()
+	if cmd.Process != nil {
+		reapGroup(cmd.Process.Pid)
+	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		return ee.ExitCode(), nil
@@ -366,6 +380,26 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 		return -1, err
 	}
 	return 0, nil
+}
+
+// reapGroup stops whatever is left of a step's process group: SIGTERM, then SIGKILL after 10 s, and waits
+// (bounded) until no member remains.
+func reapGroup(pgid int) {
+	if syscall.Kill(-pgid, 0) != nil {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	deadline := time.Now().Add(10 * time.Second)
+	for syscall.Kill(-pgid, 0) == nil {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			deadline = time.Now().Add(5 * time.Second)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if time.Now().After(deadline.Add(5 * time.Second)) {
+			return
+		}
+	}
 }
 
 func (n *nativeExec) finish(_ context.Context, job *config.Job, ok bool) (map[string]string, error) {
@@ -385,6 +419,7 @@ type containerExec struct {
 	labels     map[string]string
 	mu         sync.Mutex
 	containers []string
+	lastRan    map[string]string // job → name of the last container that ran for it
 	ctx        context.Context
 }
 
@@ -430,16 +465,16 @@ func newContainerExec(ctx context.Context, o Options, res *Result) (*containerEx
 	res.Platform, res.Digest, res.Index = platform, digest, c.Image.Index
 
 	ex := &containerExec{
-		o: o, image: image, ctx: ctx,
+		o: o, image: image, ctx: ctx, lastRan: map[string]string{},
 		volume: "idem-" + o.RunID,
 		holder: "idem-" + o.RunID + "-net",
 		labels: map[string]string{docker.LabelRun: o.RunID, docker.LabelPID: fmt.Sprint(os.Getpid()), docker.LabelHost: o.Docker.Host},
 	}
+	ex.track(ex.holder) // before starting: a holder that fails to come up is still removed
 	if err := o.Docker.StartNetHolder(ctx, ex.holder, ex.labels); err != nil {
 		ex.cleanup()
 		return nil, err
 	}
-	ex.track(ex.holder)
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(o.Repo.WriteTreeTar(o.Sha, pw)) }()
 	if err := o.Docker.VolumeFromTar(ctx, ex.volume, ex.labels, image, pr); err != nil {
@@ -500,14 +535,24 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 		spec.Env["SSL_CERT_FILE"] = "/etc/idem/ca.pem"
 	}
 	c.track(spec.Name)
+	c.mu.Lock()
+	c.lastRan[job.Name] = spec.Name
+	c.mu.Unlock()
 	return c.o.Docker.Run(ctx, spec, log)
 }
 
 func (c *containerExec) finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error) {
-	last := c.containerName(job, len(job.Steps)-1)
+	c.mu.Lock()
+	last := c.lastRan[job.Name]
+	c.mu.Unlock()
 	for _, a := range job.Artifacts {
-		dest := filepath.Join(c.o.LogDir, "artifacts", job.Name)
-		if err := c.o.Docker.CopyOut(context.WithoutCancel(ctx), last, filepath.Join("/work", a), dest); err != nil {
+		if last == "" {
+			break // no container ran (a built-in step only): nothing in the workspace to copy from this job
+		}
+		// artifacts/<job>/<path as listed>: two artifacts with the same base name don't overwrite each other.
+		rel := strings.TrimSuffix(a, "/")
+		dest := filepath.Join(c.o.LogDir, "artifacts", job.Name, filepath.Dir(rel))
+		if err := c.o.Docker.CopyOut(context.WithoutCancel(ctx), last, "/work/"+rel, dest); err != nil {
 			return nil, fmt.Errorf("copying %s: %w", a, err)
 		}
 	}

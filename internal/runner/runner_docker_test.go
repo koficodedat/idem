@@ -247,3 +247,69 @@ func TestNativeMode(t *testing.T) {
 		t.Errorf("native outputs %v", res.Jobs[0].Outputs)
 	}
 }
+
+func TestOutputsAgreeOnARichTree(t *testing.T) {
+	ctx := context.Background()
+	o, out := setup(t, "  noop: {outputs: [tree/], steps: [{run: 'true'}]}\n")
+	// A committed tree with nesting, spaces, a leading dash, an executable and in-tree symlinks.
+	r, sha, tr := fixtureRepo(t, map[string]string{
+		"tree/a.txt": "a\n", "tree/sub dir/b c.txt": "b\n", "tree/-dash": "d\n", "tree/x/y/z.js": "z\n", "tree/run.sh": "#!/bin/sh\n",
+	})
+	os.Chmod(filepath.Join(r.Dir, "tree/run.sh"), 0o755)
+	os.Symlink("a.txt", filepath.Join(r.Dir, "tree/link"))
+	exec.Command("git", "-C", r.Dir, "add", "-A").Run()
+	exec.Command("git", "-C", r.Dir, "commit", "-q", "-m", "rich").Run()
+	sha, _ = r.Head()
+	tr, _ = r.Tree(sha)
+	o.Repo, o.Sha, o.Tree = r, sha, tr
+	res, err := Run(ctx, o)
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v\n%s", err, res, out)
+	}
+	native, err := hashOutputsNative(r.Dir, []string{"tree/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Jobs[0].Outputs["tree/"]; got != native["tree/"] {
+		t.Errorf("container %s, native %s", got, native["tree/"])
+	}
+}
+
+func TestNativeTimeoutKillsTheWholeGroup(t *testing.T) {
+	o, _ := setup(t, "  slow: {timeout: 2s, steps: [{run: 'sleep 4711 | cat'}]}\n")
+	o.Native = true
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Jobs[0].OK {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if out, _ := exec.Command("pgrep", "-f", "sleep 4711").Output(); strings.TrimSpace(string(out)) != "" {
+		t.Errorf("step's children still running after the timeout: pids %s", out)
+		exec.Command("pkill", "-f", "sleep 4711").Run()
+	}
+}
+
+func TestArtifactsKeptWhenAnEarlyStepFails(t *testing.T) {
+	o, out := setup(t, "  e2e:\n    artifacts: [report/, nested/report/]\n    steps:\n      - run: mkdir -p report nested/report && echo r > report/index.html && echo n > nested/report/index.html && exit 1\n      - run: echo never\n")
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Jobs[0].OK {
+		t.Fatalf("%+v %v", res, err)
+	}
+	for _, p := range []string{"artifacts/e2e/report/index.html", "artifacts/e2e/nested/report/index.html"} {
+		if _, err := os.Stat(filepath.Join(o.LogDir, p)); err != nil {
+			t.Errorf("%s missing: %v\n%s", p, err, out)
+		}
+	}
+}
+
+func TestParallelLimitAndLiveLast(t *testing.T) {
+	o, out := setup(t, `
+  a: {steps: [{run: 'touch a.running; sleep 1; rm a.running; touch a.done'}]}
+  b: {steps: [{run: 'test ! -e a.running && touch b.done'}]}
+  live: {live: true, steps: [{run: 'test -e a.done && test -e b.done'}]}
+`)
+	o.Parallel = 1
+	res, err := Run(context.Background(), o)
+	if err != nil || !res.OK {
+		t.Fatalf("%+v %v\n%s", res, err, out)
+	}
+}

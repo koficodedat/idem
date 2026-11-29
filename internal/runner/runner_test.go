@@ -74,3 +74,22 @@ func TestNativeOutputsStableAndSensitive(t *testing.T) {
 		t.Error("mode change not reflected")
 	}
 }
+
+func TestUnixModeKeepsSpecialBits(t *testing.T) {
+	for m, want := range map[os.FileMode]uint32{
+		0o644: 0o644, 0o755 | os.ModeSetuid: 0o4755, 0o755 | os.ModeSetgid: 0o2755, 0o777 | os.ModeSticky: 0o1777,
+	} {
+		if got := unixMode(m); got != want {
+			t.Errorf("unixMode(%v) = %o, want %o", m, got, want)
+		}
+	}
+}
+
+func TestNativeOutputsRefuseNewlineNames(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "out"), 0o755)
+	os.WriteFile(filepath.Join(dir, "out", "a\nb"), []byte("x"), 0o644)
+	if _, err := hashOutputsNative(dir, []string{"out/"}); err == nil || !strings.Contains(err.Error(), "newline") {
+		t.Errorf("err = %v", err)
+	}
+}

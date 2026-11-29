@@ -391,3 +391,10 @@ func TestTreeFSReadsCommittedContent(t *testing.T) {
 		t.Error("invalid path accepted")
 	}
 }
+
+func TestTreeFSRefusesSymlinks(t *testing.T) {
+	r, head := newRepo(t, map[string]string{".node-version": "24\n", ".nvmrc": "->.node-version"})
+	if _, err := fs.ReadFile(r.TreeFS(head), ".nvmrc"); !errors.Is(err, ErrSymlink) {
+		t.Errorf("err = %v, want ErrSymlink", err)
+	}
+}
