@@ -9,6 +9,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/imageinputs"
+	"github.com/koficodedat/idem/internal/initcmd"
 )
 
 func newImage() *cobra.Command {
@@ -34,7 +35,20 @@ func newImage() *cobra.Command {
 		},
 	}
 	inputs.Flags().StringVarP(&dir, "dir", "C", ".", "repository root")
-	img.AddCommand(inputs, newImagePull(), newImageBump())
+	check := &cobra.Command{
+		Use:   "check",
+		Short: "Check that an init-written .idem/Dockerfile bakes the versions the repo declares",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := initcmd.CheckDockerfile(os.DirFS(dir)); err != nil {
+				return &ExitError{Code: ExitFailed, Err: err}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), ".idem/Dockerfile matches .nvmrc, packageManager and the Playwright version")
+			return nil
+		},
+	}
+	check.Flags().StringVarP(&dir, "dir", "C", ".", "repository root")
+	img.AddCommand(inputs, check, newImagePull(), newImageBump())
 	return img
 }
 

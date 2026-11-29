@@ -128,6 +128,13 @@ func TestRepoStringsAreValidated(t *testing.T) {
 	}
 }
 
+func TestRunLinesAreQuoted(t *testing.T) {
+	_, c := render(t, fixture(t, `"test":"x","e2e":"playwright test --grep 'login: success'"`, true))
+	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test --grep 'login: success'" {
+		t.Errorf("e2e run %q", got)
+	}
+}
+
 func TestOwnPlaywrightScriptKept(t *testing.T) {
 	_, c := render(t, fixture(t, `"test":"x","e2e":"playwright test --trace off"`, true))
 	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test --trace off" {

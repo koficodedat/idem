@@ -39,7 +39,7 @@ jobs:
     artifacts: [test-results/, playwright-report/]
 {{- end}}
     steps:
-      - run: {{.Run}}
+      - run: {{yaml .Run}}
 {{- end}}
   audit:
     live: true

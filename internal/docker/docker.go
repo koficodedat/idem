@@ -127,7 +127,11 @@ func (d *CLI) ImageUser(ctx context.Context, image string) (string, error) {
 // ChownVolume gives a volume's contents to user (as the image resolves it), so a non-root image can write the
 // workspace that VolumeFromTar filled as root.
 func (d *CLI) ChownVolume(ctx context.Context, image, volume, user string, labels map[string]string) error {
-	args := append([]string{"run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "sh"}, LabelArgs(labels)...)
+	helper := volume + "-chown"
+	// Named and removed whatever happens: a cancelled `docker run` client leaves the daemon's container running,
+	// and a container still mounting the volume would keep the run's cleanup from removing it.
+	defer d.output(context.WithoutCancel(ctx), nil, "rm", "-f", helper) //nolint:errcheck
+	args := append([]string{"run", "--rm", "--name", helper, "--network", "none", "--user", "0", "--entrypoint", "sh"}, LabelArgs(labels)...)
 	args = append(args, "--mount", "type=volume,source="+volume+",target=/work", image,
 		// USER may be name, uid, name:group or uid:gid.
 		"-c", `u=${1%%:*}; g=${1#*:}; [ "$g" = "$1" ] && g=$(id -g "$u" 2>/dev/null || echo "$u"); uid=$(id -u "$u" 2>/dev/null || echo "$u"); chown -R "$uid:$g" /work`, "sh", user)

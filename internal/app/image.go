@@ -14,6 +14,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/imageinputs"
+	"github.com/koficodedat/idem/internal/initcmd"
 	"github.com/koficodedat/idem/internal/runner"
 )
 
@@ -107,6 +108,9 @@ func (a *App) Bump(ctx context.Context, pr int, tagOverride string, progress io.
 	path := a.Repo.Dir + "/" + config.FileName
 	c, err := config.Load(path)
 	if err != nil {
+		return "", err
+	}
+	if err := initcmd.CheckDockerfile(os.DirFS(a.Repo.Dir)); err != nil {
 		return "", err
 	}
 	hash, err := imageinputs.Hash(os.DirFS(a.Repo.Dir), c.Image.Inputs)

@@ -324,12 +324,18 @@ func TestNonRootImageOwnsItsWorkspace(t *testing.T) {
 	}
 	t.Cleanup(func() { exec.Command("docker", "rmi", "-f", img).Run() })
 	// Point the config at the local image by its id (a digest reference to an unpushed image isn't possible).
-	id, _ := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", img).Output()
+	id, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", img).Output()
+	if err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	// A local image is addressable as <name>@<image id> once it carries that name.
 	o.Config.Image.Ref = "idem-test-nonroot"
 	for p := range o.Config.Image.Platforms {
 		o.Config.Image.Platforms[p] = strings.TrimSpace(string(id))
 	}
-	exec.Command("docker", "tag", img, "idem-test-nonroot@"+strings.TrimSpace(string(id))).Run()
+	if !o.Docker.HasImage(context.Background(), "idem-test-nonroot@"+strings.TrimSpace(string(id))) {
+		t.Fatalf("the test image isn't addressable as idem-test-nonroot@%s", strings.TrimSpace(string(id)))
+	}
 	res, err := Run(context.Background(), o)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, out)

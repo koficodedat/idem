@@ -202,7 +202,10 @@ func (d *Detected) Files(minIdem, idemActionSha, idemVersion string) (map[string
 		"Node": d.Node, "NodeDigest": d.NodeDigest, "DefaultBranch": d.DefaultBranch,
 		"IdemActionSha": idemActionSha, "IdemVersion": idemVersion,
 	}
-	funcs := template.FuncMap{"join": strings.Join}
+	funcs := template.FuncMap{"join": strings.Join, "yaml": func(s string) string {
+		b, _ := json.Marshal(s) // a JSON string is a valid YAML double-quoted scalar
+		return string(b)
+	}}
 	out := map[string][]byte{}
 	for path, tmpl := range map[string]string{
 		config.FileName:                    "idem.yml.tmpl",
