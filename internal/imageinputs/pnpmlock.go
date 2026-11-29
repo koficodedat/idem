@@ -10,13 +10,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type lockDoc struct {
-	Importers map[string]map[string]map[string]struct {
-		Version string `yaml:"version"`
-	} `yaml:"importers"`
+type lockDep struct {
+	Version string `yaml:"version"`
 }
 
-var depKinds = []string{"dependencies", "devDependencies", "optionalDependencies", "packageManagerDependencies"}
+// lockImporter decodes only the dependency groups; other importer fields (publishDirectory, linkDirectory, …)
+// are left alone, whatever their type.
+type lockImporter struct {
+	Dependencies               map[string]lockDep `yaml:"dependencies"`
+	DevDependencies            map[string]lockDep `yaml:"devDependencies"`
+	OptionalDependencies       map[string]lockDep `yaml:"optionalDependencies"`
+	PackageManagerDependencies map[string]lockDep `yaml:"packageManagerDependencies"`
+}
+
+type lockDoc struct {
+	Importers map[string]lockImporter `yaml:"importers"`
+}
 
 // RootVersion returns the version the root importer (".") resolves for a package, across every YAML document
 // of a pnpm lockfile (pnpm 11+ puts the package-manager environment in a first document). The peer suffix
@@ -34,8 +43,8 @@ func RootVersion(lockfile []byte, name string) (string, error) {
 			return "", fmt.Errorf("%s: %w", Lockfile, err)
 		}
 		root := doc.Importers["."]
-		for _, kind := range depKinds {
-			dep, ok := root[kind][name]
+		for _, group := range []map[string]lockDep{root.Dependencies, root.DevDependencies, root.OptionalDependencies, root.PackageManagerDependencies} {
+			dep, ok := group[name]
 			if !ok {
 				continue
 			}

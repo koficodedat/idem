@@ -33,6 +33,8 @@ importers:
         version: 8.3.8(@types/node@24.19.2)
 
   worker:
+    publishDirectory: dist
+    linkDirectory: false
     devDependencies:
       '@playwright/test':
         specifier: ^1.60.0

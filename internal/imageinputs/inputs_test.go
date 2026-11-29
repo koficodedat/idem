@@ -118,3 +118,12 @@ func TestRootVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestHashKeepsLargeNumbersExact(t *testing.T) {
+	in := config.Inputs{PackageJSON: []string{"build"}}
+	a := mustHash(t, fstest.MapFS{"package.json": {Data: []byte(`{"build":9007199254740992}`)}}, in)
+	b := mustHash(t, fstest.MapFS{"package.json": {Data: []byte(`{"build":9007199254740993}`)}}, in)
+	if a == b {
+		t.Error("two different large numbers hashed the same")
+	}
+}

@@ -2,6 +2,7 @@
 package imageinputs
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -78,8 +79,10 @@ func Hash(root fs.FS, in config.Inputs) (string, error) {
 }
 
 func compactJSON(raw json.RawMessage) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // numbers keep their exact text: 9007199254740993 must not round to ...992
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
 		return "", err
 	}
 	out, err := json.Marshal(v) // map keys sorted: formatting changes don't change the hash
