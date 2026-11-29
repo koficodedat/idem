@@ -84,6 +84,7 @@ func TestErrors(t *testing.T) {
 		{"null job", head + "jobs:\n  a:\n", "a job needs steps or uses"},
 		{"anchor", head + "env: &e {A: b}\njobs: {a: {env: *e, steps: [{run: x}]}}\n", "anchors and aliases are not supported"},
 		{"proxy creds without scheme", head + "env: {HTTPS_PROXY: 'user:pass@proxy:8080'}\njobs: {a: {steps: [{run: x}]}}\n", "proxy URLs with credentials"},
+		{"proxy creds scheme-relative", head + "env: {HTTPS_PROXY: '//user:pass@proxy:8080'}\njobs: {a: {steps: [{run: x}]}}\n", "proxy URLs with credentials"},
 		{"with on run step", head + "jobs: {a: {steps: [{run: x, with: {a: b}}]}}\n", "with is only allowed next to uses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,6 +93,14 @@ func TestErrors(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestProxyWithoutCredentialsAllowed(t *testing.T) {
+	for _, v := range []string{"http://proxy:3128", "proxy.internal:3128", "localhost,.example.com"} {
+		if _, err := Parse([]byte(head + "env: {HTTPS_PROXY: '" + v + "', NO_PROXY: '" + v + "'}\njobs: {a: {steps: [{run: x}]}}\n")); err != nil {
+			t.Errorf("%q rejected: %v", v, err)
+		}
 	}
 }
 

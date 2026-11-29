@@ -15,7 +15,7 @@ var (
 	digest    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	platform  = regexp.MustCompile(`^linux/(amd64|arm64)$`)
 	shmSize   = regexp.MustCompile(`^[0-9]+[kmg]?$`)
-	userinfo  = regexp.MustCompile(`(?i)^([a-z][a-z0-9+.-]*://)?[^/?#@]*@`)
+	userinfo  = regexp.MustCompile(`(?i)^([a-z][a-z0-9+.-]*:)?(//)?[^/?#@]*@`)
 	proxyVars = []string{"http_proxy", "https_proxy", "no_proxy"}
 )
 
