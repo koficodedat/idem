@@ -82,6 +82,16 @@ func (d *CLI) VolumeFromTar(ctx context.Context, name string, labels map[string]
 	return err
 }
 
+// EnsureCacheVolume creates a persistent cache volume if it doesn't exist. Cache volumes carry no idem.run label,
+// so Reap never removes them (design §4.3).
+func (d *CLI) EnsureCacheVolume(ctx context.Context, name string, labels map[string]string) error {
+	if _, err := d.output(ctx, nil, "volume", "inspect", name); err == nil {
+		return nil
+	}
+	_, err := d.output(ctx, nil, append(append([]string{"volume", "create"}, LabelArgs(labels)...), name)...)
+	return err
+}
+
 // StartNetHolder starts the run's network holder (see NetHolderArgs) and waits until its namespace is set up.
 // Jobs without network access join it with `--network container:<name>` (design §4.4). Remove it like any of
 // the run's containers; Reap removes it after a crash.

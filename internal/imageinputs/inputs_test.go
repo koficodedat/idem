@@ -127,3 +127,12 @@ func TestHashKeepsLargeNumbersExact(t *testing.T) {
 		t.Error("two different large numbers hashed the same")
 	}
 }
+
+func TestSymlinkedInputRefusedOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(dir+"/.node-version", []byte("24\n"), 0o644)
+	os.Symlink(".node-version", dir+"/.nvmrc")
+	if _, err := Hash(os.DirFS(dir), config.Inputs{Files: []string{".nvmrc"}}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("err = %v", err)
+	}
+}

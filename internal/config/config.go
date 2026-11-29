@@ -31,7 +31,6 @@ type Config struct {
 	Idem         string // minimum idem version, semver without "v"
 	Image        Image
 	Env          map[string]string
-	CA           string
 	Jobs         map[string]*Job
 	JobOrder     []string // job names in file order
 	Limits       Limits
@@ -94,7 +93,6 @@ type raw struct {
 	Idem         string            `yaml:"idem"`
 	Image        rawImage          `yaml:"image"`
 	Env          map[string]string `yaml:"env"`
-	CA           string            `yaml:"ca"`
 	Jobs         yaml.Node         `yaml:"jobs"`
 	Limits       rawLimits         `yaml:"limits"`
 	AttestWindow string            `yaml:"attest-window"`
@@ -182,7 +180,6 @@ func Parse(data []byte) (*Config, error) {
 			},
 		},
 		Env:  r.Env,
-		CA:   r.CA,
 		Jobs: map[string]*Job{},
 	}
 	var err error

@@ -85,6 +85,10 @@ func TestErrors(t *testing.T) {
 		{"anchor", head + "env: &e {A: b}\njobs: {a: {env: *e, steps: [{run: x}]}}\n", "anchors and aliases are not supported"},
 		{"proxy creds without scheme", head + "env: {HTTPS_PROXY: 'user:pass@proxy:8080'}\njobs: {a: {steps: [{run: x}]}}\n", "proxy URLs with credentials"},
 		{"proxy creds scheme-relative", head + "env: {HTTPS_PROXY: '//user:pass@proxy:8080'}\njobs: {a: {steps: [{run: x}]}}\n", "proxy URLs with credentials"},
+		{"ca in repo config", head + "ca: /Users/me/.ssh/id_rsa\njobs: {a: {steps: [{run: x}]}}\n", "field ca not found"},
+		{"output escapes", head + "jobs: {a: {outputs: [../x], steps: [{run: x}]}}\n", "relative path inside the workspace"},
+		{"absolute artifact", head + "jobs: {a: {artifacts: [/etc], steps: [{run: x}]}}\n", "relative path inside the workspace"},
+		{"relative cache", head + "jobs: {a: {network: true, cache: [store], steps: [{run: x}]}}\n", "absolute container path"},
 		{"with on run step", head + "jobs: {a: {steps: [{run: x, with: {a: b}}]}}\n", "with is only allowed next to uses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
