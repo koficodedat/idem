@@ -349,3 +349,26 @@ func TestEmptyDirectoryKept(t *testing.T) {
 		t.Error("empty directory missing from the tar")
 	}
 }
+
+func TestSymlinkTargetsCheckedAsRawBytes(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"x": "x"})
+	obj := func(content string) string {
+		return strings.TrimSpace(gitIn(t, r.Dir, content, "hash-object", "-w", "--stdin"))
+	}
+	// b's target ends in a newline. The check must see the same bytes the archive writes, or a crafted chain
+	// could be validated under a different target than the one extracted.
+	dot, nl, out := obj("."), obj("a\n"), obj("b/../outside")
+	tree := strings.TrimSpace(gitIn(t, r.Dir, "120000 blob "+dot+"\ta\n120000 blob "+nl+"\tb\n120000 blob "+out+"\tc\n", "mktree"))
+	sha := strings.TrimSpace(mustGit(t, r.Dir, "commit-tree", tree, "-m", "nl"))
+	var buf bytes.Buffer
+	if err := r.WriteTreeTar(sha, &buf); err != nil {
+		t.Fatalf("WriteTreeTar: %v", err)
+	}
+	if f := readTar(t, buf.Bytes())["b"]; f.linkname != "a\n" {
+		t.Errorf("archived target %q, want the raw bytes", f.linkname)
+	}
+	links, err := r.linkTargets(sha, []treeEntry{{mode: "120000", oid: nl, path: "b"}})
+	if err != nil || links["b"] != "a\n" {
+		t.Errorf("checked target %q, want the raw bytes", links["b"])
+	}
+}

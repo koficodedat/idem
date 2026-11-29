@@ -211,11 +211,14 @@ func (r *Repo) linkTargets(sha string, entries []treeEntry) (map[string]string, 
 		if e.mode != "120000" {
 			continue
 		}
-		target, err := r.Run("cat-file", "blob", e.oid)
-		if err != nil {
-			return nil, err
+		// Raw bytes: Run trims trailing newlines, and the check must see exactly what the archive writes.
+		cmd := r.Command("cat-file", "blob", e.oid)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("git cat-file blob %s: %w", e.oid, err)
 		}
-		links[e.path] = target
+		links[e.path] = out.String()
 	}
 	return links, nil
 }
