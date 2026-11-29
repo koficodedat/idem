@@ -133,3 +133,42 @@ func TestBadShaNeverReachesTheAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestRunsForCommitPaginates(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if r.URL.Query().Get("head_sha") != sha {
+			t.Errorf("head_sha %q", r.URL.Query().Get("head_sha"))
+		}
+		n := 100
+		if page == 2 {
+			n = 1
+		}
+		runs := make([]Run, n)
+		for i := range runs {
+			runs[i] = Run{ID: int64(page*1000 + i)}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"total_count": 101, "workflow_runs": runs})
+	})
+	got, err := c.RunsForCommit(context.Background(), "o", "r", sha)
+	if err != nil || len(got) != 101 {
+		t.Fatalf("%d runs, %v", len(got), err)
+	}
+}
+
+func TestTruncatedBodyIsRetried(t *testing.T) {
+	var calls atomic.Int32
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(200)
+			w.Write([]byte(`{"tree":`)) // connection closes short of Content-Length
+			return
+		}
+		fmt.Fprint(w, `{"tree":{"sha":"t1"}}`)
+	})
+	tree, err := c.CommitTree(context.Background(), "o", "r", sha)
+	if err != nil || tree != "t1" || calls.Load() != 2 {
+		t.Fatalf("tree %q err %v calls %d", tree, err, calls.Load())
+	}
+}

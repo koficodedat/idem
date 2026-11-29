@@ -40,21 +40,32 @@ func Format(a Attestation) string {
 		}
 		return s
 	}
-	s := "idem/1 tree=" + a.Tree + " failed: " + strings.Join(a.Failed, ",")
+	prefix := "idem/1 tree=" + a.Tree + " failed: "
+	s := prefix + strings.Join(a.Failed, ",")
 	if utf8.RuneCountInString(s) <= MaxDescription {
 		return s
 	}
-	r := []rune(s)
-	cut := string(r[:MaxDescription-1])
-	if i := strings.LastIndexByte(cut, ','); i > len("idem/1 tree=")+len(a.Tree)+len(" failed: ") {
-		cut = cut[:i] // drop a partial job name
+	// Keep whole names only, in order, within the limit, then "…"; if none fits, the list is just "…".
+	budget := MaxDescription - utf8.RuneCountInString(prefix) - 1
+	var kept []string
+	used := 0
+	for _, n := range a.Failed {
+		add := utf8.RuneCountInString(n)
+		if len(kept) > 0 {
+			add++ // the comma
+		}
+		if used+add > budget {
+			break
+		}
+		kept = append(kept, n)
+		used += add
 	}
-	return cut + "…"
+	return prefix + strings.Join(kept, ",") + "…"
 }
 
 var (
 	okRe   = regexp.MustCompile(`^idem/1 tree=([0-9a-f]{40}|[0-9a-f]{64}) img=(linux/(?:amd64|arm64)) v=([0-9A-Za-z.+-]+) (\d+)s(?: reused=([0-9a-f]{7}))?$`)
-	failRe = regexp.MustCompile(`^idem/1 tree=([0-9a-f]{40}|[0-9a-f]{64}) failed: ([a-z0-9,-]+)(…)?$`)
+	failRe = regexp.MustCompile(`^idem/1 tree=([0-9a-f]{40}|[0-9a-f]{64}) failed: ((?:[a-z0-9][a-z0-9-]*)(?:,[a-z0-9][a-z0-9-]*)*)?(…)?$`)
 )
 
 // Parse reads a description back. Anything that isn't a well-formed idem/1 line gives ok=false.
@@ -66,8 +77,12 @@ func Parse(desc string) (Attestation, bool) {
 		}
 		return Attestation{OK: true, Tree: m[1], Platform: m[2], Version: m[3], Seconds: secs, Reused: m[5]}, true
 	}
-	if m := failRe.FindStringSubmatch(desc); m != nil {
-		return Attestation{Tree: m[1], Failed: strings.Split(m[2], ","), Cut: m[3] != ""}, true
+	if m := failRe.FindStringSubmatch(desc); m != nil && (m[2] != "" || m[3] != "") {
+		a := Attestation{Tree: m[1], Cut: m[3] != ""}
+		if m[2] != "" {
+			a.Failed = strings.Split(m[2], ",")
+		}
+		return a, true
 	}
 	return Attestation{}, false
 }

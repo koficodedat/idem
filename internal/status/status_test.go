@@ -58,6 +58,18 @@ func TestFailureRoundTripAndTruncation(t *testing.T) {
 	}
 }
 
+func TestTruncationNeverKeepsAPartialName(t *testing.T) {
+	long := strings.Repeat("x", 100)
+	s := Format(Attestation{Tree: tree, Failed: []string{long, "e2e"}})
+	if !strings.HasSuffix(s, " failed: …") {
+		t.Fatalf("%q: a name that can't fit must not be cut", s)
+	}
+	got, ok := Parse(s)
+	if !ok || !got.Cut || len(got.Failed) != 0 {
+		t.Fatalf("parse %+v %v", got, ok)
+	}
+}
+
 func TestParseRejects(t *testing.T) {
 	for _, s := range []string{
 		"", "v1 tree=" + tree + " 93s", // the old local-ci format
@@ -67,6 +79,10 @@ func TestParseRejects(t *testing.T) {
 		"idem/1 tree=" + tree + " img=linux/arm64 v=0.1.0 9s extra",
 		"idem/1 tree=" + tree + " failed: E2E",
 		"idem/1 tree=" + strings.ToUpper(tree) + " failed: e2e",
+		"idem/1 tree=" + tree + " failed: e2e,,audit",
+		"idem/1 tree=" + tree + " failed: ,e2e",
+		"idem/1 tree=" + tree + " failed: e2e,",
+		"idem/1 tree=" + tree + " failed: ",
 	} {
 		if a, ok := Parse(s); ok {
 			t.Errorf("Parse(%q) accepted: %+v", s, a)

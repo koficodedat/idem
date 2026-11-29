@@ -101,9 +101,11 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		if err != nil {
 			last = err
 		} else {
-			data, _ := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+			data, rerr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 			resp.Body.Close()
 			switch {
+			case rerr != nil && resp.StatusCode < 400:
+				last = fmt.Errorf("GitHub %s %s: reading the response: %w", method, path, rerr) // retried
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
 				if out == nil || len(data) == 0 {
 					return nil
@@ -248,16 +250,27 @@ type Run struct {
 	Conclusion string `json:"conclusion"`
 }
 
-// RunsForCommit lists workflow runs whose head is sha.
+// RunsForCommit lists workflow runs whose head is sha, following pages (the endpoint returns at most 1,000).
 func (c *Client) RunsForCommit(ctx context.Context, owner, repo, sha string) ([]Run, error) {
 	if err := checkSha(sha); err != nil {
 		return nil, err
 	}
-	var out struct {
-		Runs []Run `json:"workflow_runs"`
+	var all []Run
+	for page := 1; page <= 10; page++ {
+		var out struct {
+			Total int   `json:"total_count"`
+			Runs  []Run `json:"workflow_runs"`
+		}
+		path := fmt.Sprintf("%s/actions/runs?per_page=100&page=%d&head_sha=%s", repoPath(owner, repo), page, url.QueryEscape(sha))
+		if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out.Runs...)
+		if len(out.Runs) < 100 || len(all) >= out.Total {
+			break
+		}
 	}
-	err := c.do(ctx, http.MethodGet, repoPath(owner, repo)+"/actions/runs?per_page=100&head_sha="+url.QueryEscape(sha), nil, &out)
-	return out.Runs, err
+	return all, nil
 }
 
 // RerunFailed reruns a run's failed jobs.
