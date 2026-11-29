@@ -398,3 +398,12 @@ func TestTreeFSRefusesSymlinks(t *testing.T) {
 		t.Errorf("err = %v, want ErrSymlink", err)
 	}
 }
+
+func TestRemoteRepoUsesTheFirstURL(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"a": "a"})
+	mustGit(t, r.Dir, "remote", "add", "origin", "https://github.com/o/r.git")
+	mustGit(t, r.Dir, "config", "--add", "remote.origin.url", "https://mirror.example/o/r.git")
+	if o, n, ok := r.RemoteRepo("origin"); !ok || o+"/"+n != "o/r" {
+		t.Errorf("got %s/%s %v", o, n, ok)
+	}
+}

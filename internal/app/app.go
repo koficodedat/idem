@@ -1,0 +1,512 @@
+// Package app is idem's orchestration: what `idem run`, `idem attest`, `idem status` and the git hooks do, on
+// top of the pure and I/O packages. One place decides reuse, records, posting and reruns, so the commands and
+// the hooks can't drift apart.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/mod/semver"
+
+	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/docker"
+	"github.com/koficodedat/idem/internal/git"
+	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/record"
+	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/secrets"
+	"github.com/koficodedat/idem/internal/status"
+	"github.com/koficodedat/idem/internal/ui"
+	"github.com/koficodedat/idem/internal/version"
+)
+
+// App is one invocation's context.
+type App struct {
+	Repo     *git.Repo
+	Store    record.Store
+	Docker   *docker.CLI
+	Out      io.Writer // human output
+	View     ui.View
+	LockDir  string
+	StateDir string
+	// GitHub is created lazily (it needs a token); tests set it.
+	GitHub  *github.Client
+	Version string
+	Now     func() time.Time
+}
+
+// Open finds the repository at dir and sets up the shared state.
+func Open(dir string, out io.Writer) (*App, error) {
+	r, err := git.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	state := StateDir()
+	return &App{
+		Repo: r, Store: record.Store{Dir: filepath.Join(r.CommonDir, "idem")},
+		Docker:   &docker.CLI{Host: docker.HostID(state)},
+		Out:      out,
+		View:     ui.New(out),
+		LockDir:  filepath.Join(state, "locks"),
+		StateDir: state,
+		Version:  version.Version,
+		Now:      time.Now,
+	}, nil
+}
+
+// StateDir is $XDG_STATE_HOME/idem, else ~/.local/state/idem.
+func StateDir() string {
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "idem")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "state", "idem")
+}
+
+// Config reads .idem.yml from a commit's tree (never the working directory: the run tests the commit).
+func (a *App) Config(sha string) (*config.Config, error) {
+	data, err := fs.ReadFile(a.Repo.TreeFS(sha), config.FileName)
+	if err != nil {
+		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
+	}
+	c, err := config.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
+	}
+	return c, nil
+}
+
+// ErrTooOld: this idem is older than the commit's `idem:` minimum.
+var ErrTooOld = errors.New("idem is too old for this commit")
+
+// CheckVersion refuses an idem older than the config's minimum (design §5). Development builds pass.
+func (a *App) CheckVersion(c *config.Config) error {
+	if c.Idem == "" || strings.HasSuffix(a.Version, "-dev") {
+		return nil
+	}
+	if semver.Compare("v"+a.Version, "v"+c.Idem) < 0 {
+		return fmt.Errorf("%w: it needs idem %s or newer, this is %s. Upgrade: brew upgrade koficodedat/tap/idem", ErrTooOld, c.Idem, a.Version)
+	}
+	return nil
+}
+
+// RunOptions select what a run does.
+type RunOptions struct {
+	Sha      string
+	Only     []string
+	Native   bool
+	Keep     bool
+	Parallel int
+	Ranges   []string // secrets scan ranges
+	NoReuse  bool
+}
+
+// RunOutcome is a run plus the records written for it.
+type RunOutcome struct {
+	Result *runner.Result
+	Run    record.Run
+	Reused *record.Pass
+	Tree   string
+	Config *config.Config
+}
+
+// Run runs the commit's jobs (reusing a pass record when one covers the key), writes the run record and, for a
+// green full container run, the pass record.
+func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
+	c, err := a.Config(o.Sha)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.CheckVersion(c); err != nil {
+		return nil, err
+	}
+	tree, err := a.Repo.Tree(o.Sha)
+	if err != nil {
+		return nil, err
+	}
+	out := &RunOutcome{Tree: tree, Config: c}
+	runID := record.NewRunID(a.Now())
+	mode := plan.Full
+	platform := ""
+	if !o.Native {
+		if platform, err = a.Docker.ServerPlatform(ctx); err != nil {
+			return nil, fmt.Errorf("Docker isn't answering (%v). Start Docker Desktop, OrbStack or Colima, or run `idem doctor`", err)
+		}
+		if digest, ok := c.Image.Platforms[platform]; ok && len(o.Only) == 0 && !o.NoReuse {
+			key := record.Key{Tree: tree, Digest: digest, Idem: a.Version}
+			if p := a.Store.FindReuse(o.Sha, key, a.Repo.Tree); p != nil {
+				out.Reused = p
+				mode = plan.Reuse
+			}
+		}
+		_, _ = a.Docker.Reap(ctx, docker.PIDAlive)
+	}
+	if dirty, _ := a.Repo.Dirty(); dirty > 0 && !o.Native {
+		a.View.Note(fmt.Sprintf("testing commit %s; %d uncommitted file(s) are not included", short(o.Sha), dirty))
+	}
+	header := fmt.Sprintf("idem %s · %s @ %s", a.Version, filepath.Base(a.Repo.Dir), short(o.Sha))
+	if o.Native {
+		header += " · native (no status is posted)"
+	} else {
+		header += " · " + platform
+	}
+	if out.Reused != nil {
+		header += fmt.Sprintf(" · reusing the pass of %s (same tree); running live checks", short(out.Reused.Sha))
+	}
+	a.View.Header(header)
+	logDir := a.Store.LogsDir(o.Sha, runID)
+	res, runErr := runner.Run(ctx, runner.Options{
+		Repo: a.Repo, Config: c, Sha: o.Sha, Tree: tree, Mode: mode, Only: o.Only, Native: o.Native, Keep: o.Keep,
+		Parallel: o.Parallel, Docker: a.Docker, View: a.View, RunID: runID, LockDir: a.LockDir, LogDir: logDir,
+		Alive: holderAlive(a.Docker), Platform: platform, CAFile: os.Getenv("IDEM_CA"),
+		Builtins: map[string]runner.Builtin{"idem/secrets": a.secretsBuiltin(o.Sha, o.Ranges, runID)},
+	})
+	if res == nil {
+		return nil, runErr
+	}
+	out.Result = res
+	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
+		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder)}
+	if o.Native {
+		rec.Mode = record.ModeNative
+	}
+	for _, j := range res.Jobs {
+		rec.Jobs = append(rec.Jobs, jobRec(j))
+	}
+	for _, j := range res.Live {
+		rec.Live = append(rec.Live, jobRec(j))
+	}
+	if runner.IsPrecondition(runErr) {
+		return out, runErr // nothing ran: no record, nothing to post
+	}
+	if !o.Native {
+		rec.Tree, rec.Platform, rec.Digest, rec.Idem = tree, res.Platform, res.Digest, a.Version
+	}
+	// The pass record is written before the run record that vouches for it, so an attest that sees the new run
+	// also sees its pass (and checks they match).
+	if rec.OK && !o.Native && !res.Partial {
+		p := record.Pass{Sha: o.Sha, Tree: tree, Image: record.ImageRef{Index: res.Index, Platform: res.Platform, Digest: res.Digest},
+			Idem: a.Version, StartedAt: rec.At.Add(-res.Duration), DurationMs: res.Duration.Milliseconds()}
+		for _, j := range res.Jobs {
+			p.Jobs = append(p.Jobs, jobRec(j))
+		}
+		if out.Reused != nil {
+			p.Jobs, p.ReusedFrom = out.Reused.Jobs, out.Reused.Sha
+		}
+		if out.Reused == nil || out.Reused.Sha != o.Sha {
+			if err := a.Store.WritePass(p); err != nil {
+				rec.OK = false // a run whose pass couldn't be stored can't vouch for anything
+				rec.Failed = append(rec.Failed, "record")
+				runErr = errors.Join(runErr, err)
+			}
+		}
+	}
+	if err := a.Store.WriteRun(rec); err != nil {
+		return out, errors.Join(runErr, err)
+	}
+	out.Run = rec
+	if !rec.OK && rec.Mode == record.ModeContainer && !rec.Partial {
+		a.Store.ClearPosted(o.Sha) // a later success must be posted again
+	}
+	_ = a.Store.Prune(a.Now(), c.Retention)
+	return out, runErr
+}
+
+func jobRec(j runner.JobResult) record.JobRec {
+	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs}
+}
+
+func holderAlive(d *docker.CLI) lock.Alive {
+	return func(h lock.Holder) bool {
+		if docker.PIDAlive(h.PID) {
+			return true
+		}
+		if h.RunID == "" {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		running, err := d.RunningForRun(ctx, h.RunID)
+		if err != nil {
+			return errors.Is(ctx.Err(), context.DeadlineExceeded)
+		}
+		return running
+	}
+}
+
+func (a *App) secretsBuiltin(sha string, ranges []string, runID string) runner.Builtin {
+	return func(ctx context.Context, step config.Step, log io.Writer) (int, error) {
+		return secrets.Scan{
+			Docker: a.Docker, Repo: a.Repo, Sha: sha, Ranges: ranges, With: step.With, Name: "idem-" + runID,
+			Labels: map[string]string{docker.LabelRun: runID, docker.LabelPID: fmt.Sprint(os.Getpid()), docker.LabelHost: a.Docker.Host},
+		}.Run(ctx, log)
+	}
+}
+
+// DefaultBranch is <remote>'s default branch from refs/remotes/<remote>/HEAD, else "main".
+func (a *App) DefaultBranch(remote string) string {
+	if ref, err := a.Repo.Run("symbolic-ref", "--quiet", "refs/remotes/"+remote+"/HEAD"); err == nil {
+		return strings.TrimPrefix(ref, "refs/remotes/"+remote+"/")
+	}
+	return "main"
+}
+
+// Remotes lists the configured remote names.
+func (a *App) Remotes() []string {
+	out, _ := a.Repo.Run("remote")
+	return strings.Fields(out)
+}
+
+// RemoteOf splits a remote-tracking ref name ("<remote>/<branch>") into its remote, matching configured remote
+// names (which may contain "/"), longest first.
+func (a *App) RemoteOf(tracking string) (string, bool) {
+	best := ""
+	for _, r := range a.Remotes() {
+		if strings.HasPrefix(tracking, r+"/") && len(r) > len(best) {
+			best = r
+		}
+	}
+	return best, best != ""
+}
+
+// RemotesHolding lists the GitHub remotes whose remote-tracking branches contain sha, one per GitHub repo.
+func (a *App) RemotesHolding(sha string) []string {
+	out, err := a.Repo.Run("branch", "-r", "--contains", sha, "--format=%(refname:short)")
+	if err != nil || out == "" {
+		return nil
+	}
+	var remotes []string
+	seenRepo := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		r, ok := a.RemoteOf(strings.TrimSpace(line))
+		if !ok {
+			continue
+		}
+		owner, name, gh := a.Repo.RemoteRepo(r)
+		if !gh || seenRepo[owner+"/"+name] {
+			continue
+		}
+		seenRepo[owner+"/"+name] = true
+		remotes = append(remotes, r)
+	}
+	return remotes
+}
+
+// Holds reports whether remote's tracking branches contain sha.
+func (a *App) Holds(remote, sha string) bool {
+	out, err := a.Repo.Run("branch", "-r", "--contains", sha, "--list", remote+"/*")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// ScanRange is the secrets range for a push of sha that the remote had at remoteSha (zeros or empty for a new
+// branch): <remote sha>..sha, else <remote>/<default>..sha when that resolves, else sha's whole history (an
+// empty repo, or no <remote>/HEAD). Never an empty scan.
+func (a *App) ScanRange(sha, remote, remoteSha string) string {
+	if remoteSha != "" && !git.IsZero(remoteSha) && a.Repo.HasCommit(remoteSha) {
+		return remoteSha + ".." + sha
+	}
+	if remote != "" {
+		base := remote + "/" + a.DefaultBranch(remote)
+		if _, err := a.Repo.Run("rev-parse", "--verify", "--quiet", "--end-of-options", base+"^{commit}"); err == nil {
+			return base + ".." + sha
+		}
+	}
+	return sha
+}
+
+func versionOK(have, min string) bool {
+	return min == "" || strings.HasSuffix(have, "-dev") || semver.Compare("v"+have, "v"+min) >= 0
+}
+
+func (a *App) github(ctx context.Context) (*github.Client, error) {
+	if a.GitHub != nil {
+		return a.GitHub, nil
+	}
+	base := os.Getenv("IDEM_GITHUB_API") // another API endpoint: tests, or GitHub Enterprise Server's /api/v3
+	if base != "" {
+		u, err := url.Parse(base)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("IDEM_GITHUB_API %q is not a URL", base)
+		}
+		loopback := u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
+		if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+			return nil, fmt.Errorf("IDEM_GITHUB_API must use https (http only for localhost): the token is sent with every request")
+		}
+	}
+	tok, err := github.TokenContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a.GitHub = &github.Client{Token: tok, BaseURL: base}
+	return a.GitHub, nil
+}
+
+// Attest posts success for sha to remote's GitHub repo if the records allow it (design §6.4). The check and the
+// post happen under the sha's posting lock, so a failure posted meanwhile can't be overtaken by this success.
+func (a *App) Attest(ctx context.Context, sha, remote string) (posted bool, why string, err error) {
+	owner, name, ok := a.Repo.RemoteRepo(remote)
+	if !ok {
+		return false, "", fmt.Errorf("remote %s is not a github.com repository", remote)
+	}
+	c, err := a.Config(sha)
+	if err != nil {
+		return false, "", err
+	}
+	tree, err := a.Repo.Tree(sha)
+	if err != nil {
+		return false, "", err
+	}
+	gh, err := a.github(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	err = a.Store.WithPostLock(sha, func() error {
+		latest, lerr := a.Store.LatestFull(sha)
+		if lerr != nil {
+			why = lerr.Error()
+			return nil
+		}
+		var pass *record.Pass
+		if latest != nil && latest.OK {
+			// The pass must be the one this run vouches for, and cover the whole key: this tree, the digest
+			// .idem.yml pins at this commit for its platform, and an idem version the commit accepts.
+			if p := a.Store.ReadPass(sha); p != nil && p.Tree == tree && p.Image.Digest != "" &&
+				p.Image.Digest == latest.Digest && p.Image.Platform == latest.Platform && latest.Tree == tree &&
+				c.Image.Platforms[p.Image.Platform] == p.Image.Digest && versionOK(p.Idem, c.Idem) {
+				pass = p
+			}
+		}
+		okay, reason := record.CanAttest(latest, pass, a.Now(), c.AttestWindow)
+		if !okay {
+			why = reason
+			return nil
+		}
+		desc := status.Format(status.Attestation{OK: true, Tree: tree, Platform: pass.Image.Platform, Version: pass.Idem,
+			Seconds: int(time.Duration(pass.DurationMs) * time.Millisecond / time.Second), Reused: shortReuse(pass, sha)})
+		if err := gh.PostStatus(ctx, owner, name, sha, "success", desc, status.Context); err != nil {
+			return err
+		}
+		posted, why = true, desc
+		_ = a.Store.MarkPosted(owner, name, sha, a.Now())
+		return nil
+	})
+	if err != nil || !posted {
+		return false, why, err
+	}
+	a.repairCI(ctx, owner, name, sha)
+	return true, why, nil
+}
+
+func shortReuse(p *record.Pass, sha string) string {
+	if p.ReusedFrom == "" || p.ReusedFrom == sha {
+		return ""
+	}
+	return p.ReusedFrom[:7]
+}
+
+// PostFailure posts the idem failure status for sha, so a later failure supersedes an earlier success (§7.1).
+func (a *App) PostFailure(ctx context.Context, sha, remote, tree string, failed []string) error {
+	owner, name, ok := a.Repo.RemoteRepo(remote)
+	if !ok {
+		return nil
+	}
+	gh, err := a.github(ctx)
+	if err != nil {
+		return err
+	}
+	if len(failed) == 0 {
+		failed = []string{"aborted"}
+	}
+	desc := status.Format(status.Attestation{Tree: tree, Failed: failed})
+	return a.Store.WithPostLock(sha, func() error {
+		a.Store.ClearPosted(sha)
+		return gh.PostStatus(ctx, owner, name, sha, "failure", desc, status.Context)
+	})
+}
+
+// repairCI reruns failed pull_request runs of the workflow holding the verify step, and names failed push
+// runs (rerunning those may deploy).
+func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
+	gh, err := a.github(ctx)
+	if err != nil {
+		return
+	}
+	runs, err := gh.RunsForCommit(ctx, owner, name, sha)
+	if err != nil {
+		fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
+		return
+	}
+	rerun, push := github.SelectRerun(runs, a.VerifyWorkflow(sha))
+	for _, r := range rerun {
+		if err := gh.RerunFailed(ctx, owner, name, r.ID); err == nil {
+			fmt.Fprintf(a.Out, "reran failed %s run %d\n", r.Path, r.ID)
+		}
+	}
+	for _, r := range push {
+		fmt.Fprintf(a.Out, "%s run %d (push) failed. Rerunning it may deploy: `gh run rerun %d --failed --repo %s/%s`, when you mean to.\n", r.Path, r.ID, r.ID, owner, name)
+	}
+}
+
+// VerifyWorkflow is the workflow file of sha's tree that uses the idem verify action (the workflow whose failed
+// pull_request runs a post may rerun); ci.yml when none is found.
+func (a *App) VerifyWorkflow(sha string) string {
+	list, err := a.Repo.Run("ls-tree", "--name-only", "--end-of-options", sha, ".github/workflows/")
+	if err == nil {
+		fsys := a.Repo.TreeFS(sha)
+		for _, p := range strings.Split(list, "\n") {
+			if !strings.HasSuffix(p, ".yml") && !strings.HasSuffix(p, ".yaml") {
+				continue
+			}
+			if b, err := fs.ReadFile(fsys, p); err == nil && strings.Contains(string(b), "koficodedat/idem/verify") {
+				return p
+			}
+		}
+	}
+	return ".github/workflows/ci.yml"
+}
+
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// GitHubStatus is the newest idem status on sha in remote's GitHub repo, or nil.
+func (a *App) GitHubStatus(ctx context.Context, sha, remote string) (*github.Status, error) {
+	owner, name, ok := a.Repo.RemoteRepo(remote)
+	if !ok {
+		return nil, nil
+	}
+	gh, err := a.github(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all, err := gh.Statuses(ctx, owner, name, sha)
+	if err != nil {
+		return nil, err
+	}
+	var newest *github.Status
+	for i := range all {
+		s := all[i]
+		if s.Context != status.Context {
+			continue
+		}
+		if newest == nil || s.CreatedAt.After(newest.CreatedAt) || (s.CreatedAt.Equal(newest.CreatedAt) && s.ID > newest.ID) {
+			newest = &all[i]
+		}
+	}
+	return newest, nil
+}
