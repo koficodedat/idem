@@ -9,7 +9,7 @@ import (
 
 func TestRunArgs(t *testing.T) {
 	got := RunArgs(RunSpec{
-		Name: "idem-r1-check", Image: "img@sha256:aa", Workdir: "/work", Script: "pnpm run check",
+		Name: "idem-r1-check", Image: "img@sha256:aa", Workdir: "/work", Script: "pnpm run check", NetName: "idem-r1",
 		Env:    map[string]string{"TZ": "UTC", "HTTPS_PROXY": "http://proxy:3128"},
 		Shm:    "1g",
 		Mounts: []Mount{{Source: "idem-vol", Target: "/work", Volume: true}, {Source: "/host/ca.pem", Target: "/ca.pem"}},
@@ -17,7 +17,7 @@ func TestRunArgs(t *testing.T) {
 	})
 	joined := strings.Join(got, " ")
 	for _, want := range []string{
-		"run --name idem-r1-check --init --network idem-internal --shm-size 1g --workdir /work",
+		"run --name idem-r1-check --init --network idem-r1 --shm-size 1g --workdir /work",
 		"--env HTTPS_PROXY=http://proxy:3128",
 		"--env HTTP_PROXY= ",
 		"--env http_proxy= ",
@@ -36,7 +36,7 @@ func TestRunArgs(t *testing.T) {
 	if slices.Contains(got, "--rm") {
 		t.Error("--rm must not be used: artifacts are copied out after the job")
 	}
-	if again := RunArgs(RunSpec{Name: "idem-r1-check", Image: "img@sha256:aa", Workdir: "/work", Script: "pnpm run check",
+	if again := RunArgs(RunSpec{Name: "idem-r1-check", Image: "img@sha256:aa", Workdir: "/work", Script: "pnpm run check", NetName: "idem-r1",
 		Env: map[string]string{"HTTPS_PROXY": "http://proxy:3128", "TZ": "UTC"}, Shm: "1g",
 		Mounts: []Mount{{Source: "idem-vol", Target: "/work", Volume: true}, {Source: "/host/ca.pem", Target: "/ca.pem"}},
 		Labels: map[string]string{LabelHost: "mac-1", LabelRun: "r1", LabelPID: "42"}}); !reflect.DeepEqual(again, got) {
@@ -45,7 +45,7 @@ func TestRunArgs(t *testing.T) {
 }
 
 func TestRunArgsNetwork(t *testing.T) {
-	if slices.Contains(RunArgs(RunSpec{Name: "n", Image: "i", Script: "x", Network: true}), InternalNetwork) {
+	if slices.Contains(RunArgs(RunSpec{Name: "n", Image: "i", Script: "x", Network: true, NetName: "idem-r1"}), "idem-r1") {
 		t.Error("network job got --network none")
 	}
 }

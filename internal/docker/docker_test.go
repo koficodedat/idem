@@ -27,11 +27,11 @@ func setup(t *testing.T) (*CLI, string, context.Context) {
 			t.Fatal(err)
 		}
 	}
-	if err := d.EnsureInternalNetwork(ctx); err != nil {
+	run := fmt.Sprintf("t%d", time.Now().UnixNano())
+	if err := d.CreateRunNetwork(ctx, "idem-"+run, d.labels(run, os.Getpid())); err != nil {
 		t.Fatal(err)
 	}
-	run := fmt.Sprintf("t%d", time.Now().UnixNano())
-	t.Cleanup(func() { _, _ = d.Reap(context.Background(), func(int) bool { return false }) })
+	t.Cleanup(func() { _ = d.RemoveNetwork(context.Background(), "idem-"+run) })
 	return d, run, ctx
 }
 
@@ -58,7 +58,7 @@ func TestVolumeRunCopyOut(t *testing.T) {
 	}
 	var log bytes.Buffer
 	code, err := d.Run(ctx, RunSpec{
-		Name: "idem-" + run + "-a", Image: busybox, Workdir: "/work",
+		Name: "idem-" + run + "-a", Image: busybox, Workdir: "/work", NetName: "idem-" + run,
 		Script: "cat in.txt && mkdir -p out && echo built > out/x && exit 3",
 		Mounts: []Mount{{Source: vol, Target: "/work", Volume: true}}, Labels: d.labels(run, os.Getpid()),
 	}, &log)
@@ -83,7 +83,7 @@ func TestVolumeRunCopyOut(t *testing.T) {
 func TestInternalNetworkHasInterfaceButNoRoute(t *testing.T) {
 	d, run, ctx := setup(t)
 	var log bytes.Buffer
-	code, _ := d.Run(ctx, RunSpec{Name: "idem-" + run + "-net", Image: busybox, Labels: d.labels(run, os.Getpid()),
+	code, _ := d.Run(ctx, RunSpec{Name: "idem-" + run + "-net", Image: busybox, NetName: "idem-" + run, Labels: d.labels(run, os.Getpid()),
 		Script: "wget -q -T 3 -O /dev/null http://1.1.1.1 && echo REACHED; ip -o addr | grep -q eth0 && echo IFACE; (nc -l -p 9999 >/dev/null &) ; sleep 0.3; echo hi | nc 127.0.0.1 9999 && echo LOOPBACK"}, &log)
 	_ = d.Remove(ctx, []string{"idem-" + run + "-net"}, nil)
 	if strings.Contains(log.String(), "REACHED") {
@@ -103,7 +103,7 @@ func TestCancelKillsContainer(t *testing.T) {
 	name := "idem-" + run + "-sleep"
 	go func() { time.Sleep(time.Second); cancel() }()
 	start := time.Now()
-	_, err := d.Run(cctx, RunSpec{Name: name, Image: busybox, Script: "sleep 60", Labels: d.labels(run, os.Getpid())}, &bytes.Buffer{})
+	_, err := d.Run(cctx, RunSpec{Name: name, Image: busybox, NetName: "idem-" + run, Script: "sleep 60", Labels: d.labels(run, os.Getpid())}, &bytes.Buffer{})
 	if err == nil || time.Since(start) > 20*time.Second {
 		t.Fatalf("err %v after %s", err, time.Since(start))
 	}
@@ -137,5 +137,40 @@ func TestReapOnlyDeadOwnHost(t *testing.T) {
 	}
 	if !exists(live) || !exists(foreign) {
 		t.Error("reaped a live container or another host's container")
+	}
+}
+
+func TestJobsOnTheRunNetworkCantReachEachOther(t *testing.T) {
+	d, run, ctx := setup(t)
+	server := "idem-" + run + "-srv"
+	if _, err := d.output(ctx, nil, append(append([]string{"run", "-d", "--name", server, "--network", "idem-" + run}, LabelArgs(d.labels(run, os.Getpid()))...), busybox, "sh", "-c", "while true; do echo hi | nc -l -p 8080; done")...); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Remove(context.Background(), []string{server}, nil) })
+	ip, err := d.output(ctx, nil, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", server)
+	if err != nil || ip == "" {
+		t.Fatalf("server ip %q: %v", ip, err)
+	}
+	var log bytes.Buffer
+	d.Run(ctx, RunSpec{Name: "idem-" + run + "-cli", Image: busybox, NetName: "idem-" + run, Labels: d.labels(run, os.Getpid()),
+		Script: "nc -w 3 " + ip + " 8080 </dev/null | grep -q hi && echo REACHED || echo isolated"}, &log)
+	d.Remove(ctx, []string{"idem-" + run + "-cli"}, nil)
+	if !strings.Contains(log.String(), "isolated") {
+		t.Errorf("a container reached another on the run network: %s", log.String())
+	}
+}
+
+func TestReapKeepsCacheVolumes(t *testing.T) {
+	d, run, ctx := setup(t)
+	cache := "idem-cache-" + run
+	if _, err := d.output(ctx, nil, append(append([]string{"volume", "create"}, LabelArgs(map[string]string{LabelHost: d.Host, "idem.cache": "k"})...), cache)...); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Remove(context.Background(), nil, []string{cache}) })
+	if _, err := d.Reap(ctx, func(int) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.output(ctx, nil, "volume", "inspect", cache); err != nil {
+		t.Error("reap removed a cache volume")
 	}
 }
