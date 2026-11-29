@@ -107,7 +107,14 @@ func setupEnv(t *testing.T, gh *fakeGitHub, withIdem bool) *env {
 	t.Helper()
 	tmp := t.TempDir()
 	e := &env{t: t, work: filepath.Join(tmp, "work"), remote: filepath.Join(tmp, "remote.git")}
-	path := os.Getenv("PATH")
+	// PATH without any idem the machine has installed (Homebrew's, say), plus the test build when wanted.
+	var dirs []string
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		if _, err := os.Stat(filepath.Join(d, "idem")); err != nil {
+			dirs = append(dirs, d)
+		}
+	}
+	path := strings.Join(dirs, string(os.PathListSeparator))
 	if withIdem {
 		path = filepath.Dir(idemBin) + ":" + path
 	}

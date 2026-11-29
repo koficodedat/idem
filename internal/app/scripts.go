@@ -17,7 +17,7 @@ var HookScripts = map[string]string{
 # idem: run the gates before a push leaves this machine. https://github.com/koficodedat/idem
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
 if ! command -v idem >/dev/null 2>&1; then
-  echo "idem: not installed: brew install koficodedat/tap/idem (or git push --no-verify to skip the gates)" >&2
+  echo "idem: not installed: brew install koficodedat/tap/idem (git push --no-verify skips the gates: only with the owner's OK)" >&2
   exit 2
 fi
 exec idem hook pre-push "$@"
