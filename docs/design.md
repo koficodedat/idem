@@ -102,7 +102,7 @@ env:                            # the jobs' environment, besides IDEM=1, IDEM_TR
 jobs:
   install:
     network: true               # default false
-    cache: [/root/.local/share/pnpm/store]   # only network jobs may mount a cache (§4.3)
+    cache: [/home/node/.local/share/pnpm/store]   # only network jobs may mount a cache (§4.3)
     env:
       npm_config_side_effects_cache: "false"  # written by init; see §4.3
     steps:
@@ -515,10 +515,11 @@ change, in layers:
 `packageManager` version, the Playwright browsers and OS packages for the repo's Playwright version) and
 `.github/workflows/idem-image.yml`. Measured requirements (docs/measurements.md): the Dockerfile runs pnpm once at
 build time in a directory whose `packageManager` names the version, because pnpm 12 otherwise downloads its own
-binary on first use, which fails without network. It sets `COREPACK_HOME=/opt/corepack` (readable by all) before
-that warm-up, so the cached pnpm is visible to the non-root user, and ends with `USER node`, so jobs don't run as
-root (permission tests can't fail as root). The image workflow's last step checks `pnpm --version` as `node`
-with `--network none`. `init` writes `timeout: 8m` on the e2e job (measured e2e: 207–375 s).
+binary on first use, which fails without network. The warm-up runs as `node` (after `USER node`), so corepack's and
+pnpm's own copies land in node's home, where jobs find them; jobs don't run as root (permission tests can't fail
+as root). idem gives the extracted workspace to the image's user. The image workflow's last step checks
+`pnpm --version` as `node` with `--network none` on both platforms, in a writable copy of the repo's
+package.json and lockfile. `init` writes `timeout: 8m` on the e2e job (measured e2e: 207–375 s).
 
 **Image inputs** are what the Dockerfile uses, declared in `.idem.yml` under `image.inputs`: whole files
 (the Dockerfile, `.nvmrc`), `package.json` fields (`packageManager`), and package versions resolved from the

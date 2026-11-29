@@ -64,6 +64,7 @@ func newImagePull() *cobra.Command {
 
 func newImageBump() *cobra.Command {
 	var pr int
+	var tag string
 	c := &cobra.Command{
 		Use:   "bump",
 		Short: "Pin the image built for the working tree's image inputs into .idem.yml",
@@ -76,14 +77,15 @@ func newImageBump() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ref, err := a.Bump(cmd.Context(), pr, cmd.ErrOrStderr())
+			ref, err := a.Bump(cmd.Context(), pr, tag, cmd.ErrOrStderr())
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "pinned %s in %s; build provenance is not checked yet (gh attestation verify comes with the image workflow)\n", ref, config.FileName)
+			fmt.Fprintf(cmd.OutOrStdout(), "pinned %s in %s (every platform's dev.idem.inputs label checked; build provenance is not verified: artifact attestations need a public repository or GitHub Enterprise Cloud)\n", ref, config.FileName)
 			return nil
 		},
 	}
 	c.Flags().IntVar(&pr, "pr", 0, "use the image built on this pull request (pr-<n>-<hash>)")
+	c.Flags().StringVar(&tag, "tag", "", "use this image tag (as the image workflow printed it)")
 	return c
 }

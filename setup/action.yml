@@ -8,7 +8,7 @@ runs:
     - name: Install idem
       shell: bash
       env:
-        # Filled by the release workflow for each tagged version; a binary that doesn't match is refused.
+        # Set for each release (docs/releasing.md, step 2); a binary that doesn't match is refused.
         IDEM_VERSION: "0.0.0"
         IDEM_SHA256_LINUX_AMD64: ""
         IDEM_SHA256_LINUX_ARM64: ""

@@ -103,7 +103,7 @@ func RemoteLabel(ctx context.Context, ref, key string) (string, error) {
 
 // Bump finds the image built for the working tree's image inputs (tag inputs-<hash>, or pr-<n>-<hash> on a PR),
 // checks its dev.idem.inputs label, and rewrites the image block of .idem.yml (design §8).
-func (a *App) Bump(ctx context.Context, pr int, progress io.Writer) (string, error) {
+func (a *App) Bump(ctx context.Context, pr int, tagOverride string, progress io.Writer) (string, error) {
 	path := a.Repo.Dir + "/" + config.FileName
 	c, err := config.Load(path)
 	if err != nil {
@@ -116,6 +116,12 @@ func (a *App) Bump(ctx context.Context, pr int, progress io.Writer) (string, err
 	tag := "inputs-" + strings.TrimPrefix(hash, "sha256:")
 	if pr > 0 {
 		tag = fmt.Sprintf("pr-%d-%s", pr, strings.TrimPrefix(hash, "sha256:"))
+	}
+	if tagOverride != "" {
+		if !strings.HasSuffix(tagOverride, strings.TrimPrefix(hash, "sha256:")) {
+			return "", fmt.Errorf("tag %s is not for this tree's image inputs %s", tagOverride, hash)
+		}
+		tag = tagOverride
 	}
 	ref := c.Image.Ref + ":" + tag
 	info, err := InspectIndex(ctx, ref)

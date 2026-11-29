@@ -25,6 +25,14 @@ import (
 //go:embed templates/*.tmpl
 var templates embed.FS
 
+// Repo-controlled values are validated before they reach a Dockerfile, YAML or shell line.
+var (
+	packageManagerRe = regexp.MustCompile(`^pnpm@\d+\.\d+\.\d+(\+sha(1|224|256|384|512)\.[0-9a-f]+)?$`)
+	branchRe         = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	tzRe             = regexp.MustCompile(`^[A-Za-z0-9_+/-]+$`)
+	safeRunRe        = regexp.MustCompile(`^[ -~]+$`) // printable ASCII, one line
+)
+
 // NodeDigests pins the node base images init knows, by index digest. Unknown versions are an error with the
 // command that finds the digest.
 var NodeDigests = map[string]string{
@@ -80,8 +88,14 @@ func Detect(root, owner, repo, defaultBranch string) (*Detected, error) {
 		return nil, fmt.Errorf("package.json: %w", err)
 	}
 	d.PackageManager, d.Scripts = pkg.PackageManager, pkg.Scripts
-	if !strings.HasPrefix(d.PackageManager, "pnpm@") {
-		return nil, fmt.Errorf("package.json packageManager is %q: init needs pnpm@<version>", d.PackageManager)
+	if !packageManagerRe.MatchString(d.PackageManager) {
+		return nil, fmt.Errorf("package.json packageManager is %q: init needs pnpm@<x.y.z> (optionally +sha<n>.<hex>)", d.PackageManager)
+	}
+	if !branchRe.MatchString(defaultBranch) {
+		return nil, fmt.Errorf("default branch %q has characters init won't put in a workflow", defaultBranch)
+	}
+	if !tzRe.MatchString(d.TZ) {
+		d.TZ = "UTC"
 	}
 	lock, _ := os.ReadFile(filepath.Join(root, imageinputs.Lockfile))
 	if v, err := imageinputs.RootVersion(lock, "@playwright/test"); err == nil {
@@ -127,7 +141,7 @@ func ciRunSteps(path string) []string {
 	for _, j := range wf.Jobs {
 		for _, s := range j.Steps {
 			line := strings.TrimSpace(s.Run)
-			if line == "" || strings.Contains(line, "\n") || seen[line] {
+			if line == "" || !safeRunRe.MatchString(line) || seen[line] {
 				continue
 			}
 			seen[line] = true
@@ -168,7 +182,13 @@ func (d *Detected) jobs() []Job {
 		add("build", "pnpm build", Job{Outputs: "dist/"})
 	}
 	if d.Playwright != "" {
-		add("e2e", "pnpm exec playwright test", Job{E2E: true})
+		run := "pnpm exec playwright test"
+		// A repo's own `playwright test …` script keeps its flags (addo's --trace off); anything else (a
+		// wrapper script) is replaced by plain playwright, which idem's lock and container already cover.
+		if e2e := d.Scripts["e2e"]; strings.HasPrefix(e2e, "playwright test") && safeRunRe.MatchString(e2e) && !strings.ContainsAny(e2e, ";&|`$<>") {
+			run = "pnpm exec " + e2e
+		}
+		add("e2e", run, Job{E2E: true})
 	}
 	return jobs
 }
