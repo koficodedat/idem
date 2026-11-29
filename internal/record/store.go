@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -75,9 +76,10 @@ var (
 // ValidSha reports a full hex object id; everything that builds a path from a sha checks it.
 func ValidSha(sha string) bool { return hexID.MatchString(sha) }
 
-func (s Store) passPath(sha string) string     { return filepath.Join(s.Dir, "pass", sha+".json") }
-func (s Store) treeDir(tree string) string     { return filepath.Join(s.Dir, "by-tree", tree) }
-func (s Store) runsDir(sha string) string      { return filepath.Join(s.Dir, "runs", sha) }
+func (s Store) passPath(sha string) string { return filepath.Join(s.Dir, "pass", sha+".json") }
+func (s Store) treeDir(tree string) string { return filepath.Join(s.Dir, "by-tree", tree) }
+func (s Store) runsDir(sha string) string  { return filepath.Join(s.Dir, "runs", sha) }
+
 // LogsDir is a run's log directory; sha and run must be valid ids (callers create them), else it panics
 // rather than return a path outside the store.
 func (s Store) LogsDir(sha, run string) string {
@@ -160,36 +162,53 @@ func (s Store) WriteRun(r Run) error {
 	return writeJSON(filepath.Join(s.runsDir(r.Sha), r.ID+".json"), r)
 }
 
-// Runs returns sha's run records, oldest first.
-func (s Store) Runs(sha string) []Run {
+// Runs returns sha's run records, oldest first. Only finalized "<id>.json" files whose content names that id
+// count. A record that can't be read or decoded is an error, not skipped: skipping a newer failed run would let
+// an older pass be attested (§6.4).
+func (s Store) Runs(sha string) ([]Run, error) {
 	if !hexID.MatchString(sha) {
-		return nil
+		return nil, fmt.Errorf("record: bad sha %q", sha)
 	}
-	entries, _ := os.ReadDir(s.runsDir(sha))
+	entries, err := os.ReadDir(s.runsDir(sha))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	var runs []Run
 	for _, e := range entries {
-		b, err := os.ReadFile(filepath.Join(s.runsDir(sha), e.Name()))
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue // temp files from an interrupted write
+		}
+		b, err := os.ReadFile(filepath.Join(s.runsDir(sha), name))
 		if err != nil {
-			continue
+			return nil, err
 		}
 		var r Run
-		if json.Unmarshal(b, &r) == nil && r.Sha == sha {
-			runs = append(runs, r)
+		if err := json.Unmarshal(b, &r); err != nil || r.Sha != sha || r.ID+".json" != name {
+			return nil, fmt.Errorf("run record %s is unreadable or doesn't match its name", name)
 		}
+		runs = append(runs, r)
 	}
 	sort.SliceStable(runs, func(i, j int) bool { return runs[i].At.Before(runs[j].At) })
-	return runs
+	return runs, nil
 }
 
-// LatestFull is sha's most recent full container-mode run, or nil. Partial and native runs don't count (§6.4).
-func (s Store) LatestFull(sha string) *Run {
-	runs := s.Runs(sha)
+// LatestFull is sha's most recent full container-mode run, or nil if there is none. Partial and native runs
+// don't count (§6.4). An unreadable record makes it an error: the latest run can't be determined.
+func (s Store) LatestFull(sha string) (*Run, error) {
+	runs, err := s.Runs(sha)
+	if err != nil {
+		return nil, err
+	}
 	for i := len(runs) - 1; i >= 0; i-- {
 		if runs[i].Mode == ModeContainer && !runs[i].Partial {
-			return &runs[i]
+			return &runs[i], nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // MarkPosted records that success was posted for sha (the hook posts once).

@@ -18,9 +18,14 @@ func (s Store) Prune(now time.Time, retention time.Duration) error {
 		if !hexID.MatchString(sha) {
 			continue
 		}
-		runs := s.Runs(sha)
+		runs, err := s.Runs(sha)
+		if err != nil {
+			errs = append(errs, err) // never prune what can't be read: it may be the evidence
+			continue
+		}
 		keep := ""
-		if latest := s.LatestFull(sha); latest != nil {
+		latest, _ := s.LatestFull(sha)
+		if latest != nil {
 			keep = latest.ID
 		}
 		kept := map[string]bool{}
@@ -43,8 +48,11 @@ func (s Store) Prune(now time.Time, retention time.Duration) error {
 	for _, d := range logShas {
 		runs, _ := os.ReadDir(filepath.Join(s.Dir, "logs", d.Name()))
 		for _, r := range runs {
-			if _, err := os.Stat(filepath.Join(s.runsDir(d.Name()), r.Name()+".json")); err == nil {
-				continue
+			if _, err := os.Stat(filepath.Join(s.runsDir(d.Name()), r.Name()+".json")); !os.IsNotExist(err) {
+				if err != nil {
+					errs = append(errs, err)
+				}
+				continue // the run record exists, or can't be checked: keep its logs
 			}
 			if info, err := r.Info(); err == nil && info.ModTime().Before(cutoff) {
 				errs = append(errs, rmAllIgnoreMissing(filepath.Join(s.Dir, "logs", d.Name(), r.Name())))

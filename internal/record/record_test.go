@@ -117,7 +117,7 @@ func TestIDsValidated(t *testing.T) {
 	if err := s.WriteRun(Run{ID: "../../x", Sha: shaA}); err == nil {
 		t.Error("run id with a path accepted")
 	}
-	if s.Runs("../..") != nil || s.Posted("../x") {
+	if runs, _ := s.Runs("../.."); runs != nil || s.Posted("../x") {
 		t.Error("path-like sha read")
 	}
 	if err := s.MarkPosted("../x", now); err == nil {
@@ -161,11 +161,11 @@ func TestLatestFullIgnoresPartialAndNative(t *testing.T) {
 	s.WriteRun(run("1", now.Add(-3*time.Hour), ModeContainer, false, true))
 	s.WriteRun(run("2", now.Add(-2*time.Hour), ModeContainer, true, false))
 	s.WriteRun(run("3", now.Add(-time.Hour), ModeNative, false, false))
-	if l := s.LatestFull(shaA); l == nil || l.ID != "1" {
+	if l, _ := s.LatestFull(shaA); l == nil || l.ID != "1" {
 		t.Errorf("latest full = %+v, want run 1", l)
 	}
 	s.WriteRun(run("4", now, ModeContainer, false, false))
-	if l := s.LatestFull(shaA); l == nil || l.ID != "4" {
+	if l, _ := s.LatestFull(shaA); l == nil || l.ID != "4" {
 		t.Errorf("latest full = %+v, want run 4", l)
 	}
 }
@@ -212,7 +212,8 @@ func TestPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ids []string
-	for _, r := range s.Runs(shaA) {
+	runs, _ := s.Runs(shaA)
+	for _, r := range runs {
 		ids = append(ids, r.ID)
 	}
 	if strings.Join(ids, ",") != "old,recent" {
@@ -234,5 +235,29 @@ func TestPosted(t *testing.T) {
 	s.MarkPosted(shaA, now)
 	if !s.Posted(shaA) {
 		t.Fatal("not posted after marking")
+	}
+}
+
+func TestUnreadableNewerRunBlocksAttestation(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	s.WriteRun(run("old-pass", now.Add(-time.Hour), ModeContainer, false, true))
+	os.WriteFile(filepath.Join(s.runsDir(shaA), "newer-fail.json"), []byte("{corrupt"), 0o644)
+	if l, err := s.LatestFull(shaA); err == nil {
+		t.Fatalf("latest = %+v with an unreadable newer record; want an error", l)
+	}
+}
+
+func TestTempFilesAreNotRuns(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	s.WriteRun(run("real", now, ModeContainer, false, true))
+	b, _ := os.ReadFile(filepath.Join(s.runsDir(shaA), "real.json"))
+	os.WriteFile(filepath.Join(s.runsDir(shaA), ".tmp-123"), b, 0o644)
+	runs, err := s.Runs(shaA)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs %v err %v", runs, err)
+	}
+	os.WriteFile(filepath.Join(s.runsDir(shaA), "renamed.json"), b, 0o644) // content names "real"
+	if _, err := s.Runs(shaA); err == nil {
+		t.Error("record whose name doesn't match its id accepted")
 	}
 }
