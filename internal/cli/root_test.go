@@ -73,3 +73,13 @@ func TestImageInputs(t *testing.T) {
 		t.Fatalf("no inputs: exit %d, want %d", code, ExitUsage)
 	}
 }
+
+func TestVerifyNeedsItsEnvironment(t *testing.T) {
+	for _, k := range []string{"HEAD_SHA", "EVENT_NAME", "REPO", "GH_TOKEN"} {
+		t.Setenv(k, "")
+	}
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"verify"}, &out, &errOut); code != ExitUsage || !strings.Contains(errOut.String(), "HEAD_SHA is not set") {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+}

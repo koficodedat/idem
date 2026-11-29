@@ -1,0 +1,41 @@
+name: idem verify
+description: Accept the idem commit status for this commit (design §7.3). Pin this action by commit sha.
+author: koficodedat
+
+# Inputs come from the environment only (GH_TOKEN, IDEM_TRUSTED, IDEM_WAIT), never interpolated into `run:`.
+# The caller checks out the commit being verified first (the PR head on pull_request), so .idem.yml is read from it.
+runs:
+  using: composite
+  steps:
+    - name: Download idem
+      shell: bash
+      env:
+        # Filled by the release workflow for each tagged version; the action refuses a binary that doesn't match.
+        IDEM_VERSION: "0.0.0"
+        IDEM_SHA256_LINUX_AMD64: ""
+        IDEM_SHA256_LINUX_ARM64: ""
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64) arch=amd64; want="$IDEM_SHA256_LINUX_AMD64" ;;
+          Linux/ARM64) arch=arm64; want="$IDEM_SHA256_LINUX_ARM64" ;;
+          *) echo "::error::idem verify runs on Linux runners (got $RUNNER_OS/$RUNNER_ARCH)"; exit 1 ;;
+        esac
+        if [ -z "$want" ]; then
+          echo "::error::this commit of the idem verify action has no release checksum; pin a released version"
+          exit 1
+        fi
+        dir="$RUNNER_TEMP/idem"
+        mkdir -p "$dir"
+        file="idem_${IDEM_VERSION}_linux_${arch}.tar.gz"
+        curl -fsSL --retry 3 -o "$dir/$file" "https://github.com/koficodedat/idem/releases/download/v${IDEM_VERSION}/${file}"
+        echo "$want  $dir/$file" | sha256sum -c -
+        tar -xzf "$dir/$file" -C "$dir" idem
+        echo "$dir" >> "$GITHUB_PATH"
+    - name: Verify the idem status
+      shell: bash
+      env:
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        REPO: ${{ github.repository }}
+      run: idem verify
