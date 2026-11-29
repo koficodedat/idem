@@ -117,32 +117,30 @@ func TestNetHolderIsOnlineButReachesNothing(t *testing.T) {
 	}
 }
 
-func TestRunsCantReachEachOther(t *testing.T) {
+// Runs are isolated structurally: each run's jobs live in their own network namespace (the holder's), which
+// has no interface that leads anywhere. Every holder uses the same dummy address, so an address-based probe
+// can't tell runs apart; the test checks the namespaces instead, and that a run's jobs share their own.
+func TestRunsHaveSeparateNamespaces(t *testing.T) {
 	d, run, ctx := setup(t)
 	other := run + "b"
 	if err := d.StartNetHolder(ctx, "idem-"+other+"-net", d.labels(other, os.Getpid())); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Remove(context.Background(), []string{"idem-" + other + "-net"}, nil) })
-	srv := "idem-" + other + "-srv"
-	if _, err := d.output(ctx, nil, append(append([]string{"run", "-d", "--name", srv, "--network", "container:idem-" + other + "-net"}, LabelArgs(d.labels(other, os.Getpid()))...), busybox, "sh", "-c", "while true; do echo other | nc -l -p 8080; done")...); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Remove(context.Background(), []string{srv}, nil) })
-	probe := func(name, holder string) string {
+	ns := func(name, holder string) string {
 		var log bytes.Buffer
 		d.Run(ctx, RunSpec{Name: name, Image: busybox, NetHolder: holder, Labels: d.labels(run, os.Getpid()),
-			Script: "for i in 1 2 3 4 5; do nc -w 2 10.254.254.1 8080 </dev/null | grep -q other && { echo REACHED; exit; }; sleep 0.5; done; echo isolated"}, &log)
+			Script: "readlink /proc/self/ns/net"}, &log)
 		d.Remove(ctx, []string{name}, nil)
-		return log.String()
+		return strings.TrimSpace(log.String())
 	}
-	// Positive control: from the server's own run the listener answers, so a failure below is isolation,
-	// not a server that never started.
-	if out := probe("idem-"+other+"-ctl", "idem-"+other+"-net"); !strings.Contains(out, "REACHED") {
-		t.Fatalf("control: server not reachable from its own run: %s", out)
+	a1, a2 := ns("idem-"+run+"-ns1", "idem-"+run+"-net"), ns("idem-"+run+"-ns2", "idem-"+run+"-net")
+	b := ns("idem-"+other+"-ns", "idem-"+other+"-net")
+	if !strings.HasPrefix(a1, "net:[") || a1 != a2 {
+		t.Fatalf("jobs of one run should share a namespace: %q %q", a1, a2)
 	}
-	if out := probe("idem-"+run+"-cli", "idem-"+run+"-net"); !strings.Contains(out, "isolated") {
-		t.Errorf("one run reached another's server: %s", out)
+	if a1 == b {
+		t.Errorf("two runs share a network namespace: %q", a1)
 	}
 }
 
