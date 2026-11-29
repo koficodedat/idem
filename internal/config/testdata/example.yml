@@ -1,0 +1,66 @@
+version: 1
+idem: 0.1.0
+
+image:
+  ref: ghcr.io/koficodedat/duly-ci
+  inputs:
+    files: [.idem/Dockerfile, .nvmrc]
+    package-json: [packageManager]
+    lockfile-packages: ["@playwright/test"]
+  inputs-hash: sha256:77e0000000000000000000000000000000000000000000000000000000000000
+  index: sha256:3f1c000000000000000000000000000000000000000000000000000000000000
+  platforms:
+    linux/arm64: sha256:9ab0000000000000000000000000000000000000000000000000000000000000
+    linux/amd64: sha256:c47d000000000000000000000000000000000000000000000000000000000000
+
+env:
+  CI: "1"
+  TZ: America/Chicago
+  LANG: en_US.UTF-8
+
+jobs:
+  install:
+    network: true
+    cache: [/root/.local/share/pnpm/store]
+    env:
+      npm_config_side_effects_cache: "false"
+    steps:
+      - run: pnpm install --frozen-lockfile
+  check:
+    needs: [install]
+    steps:
+      - run: pnpm run check
+  typecheck:
+    needs: [check]
+    steps:
+      - run: pnpm run typecheck
+  unit:
+    needs: [typecheck]
+    steps:
+      - run: pnpm test
+  build:
+    needs: [unit]
+    outputs: [dist/]
+    steps:
+      - run: pnpm build
+  e2e:
+    needs: [build]
+    exclusive: e2e
+    timeout: 7m
+    shm: 1g
+    artifacts: [test-results/, playwright-report/]
+    steps:
+      - run: pnpm exec playwright test
+  audit:
+    live: true
+    network: true
+    needs: [install]
+    steps:
+      - run: pnpm audit --audit-level high
+  secrets:
+    live: true
+    uses: idem/secrets
+
+limits:
+  run: 9m
+  job: 5m
