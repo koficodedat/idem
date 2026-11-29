@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+// InternalNetwork is the network non-network jobs join: `docker network create --internal`, so containers have
+// an interface (browsers report online; `--network none` makes Chromium's navigator.onLine false and breaks
+// e2e) but no route out. Loopback works as usual.
+const InternalNetwork = "idem-internal"
+
 // Label keys on every container and volume idem creates (design §4.3).
 const (
 	LabelRun  = "idem.run"
@@ -42,7 +47,7 @@ type RunSpec struct {
 func RunArgs(s RunSpec) []string {
 	args := []string{"run", "--name", s.Name, "--init"}
 	if !s.Network {
-		args = append(args, "--network", "none")
+		args = append(args, "--network", InternalNetwork)
 	}
 	if s.Shm != "" {
 		args = append(args, "--shm-size", s.Shm)

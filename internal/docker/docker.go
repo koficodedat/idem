@@ -70,13 +70,30 @@ func (d *CLI) VolumeFromTar(ctx context.Context, name string, labels map[string]
 		return err
 	}
 	helper := name + "-fill"
-	args := append([]string{"create", "--name", helper, "--network", "none"}, LabelArgs(labels)...)
+	args := append([]string{"create", "--name", helper, "--network", "none"}, LabelArgs(labels)...) // never started
 	args = append(args, "--mount", "type=volume,source="+name+",target=/work", image, "true")
 	if _, err := d.output(ctx, nil, args...); err != nil {
 		return err
 	}
 	defer d.output(context.WithoutCancel(ctx), nil, "rm", "-f", helper) //nolint:errcheck // best-effort cleanup
 	_, err := d.output(ctx, tar, "cp", "-", helper+":/work")
+	return err
+}
+
+// EnsureInternalNetwork creates InternalNetwork if it doesn't exist, and refuses a same-named network that
+// isn't internal (it would let jobs reach the internet).
+func (d *CLI) EnsureInternalNetwork(ctx context.Context) error {
+	out, err := d.output(ctx, nil, "network", "inspect", "--format", "{{.Internal}}", InternalNetwork)
+	if err == nil {
+		if out != "true" {
+			return fmt.Errorf("docker network %s exists but is not --internal; remove it (`docker network rm %s`) and run again", InternalNetwork, InternalNetwork)
+		}
+		return nil
+	}
+	_, err = d.output(ctx, nil, "network", "create", "--internal", "--label", "idem=1", InternalNetwork)
+	if err != nil && strings.Contains(err.Error(), "already exists") {
+		return d.EnsureInternalNetwork(ctx)
+	}
 	return err
 }
 

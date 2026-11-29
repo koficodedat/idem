@@ -17,7 +17,7 @@ func TestRunArgs(t *testing.T) {
 	})
 	joined := strings.Join(got, " ")
 	for _, want := range []string{
-		"run --name idem-r1-check --init --network none --shm-size 1g --workdir /work",
+		"run --name idem-r1-check --init --network idem-internal --shm-size 1g --workdir /work",
 		"--env HTTPS_PROXY=http://proxy:3128",
 		"--env HTTP_PROXY= ",
 		"--env http_proxy= ",
@@ -45,7 +45,7 @@ func TestRunArgs(t *testing.T) {
 }
 
 func TestRunArgsNetwork(t *testing.T) {
-	if slices.Contains(RunArgs(RunSpec{Name: "n", Image: "i", Script: "x", Network: true}), "none") {
+	if slices.Contains(RunArgs(RunSpec{Name: "n", Image: "i", Script: "x", Network: true}), InternalNetwork) {
 		t.Error("network job got --network none")
 	}
 }

@@ -27,6 +27,9 @@ func setup(t *testing.T) (*CLI, string, context.Context) {
 			t.Fatal(err)
 		}
 	}
+	if err := d.EnsureInternalNetwork(ctx); err != nil {
+		t.Fatal(err)
+	}
 	run := fmt.Sprintf("t%d", time.Now().UnixNano())
 	t.Cleanup(func() { _, _ = d.Reap(context.Background(), func(int) bool { return false }) })
 	return d, run, ctx
@@ -77,14 +80,17 @@ func TestVolumeRunCopyOut(t *testing.T) {
 	}
 }
 
-func TestNetworkNoneKeepsLoopback(t *testing.T) {
+func TestInternalNetworkHasInterfaceButNoRoute(t *testing.T) {
 	d, run, ctx := setup(t)
 	var log bytes.Buffer
 	code, _ := d.Run(ctx, RunSpec{Name: "idem-" + run + "-net", Image: busybox, Labels: d.labels(run, os.Getpid()),
-		Script: "wget -q -T 3 -O /dev/null http://1.1.1.1 && echo REACHED; (nc -l -p 9999 >/dev/null &) ; sleep 0.3; echo hi | nc 127.0.0.1 9999 && echo LOOPBACK"}, &log)
+		Script: "wget -q -T 3 -O /dev/null http://1.1.1.1 && echo REACHED; ip -o addr | grep -q eth0 && echo IFACE; (nc -l -p 9999 >/dev/null &) ; sleep 0.3; echo hi | nc 127.0.0.1 9999 && echo LOOPBACK"}, &log)
 	_ = d.Remove(ctx, []string{"idem-" + run + "-net"}, nil)
 	if strings.Contains(log.String(), "REACHED") {
-		t.Error("--network none reached the internet")
+		t.Error("internal network reached the internet")
+	}
+	if !strings.Contains(log.String(), "IFACE") {
+		t.Error("no network interface: browsers would report offline")
 	}
 	if !strings.Contains(log.String(), "LOOPBACK") {
 		t.Errorf("loopback failed (code %d): %s", code, log.String())
