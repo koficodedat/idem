@@ -94,7 +94,7 @@ image:                          # written by `idem image bump`, never by hand (�
     linux/arm64: sha256:9ab0…
     linux/amd64: sha256:c47d…
 
-env:                            # the jobs' whole environment, besides IDEM=1 and HOME (§4.4)
+env:                            # the jobs' environment, besides IDEM=1, IDEM_TREE and the image's ENV (§4.4)
   CI: "1"
   TZ: America/Chicago           # `init` writes the host's values; what the tests were written against
   LANG: en_US.UTF-8
@@ -241,15 +241,16 @@ The cache is still writable state shared between runs of different branches; `id
 
 ### 4.4 Environment and network
 
-- A container gets the image's own `ENV` (`PATH`, `PLAYWRIGHT_BROWSERS_PATH`, …), the config's `env`, and
-  `IDEM=1`; `HOME` is the image user's. No host variable crosses over: a compromised dependency finds no token, SSH agent or cloud credential to take. idem passes every proxy
+- A container gets the image's own `ENV` (`PATH`, `PLAYWRIGHT_BROWSERS_PATH`, …), the config's `env`, `IDEM=1`
+  and `IDEM_TREE=<tree sha>`; `HOME` is the image user's. No host variable crosses over: a compromised dependency finds no token, SSH agent or cloud credential to take. idem passes every proxy
   variable explicitly (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and lower-case forms), empty unless the config sets
   them, because the docker CLI otherwise injects the proxies from `~/.docker/config.json`. A proxy URL with
   credentials in it is refused, as today. A private CA is a config entry (`ca: <host path>`), mounted read-only
   and exposed as `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`.
 - Nothing commit-specific (sha, commit time, branch) is passed, and `.git` is not in the workspace: jobs see only
-  the tree, which is what makes reuse by tree sound (§6.3). Consequence: a build that stamps the commit sha (beta's
-  `vite.config.ts`) stamps its fallback in idem runs; deployed builds still get the sha from Actions. A repo that
+  the tree, which is what makes reuse by tree sound (§6.3). `IDEM_TREE` is the one identity jobs get, and it is
+  tree-derived: a build that stamps a marker (alpha's 12-hex `data-build`, beta's sha) uses it in idem runs, while
+  deployed builds still get the commit sha from Actions. A repo that
   wants `SOURCE_DATE_EPOCH` sets a constant in `.idem.yml`.
 - `TZ`, `LANG`, `CI` are not forced by idem; they are ordinary config `env`, written by `init` with the values the
   tests were written against (the host's TZ, `en_US.UTF-8`; `C.UTF-8` makes Node's ICU fall back to POSIX number
@@ -511,7 +512,12 @@ change, in layers:
 
 `idem init` writes `.idem/Dockerfile` (base `node:<.nvmrc>-bookworm` pinned by digest, pnpm via corepack at the
 `packageManager` version, the Playwright browsers and OS packages for the repo's Playwright version) and
-`.github/workflows/idem-image.yml`.
+`.github/workflows/idem-image.yml`. Measured requirements : the Dockerfile runs pnpm once at
+build time in a directory whose `packageManager` names the version, because pnpm 12 otherwise downloads its own
+binary on first use, which fails without network. It sets `COREPACK_HOME=/opt/corepack` (readable by all) before
+that warm-up, so the cached pnpm is visible to the non-root user, and ends with `USER node`, so jobs don't run as
+root (permission tests can't fail as root). The image workflow's last step checks `pnpm --version` as `node`
+with `--network none`. `init` writes `timeout: 8m` on the e2e job (measured e2e: 207–375 s).
 
 **Image inputs** are what the Dockerfile uses, declared in `.idem.yml` under `image.inputs`: whole files
 (the Dockerfile, `.nvmrc`), `package.json` fields (`packageManager`), and package versions resolved from the
@@ -682,3 +688,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | Task 0 measurement | `--network none` makes Chromium report offline (78 gamma e2e failures) | §4.4: network holder |
 | Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network holder per run |
 | CodeRabbit (plan PR) | `--internal` network still reaches host services via the gateway | §4.4: per-run network holder; measured |
+| Task 0 measurement | pnpm 12 downloads its binary at first use; jobs ran as root; no build marker | §8 Dockerfile bakes pnpm, `USER node`; §4.4 `IDEM_TREE` |
