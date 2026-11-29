@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -60,6 +61,11 @@ type Run struct {
 	Jobs    []JobRec  `json:"jobs"`
 	Live    []JobRec  `json:"live"`
 	Failed  []string  `json:"failed,omitempty"`
+	// The key of the pass this run produced or reused (container runs): attestation needs this exact pass.
+	Tree     string `json:"tree,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+	Idem     string `json:"idem,omitempty"`
 }
 
 // Store is the record directory, <git-common-dir>/idem.
@@ -211,21 +217,64 @@ func (s Store) LatestFull(sha string) (*Run, error) {
 	return nil, nil
 }
 
-// MarkPosted records that success was posted for sha (the hook posts once).
-func (s Store) MarkPosted(sha string, at time.Time) error {
+var repoPart = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func (s Store) postedPath(owner, name, sha string) (string, bool) {
+	if !hexID.MatchString(sha) || !repoPart.MatchString(owner) || !repoPart.MatchString(name) || owner == ".." || name == ".." {
+		return "", false
+	}
+	return filepath.Join(s.Dir, "posted", owner, name, sha), true
+}
+
+// MarkPosted records that success was posted for sha to owner/name (the hook posts once per repository).
+func (s Store) MarkPosted(owner, name, sha string, at time.Time) error {
+	p, ok := s.postedPath(owner, name, sha)
+	if !ok {
+		return fmt.Errorf("record: bad repository %s/%s or sha %q", owner, name, sha)
+	}
+	return writeFile(p, []byte(at.UTC().Format(time.RFC3339)+"\n"))
+}
+
+// Posted reports whether success was posted for sha to owner/name.
+func (s Store) Posted(owner, name, sha string) bool {
+	p, ok := s.postedPath(owner, name, sha)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// WithPostLock runs fn while holding this sha's posting lock (flock on posting/<sha>.lock): checking whether
+// success may be posted and posting it, or posting a failure, never interleave for one commit (§7.1).
+func (s Store) WithPostLock(sha string, fn func() error) error {
 	if !hexID.MatchString(sha) {
 		return fmt.Errorf("record: bad sha %q", sha)
 	}
-	return writeFile(filepath.Join(s.Dir, "posted", sha), []byte(at.UTC().Format(time.RFC3339)+"\n"))
+	if err := os.MkdirAll(filepath.Join(s.Dir, "posting"), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(s.Dir, "posting", sha+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	return fn()
 }
 
-// Posted reports whether success was posted for sha.
-func (s Store) Posted(sha string) bool {
+// ClearPosted forgets every success posted for sha: after a failure it must be posted again (§7.1).
+func (s Store) ClearPosted(sha string) {
 	if !hexID.MatchString(sha) {
-		return false
+		return
 	}
-	_, err := os.Stat(filepath.Join(s.Dir, "posted", sha))
-	return err == nil
+	matches, _ := filepath.Glob(filepath.Join(s.Dir, "posted", "*", "*", sha))
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
 }
 
 func writeJSON(path string, v any) error {

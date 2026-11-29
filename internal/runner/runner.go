@@ -37,6 +37,19 @@ var (
 	ErrNotPinned     = errors.New("image not pinned")
 )
 
+// PreconditionError is a run that could not start: nothing ran, so there is nothing to record or post (an
+// unpinned image, no image for this platform, a missing image, changed inputs, Docker failing at setup).
+type PreconditionError struct{ Err error }
+
+func (e *PreconditionError) Error() string { return e.Err.Error() }
+func (e *PreconditionError) Unwrap() error { return e.Err }
+
+// IsPrecondition reports whether err means the run never started.
+func IsPrecondition(err error) bool {
+	var pe *PreconditionError
+	return errors.As(err, &pe)
+}
+
 // Builtin runs a `uses:` step (idem/secrets). It writes to log and returns the exit code.
 type Builtin func(ctx context.Context, step config.Step, log io.Writer) (int, error)
 
@@ -114,7 +127,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	started := time.Now()
 	p, err := plan.Build(o.Config, o.Mode, o.Only)
 	if err != nil {
-		return nil, err
+		return nil, &PreconditionError{err}
 	}
 	res := &Result{Partial: p.Partial, Reuse: o.Mode == plan.Reuse, Native: o.Native}
 	if o.Parallel <= 0 {
@@ -126,7 +139,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if !o.Native && !o.Docker.HasImage(ctx, docker.NetHolderImage) {
 		// Pulled before the run clock starts, like the gate image (design §4.2).
 		if err := o.Docker.Pull(ctx, docker.NetHolderImage, io.Discard); err != nil {
-			return res, err
+			return res, &PreconditionError{err}
 		}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, o.Config.Limits.Run)
@@ -138,7 +151,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	} else {
 		c, err := newContainerExec(runCtx, o, res)
 		if err != nil {
-			return res, err
+			return res, &PreconditionError{err}
 		}
 		defer c.cleanup()
 		ex = c
@@ -194,7 +207,8 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		}
 	}
 	res.Duration = time.Since(started)
-	res.OK = len(state) > 0
+	// A reuse with no live jobs has nothing left to run: the pass it reuses stands.
+	res.OK = len(state) > 0 || (o.Mode == plan.Reuse && len(p.Jobs()) == 0)
 	for _, r := range state {
 		if !r.OK {
 			res.OK = false

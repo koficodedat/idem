@@ -29,11 +29,14 @@ type Client struct {
 
 // Token returns a GitHub token: GH_TOKEN, else `gh auth token` (design §7.1). GITHUB_TOKEN is deliberately not
 // read: a stale one in a developer's shell would silently win over their gh login.
-func Token() (string, error) {
+func Token() (string, error) { return TokenContext(context.Background()) }
+
+// TokenContext is Token with the `gh auth token` fallback bounded by ctx.
+func TokenContext(ctx context.Context) (string, error) {
 	if v := strings.TrimSpace(os.Getenv("GH_TOKEN")); v != "" {
 		return v, nil
 	}
-	cmd := exec.Command("gh", "auth", "token")
+	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
 	for _, kv := range os.Environ() { // gh itself prefers GITHUB_TOKEN when set; we want the stored login
 		if !strings.HasPrefix(kv, "GITHUB_TOKEN=") && !strings.HasPrefix(kv, "GH_ENTERPRISE_TOKEN=") {
 			cmd.Env = append(cmd.Env, kv)
