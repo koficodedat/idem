@@ -215,8 +215,10 @@ The gates never touch the developer's checkout.
 4. The volume is deleted after the run (kept with `--keep` for debugging).
 
 Every container and volume carries the labels `idem.run=<run id>`, `idem.pid=<idem's pid>` and `idem.host=<hostname
-+ machine id>`. At startup idem removes labelled containers and volumes of **this host** whose pid is gone; a shared
-Docker context's objects from other hosts are never touched. This covers an idem killed outright (an agent's tool
++ machine id>`. At startup idem removes run-scoped containers and volumes (those with an `idem.run` label) of **this host**
+whose pid is gone; a shared Docker context's objects from other hosts are never touched. Persistent volumes (the
+install caches) carry `idem.cache=<key>` and no `idem.run`/`idem.pid`, so reaping never removes them; only
+`idem cache clear` does. This covers an idem killed outright (an agent's tool
 timeout sends SIGKILL; containers are not idem's child processes and would otherwise keep running).
 
 Why a volume: the checkout's `node_modules` holds macOS binaries that a Linux container must not overwrite; file
@@ -233,15 +235,9 @@ packages *after* their install scripts ran, which those hashes don't cover; `ini
 (`npm_config_side_effects_cache=false`) so one branch's install scripts can't change what another branch gets.
 The cache is still writable state shared between runs of different branches; `idem cache clear` resets it (§7.4).
 
-**Install time (Proposed, decided by measurement).** Every container run installs into a fresh workspace, and
-on reuse install runs again for audit. If that makes pushes much slower than today, the fallback is a
-`node_modules` **seed**: a volume kept from an earlier install, copied privately into a new run's workspace before
-install runs. Install **always still runs**: on a seeded `node_modules` pnpm reconciles quickly, and it rewrites
-anything the seed got wrong and regenerates outputs outside `node_modules` (which jobs would otherwise lack). The
-seed is keyed by platform digest, the lockfile, every `package.json`, `pnpm-workspace.yaml`, `.npmrc`,
-`patches/` and the install job's effective `env`, so a mismatch only costs speed, never correctness. One run's
-writes never reach the shared seed. The measurement spike in the implementation plan comes first; if the plain
-install is fast enough, none of this is built.
+**Install time (measured, Task 0).** Every container run installs into a fresh workspace from the store cache:
+4.7–9.7 s for addo, duly and puhls (docs/measurements.md). That is small next to e2e, so there is no
+`node_modules` seed or other reuse of installed output: install always starts from the lockfile.
 
 ### 4.4 Environment and network
 
@@ -699,3 +695,7 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (rev 5) | Seed volume ignored install env; install outputs outside `node_modules` | §4.3: seed only pre-fills, install always runs, env in key |
 | CodeRabbit (rev 5) | Retention shorter than attest window loses evidence | §6.1: latest full run never pruned; config error |
 | CodeRabbit (rev 5) | Retagged image could pass bump | §8: `dev.idem.inputs` label checked by bump and at run time |
+| CodeRabbit (plan PR) | `node_modules` seed could skip lifecycle scripts / keep stale root-script output | §4.3: seed dropped; measured installs are 5–10 s |
+| CodeRabbit (plan PR) | Reaping a shared Docker context could remove another host's objects | §4.3: `idem.host` label; only this host's objects |
+| CodeRabbit (plan PR) | Reaping must not remove persistent cache volumes | §4.3: only `idem.run`-labelled objects are reaped; caches carry `idem.cache` |
+| Task 0 measurement | `--network none` makes Chromium report offline (78 puhls e2e failures) | §4.4: `--internal` network |
