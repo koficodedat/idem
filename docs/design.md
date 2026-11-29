@@ -604,7 +604,7 @@ record; the job no longer needs to restore `pnpm-workspace.yaml` because the wor
 
 ## 13. Open questions
 
-- **License:** MIT or Apache-2.0? (Apache adds a patent grant; both are standard for Go CLIs.)
+- ~~License~~: decided, Apache-2.0 (LICENSE).
 - **Amendment to D-11:** drop the separate config hash (§6.3).
 - **Proposed defaults to confirm:** parallelism 2, attest window 24 h, run/log retention 30 days.
 - **Measure first (implementation plan, step 1):** container run time for duly, addo and puhls (export, install
