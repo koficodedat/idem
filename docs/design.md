@@ -255,13 +255,15 @@ The cache is still writable state shared between runs of different branches; `id
   tests were written against (the host's TZ, `en_US.UTF-8`; `C.UTF-8` makes Node's ICU fall back to POSIX number
   formatting). Migration notes list what changes for each repo (`CI=1` switches Playwright's reporter and
   `forbidOnly`).
-- `network: false` (the default) puts the container on the run's own network, which idem creates with
-  `docker network create --internal -o com.docker.network.bridge.enable_icc=false` and removes with the run: it
-  has an interface but no route out, and containers on it can't reach each other, so no run or repo can reach
-  another's servers. Not `--network none`: with no
-  interface Chromium reports `navigator.onLine === false`, and 78 of puhls' e2e tests failed that way in the
-  Task 0 measurements. Loopback works either way, so a local `vite preview` + Playwright e2e is fine. Only jobs
-  that must download (install, audit) opt in.
+- `network: false` (the default) joins the run's **network holder**: a small container (idem's pinned busybox)
+  started with `--network none --dns 127.0.0.1` that gives its own empty namespace one dummy interface and a
+  default route into it. Jobs join it with `--network container:<holder>` and no extra capabilities. Browsers see
+  a connection (Chromium and WebKit report `navigator.onLine === true`), every packet to anything but loopback is
+  dropped, and DNS fails at once. Measured alternatives: `--network none` makes browsers report offline (78 of
+  puhls' e2e tests failed); a Docker `--internal` network still lets jobs reach services in the Docker host's
+  network through the bridge gateway (Docker 29.8, also with `gateway_mode_ipv4=isolated`). Jobs of one run share
+  the holder's loopback, so parallel jobs must not listen on the same port. Only jobs that must download (install,
+  audit) set `network: true` and use the default bridge.
 - `shm:` sets `--shm-size` (default `1g`): Docker's 64 MB default crashes Chromium under parallel workers.
 - No host sockets, no Docker socket, no privileged mode, no `--ipc=host`; bind mounts are read-only and limited
   to `idem/secrets` (§4.6) and `ca:`.
@@ -702,3 +704,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (plan PR) | Reaping must not remove persistent cache volumes | §4.3: only `idem.run`-labelled objects are reaped; caches carry `idem.cache` |
 | Task 0 measurement | `--network none` makes Chromium report offline (78 puhls e2e failures) | §4.4: `--internal` network |
 | Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network per run, inter-container traffic off |
+| CodeRabbit (plan PR) | `--internal` network still reaches host services via the gateway | §4.4: per-run network holder; measured |
