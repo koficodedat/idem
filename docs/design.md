@@ -214,8 +214,9 @@ The gates never touch the developer's checkout.
    — Playwright traces and reports survive the volume.
 4. The volume is deleted after the run (kept with `--keep` for debugging).
 
-Every container and volume carries the labels `idem.run=<run id>` and `idem.pid=<idem's pid>`. At startup idem
-removes labelled containers and volumes whose pid is gone. This covers an idem killed outright (an agent's tool
+Every container and volume carries the labels `idem.run=<run id>`, `idem.pid=<idem's pid>` and `idem.host=<hostname
++ machine id>`. At startup idem removes labelled containers and volumes of **this host** whose pid is gone; a shared
+Docker context's objects from other hosts are never touched. This covers an idem killed outright (an agent's tool
 timeout sends SIGKILL; containers are not idem's child processes and would otherwise keep running).
 
 Why a volume: the checkout's `node_modules` holds macOS binaries that a Linux container must not overwrite; file
