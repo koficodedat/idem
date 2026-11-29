@@ -338,8 +338,8 @@ once before it can merge; that is the price of testing exactly what merges, and 
 ### 6.1 Storage
 
 Under `<git-common-dir>/idem/` (shared by worktrees, never committed), each written via temp file + rename:
-`pass/<sha>.json`, `runs/<sha>/<run id>.json`, `logs/<sha>/<run id>/`. Old runs and logs are pruned after 30 days
-(**Proposed**).
+`pass/<sha>.json`, `runs/<sha>/<run id>.json`, `logs/<sha>/<run id>/`. Run records and logs are pruned after 30 days (`retention:` in `.idem.yml`); pass records are kept
+(accepted default).
 
 ### 6.2 Pass record
 
@@ -394,7 +394,7 @@ live-job results and time. The hook and `idem attest <sha>` post success only wh
 
 1. the **latest full** container-mode run for that sha passed (partial and native runs don't count) — a later failed audit or secrets scan blocks
    attestation even though an older pass record exists;
-2. its live jobs finished less than 24 h ago (**Proposed** window); and
+2. its live jobs finished less than 24 h ago (default; `attest-window:` in `.idem.yml`); and
 3. a trusted pass record covers the key.
 
 Otherwise attest refuses (exit 3) and says to run `idem run`.
@@ -606,7 +606,7 @@ record; the job no longer needs to restore `pnpm-workspace.yaml` because the wor
 
 - ~~License~~: decided, Apache-2.0 (LICENSE).
 - ~~Amendment to D-11~~: accepted, no separate config hash (§6.3).
-- **Proposed defaults to confirm:** parallelism 2, attest window 24 h, run/log retention 30 days.
+- Defaults: attest window 24 h and retention 30 days accepted (configurable); parallelism decided by the measurements.
 - **Measure first (implementation plan, step 1):** container run time for duly, addo and puhls (export, install
   from cache, e2e on Linux Chromium/WebKit) against today's 220–361 s; decides the time limits, parallelism and
   whether the `node_modules` volume (§4.3) is needed.
