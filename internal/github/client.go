@@ -33,7 +33,13 @@ func Token() (string, error) {
 	if v := strings.TrimSpace(os.Getenv("GH_TOKEN")); v != "" {
 		return v, nil
 	}
-	out, err := exec.Command("gh", "auth", "token").Output()
+	cmd := exec.Command("gh", "auth", "token")
+	for _, kv := range os.Environ() { // gh itself prefers GITHUB_TOKEN when set; we want the stored login
+		if !strings.HasPrefix(kv, "GITHUB_TOKEN=") && !strings.HasPrefix(kv, "GH_ENTERPRISE_TOKEN=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	out, err := cmd.Output()
 	if err != nil || strings.TrimSpace(string(out)) == "" {
 		return "", errors.New("no GitHub token: set GH_TOKEN or run `gh auth login`")
 	}
