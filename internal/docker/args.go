@@ -6,6 +6,25 @@ import (
 	"strings"
 )
 
+// NetHolderImage runs the per-run network holder: busybox 1.37, pinned by index digest. It only needs `ip`
+// and `sleep`.
+const NetHolderImage = "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+
+// netHolderScript gives the holder's network namespace one dummy interface with an address and a default route
+// into it: browsers see a connection (Chromium and WebKit report navigator.onLine === true; with no interface
+// they report offline), while every packet to anything but loopback is dropped. DNS points at 127.0.0.1, so
+// lookups fail at once instead of timing out.
+const netHolderScript = "ip link add idem0 type dummy && ip addr add 10.254.254.1/32 dev idem0 && " +
+	"ip link set idem0 up && ip route add default dev idem0 && exec sleep 2147483647"
+
+// NetHolderArgs is the `docker` argv that starts a run's network holder. Only the holder gets NET_ADMIN, inside
+// its own empty namespace; jobs join that namespace without extra capabilities.
+func NetHolderArgs(name string, labels map[string]string) []string {
+	args := []string{"run", "--detach", "--name", name, "--network", "none", "--dns", "127.0.0.1", "--cap-add", "NET_ADMIN"}
+	args = append(args, LabelArgs(labels)...)
+	return append(args, NetHolderImage, "sh", "-c", netHolderScript)
+}
+
 // Label keys on every container and volume idem creates (design §4.3).
 const (
 	LabelRun  = "idem.run"
@@ -26,16 +45,16 @@ type Mount struct {
 
 // RunSpec is one job container.
 type RunSpec struct {
-	Name    string
-	Image   string // digest reference
-	Workdir string
-	Script  string // run with sh -c
-	Env     map[string]string
-	Network bool   // true: the default bridge network (internet access)
-	NetName string // when !Network: the run's internal network (see CLI.CreateRunNetwork); required
-	Shm     string
-	Mounts  []Mount
-	Labels  map[string]string
+	Name      string
+	Image     string // digest reference
+	Workdir   string
+	Script    string // run with sh -c
+	Env       map[string]string
+	Network   bool   // true: the default bridge network (internet access)
+	NetHolder string // when !Network: the run's network holder container (see CLI.StartNetHolder); required
+	Shm       string
+	Mounts    []Mount
+	Labels    map[string]string
 }
 
 // RunArgs is the `docker` argv (without the binary) that starts spec. Deterministic: env and labels are sorted.
@@ -43,7 +62,7 @@ type RunSpec struct {
 func RunArgs(s RunSpec) []string {
 	args := []string{"run", "--name", s.Name, "--init"}
 	if !s.Network {
-		args = append(args, "--network", s.NetName)
+		args = append(args, "--network", "container:"+s.NetHolder)
 	}
 	if s.Shm != "" {
 		args = append(args, "--shm-size", s.Shm)

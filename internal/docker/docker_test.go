@@ -28,10 +28,10 @@ func setup(t *testing.T) (*CLI, string, context.Context) {
 		}
 	}
 	run := fmt.Sprintf("t%d", time.Now().UnixNano())
-	if err := d.CreateRunNetwork(ctx, "idem-"+run, d.labels(run, os.Getpid())); err != nil {
+	if err := d.StartNetHolder(ctx, "idem-"+run+"-net", d.labels(run, os.Getpid())); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.RemoveNetwork(context.Background(), "idem-"+run) })
+	t.Cleanup(func() { _ = d.Remove(context.Background(), []string{"idem-" + run + "-net"}, nil) })
 	return d, run, ctx
 }
 
@@ -58,7 +58,7 @@ func TestVolumeRunCopyOut(t *testing.T) {
 	}
 	var log bytes.Buffer
 	code, err := d.Run(ctx, RunSpec{
-		Name: "idem-" + run + "-a", Image: busybox, Workdir: "/work", NetName: "idem-" + run,
+		Name: "idem-" + run + "-a", Image: busybox, Workdir: "/work", NetHolder: "idem-" + run + "-net",
 		Script: "cat in.txt && mkdir -p out && echo built > out/x && exit 3",
 		Mounts: []Mount{{Source: vol, Target: "/work", Volume: true}}, Labels: d.labels(run, os.Getpid()),
 	}, &log)
@@ -80,20 +80,52 @@ func TestVolumeRunCopyOut(t *testing.T) {
 	}
 }
 
-func TestInternalNetworkHasInterfaceButNoRoute(t *testing.T) {
+func TestNetHolderIsOnlineButReachesNothing(t *testing.T) {
 	d, run, ctx := setup(t)
+	// A service in the Docker host's own network namespace: a job must not reach it.
+	vm := "idem-" + run + "-vmsvc"
+	if _, err := d.output(ctx, nil, append(append([]string{"run", "-d", "--name", vm, "--network", "host"}, LabelArgs(d.labels(run, os.Getpid()))...), busybox, "sh", "-c", "while true; do echo vmsvc | nc -l -p 18099; done")...); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Remove(context.Background(), []string{vm}, nil) })
+	gw, _ := d.output(ctx, nil, "network", "inspect", "bridge", "--format", "{{range .IPAM.Config}}{{.Gateway}}{{end}}")
 	var log bytes.Buffer
-	code, _ := d.Run(ctx, RunSpec{Name: "idem-" + run + "-net", Image: busybox, NetName: "idem-" + run, Labels: d.labels(run, os.Getpid()),
-		Script: "wget -q -T 3 -O /dev/null http://1.1.1.1 && echo REACHED; ip -o addr | grep -q eth0 && echo IFACE; (nc -l -p 9999 >/dev/null &) ; sleep 0.3; echo hi | nc 127.0.0.1 9999 && echo LOOPBACK"}, &log)
-	_ = d.Remove(ctx, []string{"idem-" + run + "-net"}, nil)
-	if strings.Contains(log.String(), "REACHED") {
-		t.Error("internal network reached the internet")
+	code, _ := d.Run(ctx, RunSpec{Name: "idem-" + run + "-probe", Image: busybox, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()),
+		Script: "ip -o -4 addr | grep -q idem0 && echo IFACE; ip route | grep -q default && echo ROUTE; " +
+			"wget -q -T 3 -O /dev/null http://1.1.1.1 && echo REACHED-INTERNET; " +
+			"for h in " + gw + " 192.168.65.1 192.168.65.254 172.17.0.1; do nc -w 2 $h 18099 </dev/null | grep -q vmsvc && echo REACHED-HOST:$h; done; " +
+			"(nc -l -p 9999 >/dev/null &) ; sleep 0.3; echo hi | nc 127.0.0.1 9999 && echo LOOPBACK; " +
+			"grep -q 'nameserver 127.0.0.1' /etc/resolv.conf && echo DNS-LOCAL"}, &log)
+	_ = d.Remove(ctx, []string{"idem-" + run + "-probe"}, nil)
+	out := log.String()
+	for _, want := range []string{"IFACE", "ROUTE", "LOOPBACK", "DNS-LOCAL"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s (code %d): %s", want, code, out)
+		}
 	}
-	if !strings.Contains(log.String(), "IFACE") {
-		t.Error("no network interface: browsers would report offline")
+	if strings.Contains(out, "REACHED") {
+		t.Errorf("job reached something outside: %s", out)
 	}
-	if !strings.Contains(log.String(), "LOOPBACK") {
-		t.Errorf("loopback failed (code %d): %s", code, log.String())
+}
+
+func TestRunsCantReachEachOther(t *testing.T) {
+	d, run, ctx := setup(t)
+	other := run + "b"
+	if err := d.StartNetHolder(ctx, "idem-"+other+"-net", d.labels(other, os.Getpid())); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Remove(context.Background(), []string{"idem-" + other + "-net"}, nil) })
+	srv := "idem-" + other + "-srv"
+	if _, err := d.output(ctx, nil, append(append([]string{"run", "-d", "--name", srv, "--network", "container:idem-" + other + "-net"}, LabelArgs(d.labels(other, os.Getpid()))...), busybox, "sh", "-c", "while true; do echo other | nc -l -p 8080; done")...); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Remove(context.Background(), []string{srv}, nil) })
+	var log bytes.Buffer
+	d.Run(ctx, RunSpec{Name: "idem-" + run + "-cli", Image: busybox, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()),
+		Script: "nc -w 2 10.254.254.1 8080 </dev/null | grep -q other && echo REACHED || echo isolated"}, &log)
+	d.Remove(ctx, []string{"idem-" + run + "-cli"}, nil)
+	if !strings.Contains(log.String(), "isolated") {
+		t.Errorf("one run reached another's server: %s", log.String())
 	}
 }
 
@@ -103,12 +135,12 @@ func TestCancelKillsContainer(t *testing.T) {
 	name := "idem-" + run + "-sleep"
 	go func() { time.Sleep(time.Second); cancel() }()
 	start := time.Now()
-	_, err := d.Run(cctx, RunSpec{Name: name, Image: busybox, NetName: "idem-" + run, Script: "sleep 60", Labels: d.labels(run, os.Getpid())}, &bytes.Buffer{})
+	_, err := d.Run(cctx, RunSpec{Name: name, Image: busybox, NetHolder: "idem-" + run + "-net", Script: "sleep 60", Labels: d.labels(run, os.Getpid())}, &bytes.Buffer{})
 	if err == nil || time.Since(start) > 20*time.Second {
 		t.Fatalf("err %v after %s", err, time.Since(start))
 	}
-	if running, _ := d.RunningForRun(ctx, run); running {
-		t.Error("container still running after cancel")
+	if state, _ := d.output(ctx, nil, "inspect", "--format", "{{.State.Running}}", name); state != "false" {
+		t.Errorf("container still running after cancel (running=%q)", state)
 	}
 	_ = d.Remove(ctx, []string{name}, nil)
 }
@@ -137,26 +169,6 @@ func TestReapOnlyDeadOwnHost(t *testing.T) {
 	}
 	if !exists(live) || !exists(foreign) {
 		t.Error("reaped a live container or another host's container")
-	}
-}
-
-func TestJobsOnTheRunNetworkCantReachEachOther(t *testing.T) {
-	d, run, ctx := setup(t)
-	server := "idem-" + run + "-srv"
-	if _, err := d.output(ctx, nil, append(append([]string{"run", "-d", "--name", server, "--network", "idem-" + run}, LabelArgs(d.labels(run, os.Getpid()))...), busybox, "sh", "-c", "while true; do echo hi | nc -l -p 8080; done")...); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Remove(context.Background(), []string{server}, nil) })
-	ip, err := d.output(ctx, nil, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", server)
-	if err != nil || ip == "" {
-		t.Fatalf("server ip %q: %v", ip, err)
-	}
-	var log bytes.Buffer
-	d.Run(ctx, RunSpec{Name: "idem-" + run + "-cli", Image: busybox, NetName: "idem-" + run, Labels: d.labels(run, os.Getpid()),
-		Script: "nc -w 3 " + ip + " 8080 </dev/null | grep -q hi && echo REACHED || echo isolated"}, &log)
-	d.Remove(ctx, []string{"idem-" + run + "-cli"}, nil)
-	if !strings.Contains(log.String(), "isolated") {
-		t.Errorf("a container reached another on the run network: %s", log.String())
 	}
 }
 

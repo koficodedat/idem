@@ -80,22 +80,31 @@ func (d *CLI) VolumeFromTar(ctx context.Context, name string, labels map[string]
 	return err
 }
 
-// CreateRunNetwork creates the run's own network for non-network jobs (design §4.4): --internal, so containers
-// have an interface (browsers report online; with `--network none` Chromium's navigator.onLine is false) but no
-// route out, and inter-container traffic off, so jobs can't reach each other. One per run, labelled like the
-// run's other objects, so Remove and Reap clean it up.
-func (d *CLI) CreateRunNetwork(ctx context.Context, name string, labels map[string]string) error {
-	args := append([]string{"network", "create", "--internal", "-o", "com.docker.network.bridge.enable_icc=false"}, LabelArgs(labels)...)
-	_, err := d.output(ctx, nil, append(args, name)...)
-	return err
-}
-
-// RemoveNetwork removes a network; a missing one is not an error.
-func (d *CLI) RemoveNetwork(ctx context.Context, name string) error {
-	if _, err := d.output(ctx, nil, "network", "rm", name); err != nil && !isNoSuch(err) && !strings.Contains(err.Error(), "not found") {
+// StartNetHolder starts the run's network holder (see NetHolderArgs) and waits until its namespace is set up.
+// Jobs without network access join it with `--network container:<name>` (design §4.4). Remove it like any of
+// the run's containers; Reap removes it after a crash.
+func (d *CLI) StartNetHolder(ctx context.Context, name string, labels map[string]string) error {
+	if !d.HasImage(ctx, NetHolderImage) {
+		if err := d.Pull(ctx, NetHolderImage, io.Discard); err != nil {
+			return err
+		}
+	}
+	if _, err := d.output(ctx, nil, NetHolderArgs(name, labels)...); err != nil {
 		return err
 	}
-	return nil
+	for range 50 {
+		out, err := d.output(ctx, nil, "exec", name, "ip", "route", "show", "default")
+		if err == nil && strings.Contains(out, "idem0") {
+			return nil
+		}
+		state, _ := d.output(ctx, nil, "inspect", "--format", "{{.State.Running}}", name)
+		if state == "false" {
+			logs, _ := d.output(ctx, nil, "logs", name)
+			return fmt.Errorf("network holder exited: %s", logs)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return errors.New("network holder did not come up in 5s")
 }
 
 // Run starts the container and streams its output to log until it exits. On ctx cancellation the container is
@@ -108,8 +117,8 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 	}
 	cmd := exec.Command(d.bin(), RunArgs(s)...)
 	cmd.Stdout, cmd.Stderr = log, log
-	if !s.Network && s.NetName == "" {
-		return -1, errors.New("run spec: NetName is required for a job without network access")
+	if !s.Network && s.NetHolder == "" {
+		return -1, errors.New("run spec: NetHolder is required for a job without network access")
 	}
 	if err := cmd.Start(); err != nil {
 		return -1, err
@@ -175,7 +184,7 @@ func isNoSuch(err error) bool {
 	return strings.Contains(err.Error(), "No such") || strings.Contains(err.Error(), "no such")
 }
 
-// Reap removes this host's run-scoped idem containers, volumes and networks whose idem process is gone
+// Reap removes this host's run-scoped idem containers (network holders included) and volumes whose idem process is gone
 // (design §4.3). Objects labelled with another host are never touched: their pid can't be checked from here.
 // Objects without an idem.run label (install caches) are never reaped.
 func (d *CLI) Reap(ctx context.Context, alive func(pid int) bool) (int, error) {
@@ -191,10 +200,7 @@ func (d *CLI) Reap(ctx context.Context, alive func(pid int) bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	nets, err := d.output(ctx, nil, "network", "ls", "--filter", filter, "--format", "{{.Name}}\t{{.Labels}}")
-	if err != nil {
-		return 0, err
-	}
+
 	dead := func(line string) (string, bool) {
 		id, labels, ok := strings.Cut(line, "\t")
 		if !ok {
@@ -207,7 +213,7 @@ func (d *CLI) Reap(ctx context.Context, alive func(pid int) bool) (int, error) {
 		pid, err := strconv.Atoi(l[LabelPID])
 		return id, err != nil || !alive(pid)
 	}
-	var cs, vs, ns []string
+	var cs, vs []string
 	for _, line := range lines(ps) {
 		if id, ok := dead(line); ok {
 			cs = append(cs, id)
@@ -218,19 +224,10 @@ func (d *CLI) Reap(ctx context.Context, alive func(pid int) bool) (int, error) {
 			vs = append(vs, id)
 		}
 	}
-	for _, line := range lines(nets) {
-		if id, ok := dead(line); ok {
-			ns = append(ns, id)
-		}
-	}
-	if len(cs)+len(vs)+len(ns) == 0 {
+	if len(cs)+len(vs) == 0 {
 		return 0, nil
 	}
-	err = d.Remove(ctx, cs, vs) // containers first: a network in use can't be removed
-	for _, n := range ns {
-		err = errors.Join(err, d.RemoveNetwork(ctx, n))
-	}
-	return len(cs) + len(vs) + len(ns), err
+	return len(cs) + len(vs), d.Remove(ctx, cs, vs)
 }
 
 // RunningForRun reports whether any container labelled with runID is running (lock staleness, design §4.5).
