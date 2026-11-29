@@ -42,7 +42,7 @@ func NewRoot() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(newVersion(), newImage(), newLock())
+	root.AddCommand(newVersion(), newImage(), newLock(), newVerify())
 	return root
 }
 
