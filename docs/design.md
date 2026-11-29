@@ -214,8 +214,11 @@ The gates never touch the developer's checkout.
    — Playwright traces and reports survive the volume.
 4. The volume is deleted after the run (kept with `--keep` for debugging).
 
-Every container and volume carries the labels `idem.run=<run id>` and `idem.pid=<idem's pid>`. At startup idem
-removes labelled containers and volumes whose pid is gone. This covers an idem killed outright (an agent's tool
+Every container and volume carries the labels `idem.run=<run id>`, `idem.pid=<idem's pid>` and `idem.host=<hostname
++ machine id>`. At startup idem removes run-scoped containers and volumes (those with an `idem.run` label) of **this host**
+whose pid is gone; a shared Docker context's objects from other hosts are never touched. Persistent volumes (the
+install caches) carry `idem.cache=<key>` and no `idem.run`/`idem.pid`, so reaping never removes them; only
+`idem cache clear` does. This covers an idem killed outright (an agent's tool
 timeout sends SIGKILL; containers are not idem's child processes and would otherwise keep running).
 
 Why a volume: the checkout's `node_modules` holds macOS binaries that a Linux container must not overwrite; file
@@ -232,13 +235,9 @@ packages *after* their install scripts ran, which those hashes don't cover; `ini
 (`npm_config_side_effects_cache=false`) so one branch's install scripts can't change what another branch gets.
 The cache is still writable state shared between runs of different branches; `idem cache clear` resets it (§7.4).
 
-**Install time (Proposed, decided by measurement).** Every container run installs into a fresh workspace, and
-on reuse install runs again for audit. If that makes pushes much slower than today, the fallback is a
-`node_modules` volume filled once by a normal install and mounted into later runs. Its key must cover every
-tracked file the install can read, not just the lockfile: platform digest + the lockfile, every `package.json`,
-`pnpm-workspace.yaml`, `.npmrc`, `patches/`, and any file a lifecycle script names. Later runs get a private copy
-(never the shared volume), so one run's writes can't reach the next. The measurement spike in the implementation
-plan comes first; if the plain install is fast enough, none of this is built.
+**Install time (measured, Task 0).** Every container run installs into a fresh workspace from the store cache:
+4.7–9.7 s for alpha, beta and gamma . That is small next to e2e, so there is no
+`node_modules` seed or other reuse of installed output: install always starts from the lockfile.
 
 ### 4.4 Environment and network
 
@@ -256,8 +255,15 @@ plan comes first; if the plain install is fast enough, none of this is built.
   tests were written against (the host's TZ, `en_US.UTF-8`; `C.UTF-8` makes Node's ICU fall back to POSIX number
   formatting). Migration notes list what changes for each repo (`CI=1` switches Playwright's reporter and
   `forbidOnly`).
-- `network: false` (the default) runs the container with `--network none` (loopback still works, so a local
-  `vite preview` + Playwright e2e is fine). Only jobs that must download (install, audit) opt in.
+- `network: false` (the default) joins the run's **network holder**: a small container (idem's pinned busybox)
+  started with `--network none --dns 127.0.0.1` that gives its own empty namespace one dummy interface and a
+  default route into it. Jobs join it with `--network container:<holder>` and no extra capabilities. Browsers see
+  a connection (Chromium and WebKit report `navigator.onLine === true`), every packet to anything but loopback is
+  dropped, and DNS fails at once. Measured alternatives: `--network none` makes browsers report offline (78 of
+  gamma' e2e tests failed); a Docker `--internal` network still lets jobs reach services in the Docker host's
+  network through the bridge gateway (Docker 29.8, also with `gateway_mode_ipv4=isolated`). Jobs of one run share
+  the holder's loopback, so parallel jobs must not listen on the same port. Only jobs that must download (install,
+  audit) set `network: true` and use the default bridge.
 - `shm:` sets `--shm-size` (default `1g`): Docker's 64 MB default crashes Chromium under parallel workers.
 - No host sockets, no Docker socket, no privileged mode, no `--ipc=host`; bind mounts are read-only and limited
   to `idem/secrets` (§4.6) and `ca:`.
@@ -343,7 +349,8 @@ once before it can merge; that is the price of testing exactly what merges, and 
 
 Under `<git-common-dir>/idem/` (shared by worktrees, never committed), each written via temp file + rename:
 `pass/<sha>.json`, `runs/<sha>/<run id>.json`, `logs/<sha>/<run id>/`. Run records and logs are pruned after 30 days (`retention:` in `.idem.yml`); pass records are kept
-(accepted default).
+(accepted default). The latest full run record of a sha is never pruned, and a config whose `retention` is
+shorter than its `attest-window` is a config error, so attestation evidence always outlives the window.
 
 ### 6.2 Pass record
 
@@ -512,6 +519,12 @@ lockfile (`@playwright/test`). `idem image inputs` hashes them (canonical: sorte
 value); the workflow runs that same command, so there is one implementation. The workflow builds
 `linux/amd64,linux/arm64` with buildx. Ordinary dependency bumps don't rebuild.
 
+**The image names its inputs.** The workflow builds with the label `dev.idem.inputs=<hash>` (from
+`idem image inputs`). The label is part of the image config, so the digest covers it. `idem image bump` reads it
+from the attested image and refuses to pin when it differs from the tree's inputs hash, whatever the tag says;
+the run-time check (§4.2) does the same against the pulled image. A retagged image therefore can't vouch for
+other inputs.
+
 **Tags and trust.** Only runs on the default branch (which use the default branch's own, reviewed workflow) push
 the shared tag `inputs-<hash>`, and only those tags are reused to skip a build. PR runs push `pr-<n>-<hash>`,
 which nothing else reuses. So a PR that edits `idem-image.yml` can publish an image for itself, but never under a
@@ -578,7 +591,7 @@ before implementation.
 - **Integration (`go test -tags docker`):** a temp git repo and worktree, a tiny public image pinned by digest,
   real hooks, and an `httptest` fake of the GitHub API; covers push → run → record → post → verify, reuse with a
   live job's needs, a failed later audit blocking attest, timeout, Ctrl-C and SIGKILL cleanup (orphan reaping),
-  `--network none`, proxy variables not leaking, hooks with idem missing.
+  the network holder (online, no route out), proxy variables not leaking, hooks with idem missing.
 - **CI for idem itself:** idem dogfoods idem once v0 can (bootstrap: plain Actions until then).
 
 ## 11. Migrating an existing local CI
@@ -660,3 +673,12 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (rev 4) | `node_modules` volume keyed only by lockfile could carry stale install output | §4.3: key covers every install input; private copy per run |
 | CodeRabbit (rev 4) | `@v0.1.x` is not a valid Go version query | §5: `@v0.1` or `@v0.1.0` |
 | CodeRabbit (rev 4) | CODEOWNERS doesn't stop a PR's workflow publishing an image | §7.4 claim narrowed; §8 PR-scoped tags, bump checks the workflow revision |
+| CodeRabbit (rev 5) | Seed volume ignored install env; install outputs outside `node_modules` | §4.3: seed only pre-fills, install always runs, env in key |
+| CodeRabbit (rev 5) | Retention shorter than attest window loses evidence | §6.1: latest full run never pruned; config error |
+| CodeRabbit (rev 5) | Retagged image could pass bump | §8: `dev.idem.inputs` label checked by bump and at run time |
+| CodeRabbit (plan PR) | `node_modules` seed could skip lifecycle scripts / keep stale root-script output | §4.3: seed dropped; measured installs are 5–10 s |
+| CodeRabbit (plan PR) | Reaping a shared Docker context could remove another host's objects | §4.3: `idem.host` label; only this host's objects |
+| CodeRabbit (plan PR) | Reaping must not remove persistent cache volumes | §4.3: only `idem.run`-labelled objects are reaped; caches carry `idem.cache` |
+| Task 0 measurement | `--network none` makes Chromium report offline (78 gamma e2e failures) | §4.4: network holder |
+| Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network holder per run |
+| CodeRabbit (plan PR) | `--internal` network still reaches host services via the gateway | §4.4: per-run network holder; measured |
