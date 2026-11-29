@@ -3,6 +3,9 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -46,5 +49,27 @@ func TestExitErrorCodePropagates(t *testing.T) {
 	var exit *ExitError
 	if !errors.As(err, &exit) || exit.Code != ExitRefused {
 		t.Fatalf("got %v, want ExitError code %d", err, ExitRefused)
+	}
+}
+
+func TestImageInputs(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".idem.yml", "version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  inputs: {files: [.nvmrc]}\njobs: {a: {steps: [{run: x}]}}\n")
+	write(".nvmrc", "24.19.0\n")
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"image", "inputs", "-C", dir}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if got := strings.TrimSpace(out.String()); !strings.HasPrefix(got, "sha256:") || len(got) != 71 {
+		t.Fatalf("output %q", got)
+	}
+	write(".idem.yml", "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n")
+	if code := Execute([]string{"image", "inputs", "-C", dir}, &out, &errOut); code != ExitUsage {
+		t.Fatalf("no inputs: exit %d, want %d", code, ExitUsage)
 	}
 }
