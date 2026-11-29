@@ -1,0 +1,59 @@
+# idem: same commit, same result, on any machine. https://github.com/koficodedat/idem
+# Jobs run in the image below, on exactly the committed tree. See the design (docs/design.md) for every key.
+version: 1
+idem: {{.MinIdem}}
+
+image:                          # pinned by `idem image bump`; never edit the digests by hand
+  ref: {{.ImageRef}}
+  inputs:                       # what .idem/Dockerfile is built from (idem image inputs)
+    files: [{{join .InputFiles ", "}}]
+{{- if .PackageManager}}
+    package-json: [packageManager]
+{{- end}}
+{{- if .Playwright}}
+    lockfile-packages: ["@playwright/test"]
+{{- end}}
+
+env:                            # the jobs' environment (nothing comes from your shell)
+  CI: "1"
+  TZ: {{.TZ}}
+  LANG: en_US.UTF-8
+
+jobs:
+  install:
+    network: true
+    cache: [/home/node/.local/share/pnpm/store]
+    env:
+      npm_config_side_effects_cache: "false"
+    steps:
+      - run: pnpm install --frozen-lockfile
+{{- range .Jobs}}
+  {{.Name}}:
+    needs: [{{.Needs}}]
+{{- if .Outputs}}
+    outputs: [{{.Outputs}}]
+{{- end}}
+{{- if .E2E}}
+    exclusive: e2e
+    timeout: 8m
+    artifacts: [test-results/, playwright-report/]
+{{- end}}
+    steps:
+      - run: {{yaml .Run}}
+{{- end}}
+  audit:
+    live: true
+    network: true
+    needs: [install]
+    steps:
+      - run: pnpm audit --audit-level high
+  secrets:
+    live: true
+    uses: idem/secrets
+{{- if .FromCI}}
+
+# Plain run: steps found in .github/workflows/ci.yml, for reference (not run by idem):
+{{- range .FromCI}}
+#   {{.}}
+{{- end}}
+{{- end}}

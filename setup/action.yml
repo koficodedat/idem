@@ -1,0 +1,32 @@
+name: idem setup
+description: Install the idem binary from a release, checked against the sha256 pinned here. Pin this action by commit sha.
+author: koficodedat
+
+runs:
+  using: composite
+  steps:
+    - name: Install idem
+      shell: bash
+      env:
+        # Set for each release (docs/releasing.md, step 2); a binary that doesn't match is refused.
+        IDEM_VERSION: "0.0.0"
+        IDEM_SHA256_LINUX_AMD64: ""
+        IDEM_SHA256_LINUX_ARM64: ""
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64) arch=amd64; want="$IDEM_SHA256_LINUX_AMD64" ;;
+          Linux/ARM64) arch=arm64; want="$IDEM_SHA256_LINUX_ARM64" ;;
+          *) echo "::error::idem runs on Linux runners here (got $RUNNER_OS/$RUNNER_ARCH)"; exit 1 ;;
+        esac
+        if [ -z "$want" ]; then
+          echo "::error::this commit of the idem action has no release checksum; pin a released version"
+          exit 1
+        fi
+        dir="$RUNNER_TEMP/idem"
+        mkdir -p "$dir"
+        file="idem_${IDEM_VERSION}_linux_${arch}.tar.gz"
+        curl -fsSL --retry 3 -o "$dir/$file" "https://github.com/koficodedat/idem/releases/download/v${IDEM_VERSION}/${file}"
+        echo "$want  $dir/$file" | sha256sum -c -
+        tar -xzf "$dir/$file" -C "$dir" idem
+        echo "$dir" >> "$GITHUB_PATH"

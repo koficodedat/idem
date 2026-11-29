@@ -9,6 +9,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/imageinputs"
+	"github.com/koficodedat/idem/internal/initcmd"
 )
 
 func newImage() *cobra.Command {
@@ -34,7 +35,20 @@ func newImage() *cobra.Command {
 		},
 	}
 	inputs.Flags().StringVarP(&dir, "dir", "C", ".", "repository root")
-	img.AddCommand(inputs, newImagePull(), newImageBump())
+	check := &cobra.Command{
+		Use:   "check",
+		Short: "Check that an init-written .idem/Dockerfile bakes the versions the repo declares",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := initcmd.CheckDockerfile(os.DirFS(dir)); err != nil {
+				return &ExitError{Code: ExitFailed, Err: err}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), ".idem/Dockerfile matches .nvmrc, packageManager and the Playwright version")
+			return nil
+		},
+	}
+	check.Flags().StringVarP(&dir, "dir", "C", ".", "repository root")
+	img.AddCommand(inputs, check, newImagePull(), newImageBump())
 	return img
 }
 
@@ -64,6 +78,7 @@ func newImagePull() *cobra.Command {
 
 func newImageBump() *cobra.Command {
 	var pr int
+	var tag string
 	c := &cobra.Command{
 		Use:   "bump",
 		Short: "Pin the image built for the working tree's image inputs into .idem.yml",
@@ -76,14 +91,15 @@ func newImageBump() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ref, err := a.Bump(cmd.Context(), pr, cmd.ErrOrStderr())
+			ref, err := a.Bump(cmd.Context(), pr, tag, cmd.ErrOrStderr())
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "pinned %s in %s; build provenance is not checked yet (gh attestation verify comes with the image workflow)\n", ref, config.FileName)
+			fmt.Fprintf(cmd.OutOrStdout(), "pinned %s in %s (every platform's dev.idem.inputs label checked; build provenance is not verified: artifact attestations need a public repository or GitHub Enterprise Cloud)\n", ref, config.FileName)
 			return nil
 		},
 	}
 	c.Flags().IntVar(&pr, "pr", 0, "use the image built on this pull request (pr-<n>-<hash>)")
+	c.Flags().StringVar(&tag, "tag", "", "use this image tag (as the image workflow printed it)")
 	return c
 }
