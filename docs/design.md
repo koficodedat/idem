@@ -255,8 +255,10 @@ The cache is still writable state shared between runs of different branches; `id
   tests were written against (the host's TZ, `en_US.UTF-8`; `C.UTF-8` makes Node's ICU fall back to POSIX number
   formatting). Migration notes list what changes for each repo (`CI=1` switches Playwright's reporter and
   `forbidOnly`).
-- `network: false` (the default) puts the container on `idem-internal`, a network idem creates with
-  `docker network create --internal`: it has an interface but no route out. Not `--network none`: with no
+- `network: false` (the default) puts the container on the run's own network, which idem creates with
+  `docker network create --internal -o com.docker.network.bridge.enable_icc=false` and removes with the run: it
+  has an interface but no route out, and containers on it can't reach each other, so no run or repo can reach
+  another's servers. Not `--network none`: with no
   interface Chromium reports `navigator.onLine === false`, and 78 of puhls' e2e tests failed that way in the
   Task 0 measurements. Loopback works either way, so a local `vite preview` + Playwright e2e is fine. Only jobs
   that must download (install, audit) opt in.
@@ -699,3 +701,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (plan PR) | Reaping a shared Docker context could remove another host's objects | §4.3: `idem.host` label; only this host's objects |
 | CodeRabbit (plan PR) | Reaping must not remove persistent cache volumes | §4.3: only `idem.run`-labelled objects are reaped; caches carry `idem.cache` |
 | Task 0 measurement | `--network none` makes Chromium report offline (78 puhls e2e failures) | §4.4: `--internal` network |
+| Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network per run, inter-container traffic off |
