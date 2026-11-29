@@ -1,0 +1,213 @@
+package record
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var (
+	shaA  = strings.Repeat("a", 40)
+	shaB  = strings.Repeat("b", 40)
+	tree1 = strings.Repeat("1", 40)
+	tree2 = strings.Repeat("2", 40)
+	key1  = Key{Tree: tree1, Digest: "sha256:arm", Idem: "0.1.0"}
+	now   = time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
+)
+
+func pass(sha, tree string) Pass {
+	return Pass{Sha: sha, Tree: tree, Image: ImageRef{Digest: "sha256:arm", Platform: "linux/arm64"}, Idem: "0.1.0", StartedAt: now}
+}
+
+func trees(m map[string]string) func(string) (string, error) {
+	return func(sha string) (string, error) {
+		if t, ok := m[sha]; ok {
+			return t, nil
+		}
+		return "", fmt.Errorf("unknown commit %s", sha)
+	}
+}
+
+// Ported from refs.test.ts "reuse" and trustedRecords.
+func TestFindReuse(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	if err := s.WritePass(pass(shaB, tree1)); err != nil {
+		t.Fatal(err)
+	}
+	real := trees(map[string]string{shaA: tree1, shaB: tree1})
+
+	if p := s.FindReuse(shaB, key1, real); p == nil || p.Sha != shaB {
+		t.Error("same sha not reused")
+	}
+	if p := s.FindReuse(shaA, key1, real); p == nil || p.Sha != shaB {
+		t.Error("same tree under another sha not reused")
+	}
+	if p := s.FindReuse(shaA, Key{Tree: tree2, Digest: "sha256:arm", Idem: "0.1.0"}, real); p != nil {
+		t.Error("different tree reused")
+	}
+	if p := s.FindReuse(shaA, Key{Tree: tree1, Digest: "sha256:amd", Idem: "0.1.0"}, real); p != nil {
+		t.Error("different platform digest reused")
+	}
+	if p := s.FindReuse(shaA, Key{Tree: tree1, Digest: "sha256:arm", Idem: "0.2.0"}, real); p != nil {
+		t.Error("different idem version reused")
+	}
+	lying := trees(map[string]string{shaA: tree1, shaB: tree2})
+	if p := s.FindReuse(shaA, key1, lying); p != nil {
+		t.Error("a record whose commit's real tree differs was trusted")
+	}
+	if p := s.FindReuse(shaA, key1, trees(map[string]string{shaA: tree1})); p != nil {
+		t.Error("a record for an unknown commit was trusted")
+	}
+}
+
+func TestReadPassRejectsMismatches(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	s.WritePass(pass(shaA, tree1))
+	os.Rename(s.passPath(shaA), s.passPath(shaB)) // file named for another sha
+	if s.ReadPass(shaB) != nil {
+		t.Error("record named for one sha but holding another was read")
+	}
+	os.WriteFile(s.passPath(shaA), []byte("{not json"), 0o644)
+	if s.ReadPass(shaA) != nil {
+		t.Error("garbage read as a record")
+	}
+	if s.ReadPass("../../etc/passwd") != nil {
+		t.Error("path-like sha accepted")
+	}
+	if err := s.WritePass(pass("nothex", tree1)); err == nil {
+		t.Error("bad sha written")
+	}
+}
+
+func TestReuseLookupUsesTreeIndex(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	real := map[string]string{}
+	for i := range 500 {
+		sha := fmt.Sprintf("%040x", i+1)
+		tr := fmt.Sprintf("%040x", 10000+i)
+		real[sha] = tr
+		if err := s.WritePass(pass(sha, tr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real[shaA] = fmt.Sprintf("%040x", 10000+499)
+	calls := 0
+	treeOf := func(sha string) (string, error) { calls++; return trees(real)(sha) }
+	p := s.FindReuse(shaA, Key{Tree: real[shaA], Digest: "sha256:arm", Idem: "0.1.0"}, treeOf)
+	if p == nil || calls > 2 {
+		t.Errorf("found %v with %d tree lookups; the index should make this one lookup", p, calls)
+	}
+}
+
+func TestConcurrentWritesStayWhole(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p := pass(shaA, tree1)
+			p.DurationMs = int64(i)
+			if err := s.WritePass(p); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if s.ReadPass(shaA) == nil {
+		t.Fatal("record unreadable after concurrent writes")
+	}
+	left, _ := filepath.Glob(filepath.Join(s.Dir, "pass", ".tmp-*"))
+	if len(left) != 0 {
+		t.Errorf("temp files left: %v", left)
+	}
+}
+
+func run(id string, at time.Time, mode string, partial, ok bool) Run {
+	return Run{ID: id, Sha: shaA, Mode: mode, Partial: partial, OK: ok, At: at}
+}
+
+func TestLatestFullIgnoresPartialAndNative(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	s.WriteRun(run("1", now.Add(-3*time.Hour), ModeContainer, false, true))
+	s.WriteRun(run("2", now.Add(-2*time.Hour), ModeContainer, true, false))
+	s.WriteRun(run("3", now.Add(-time.Hour), ModeNative, false, false))
+	if l := s.LatestFull(shaA); l == nil || l.ID != "1" {
+		t.Errorf("latest full = %+v, want run 1", l)
+	}
+	s.WriteRun(run("4", now, ModeContainer, false, false))
+	if l := s.LatestFull(shaA); l == nil || l.ID != "4" {
+		t.Errorf("latest full = %+v, want run 4", l)
+	}
+}
+
+func TestCanAttest(t *testing.T) {
+	p := pass(shaA, tree1)
+	ok := run("r", now.Add(-time.Hour), ModeContainer, false, true)
+	bad := run("r2", now.Add(-time.Minute), ModeContainer, false, false)
+	bad.Failed = []string{"audit"}
+	stale := run("r3", now.Add(-25*time.Hour), ModeContainer, false, true)
+	for name, tc := range map[string]struct {
+		latest *Run
+		pass   *Pass
+		ok     bool
+		why    string
+	}{
+		"fresh pass":                    {&ok, &p, true, ""},
+		"no run":                        {nil, &p, false, "no full container run"},
+		"later failed audit blocks old": {&bad, &p, false, "failed ([audit])"},
+		"no pass record":                {&ok, nil, false, "no pass record"},
+		"live checks too old":           {&stale, &p, false, "limit 24h0m0s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, why := CanAttest(tc.latest, tc.pass, now, 24*time.Hour)
+			if got != tc.ok || !strings.Contains(why, tc.why) {
+				t.Errorf("CanAttest = %v %q; want %v containing %q", got, why, tc.ok, tc.why)
+			}
+		})
+	}
+}
+
+func TestPrune(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	s.WritePass(pass(shaA, tree1))
+	old := run("old", now.Add(-40*24*time.Hour), ModeContainer, false, true) // latest full: kept
+	partial := run("partial", now.Add(-35*24*time.Hour), ModeContainer, true, true)
+	oldNative := run("native", now.Add(-31*24*time.Hour), ModeNative, false, true)
+	recent := run("recent", now.Add(-time.Hour), ModeNative, false, true)
+	for _, r := range []Run{old, partial, oldNative, recent} {
+		s.WriteRun(r)
+		os.MkdirAll(s.LogsDir(shaA, r.ID), 0o755)
+	}
+	if err := s.Prune(now, 30*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, r := range s.Runs(shaA) {
+		ids = append(ids, r.ID)
+	}
+	if strings.Join(ids, ",") != "old,recent" {
+		t.Errorf("kept runs %v, want old (latest full) and recent", ids)
+	}
+	if _, err := os.Stat(s.LogsDir(shaA, "partial")); !os.IsNotExist(err) {
+		t.Error("pruned run's logs kept")
+	}
+	if s.ReadPass(shaA) == nil {
+		t.Error("pass record pruned")
+	}
+}
+
+func TestPosted(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	if s.Posted(shaA) {
+		t.Fatal("posted before marking")
+	}
+	s.MarkPosted(shaA, now)
+	if !s.Posted(shaA) {
+		t.Fatal("not posted after marking")
+	}
+}
