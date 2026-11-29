@@ -129,11 +129,23 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 	case err := <-done:
 		return exitCode(err)
 	case <-ctx.Done():
-		kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		// The container may not exist yet when the kill is first tried: keep trying until `docker run` returns.
+		kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 		defer cancel()
-		_, _ = d.output(kctx, nil, "kill", s.Name)
-		<-done
-		return -1, ctx.Err()
+		tick := time.NewTicker(500 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			_, _ = d.output(kctx, nil, "kill", s.Name)
+			select {
+			case <-done:
+				return -1, ctx.Err()
+			case <-tick.C:
+			case <-kctx.Done():
+				_ = cmd.Process.Kill()
+				<-done
+				return -1, ctx.Err()
+			}
+		}
 	}
 }
 
@@ -167,8 +179,8 @@ func (d *CLI) CopyOut(ctx context.Context, container, path, hostDir string) erro
 // Remove force-removes containers, then volumes. Missing objects are ignored.
 func (d *CLI) Remove(ctx context.Context, containers, volumes []string) error {
 	var errs []error
-	if len(containers) > 0 {
-		if _, err := d.output(ctx, nil, append([]string{"rm", "-f", "-v"}, containers...)...); err != nil && !isNoSuch(err) {
+	for _, c := range containers { // one at a time: a missing one must not hide another's error
+		if _, err := d.output(ctx, nil, "rm", "-f", "-v", c); err != nil && !isNoSuch(err) {
 			errs = append(errs, err)
 		}
 	}
@@ -192,26 +204,24 @@ func (d *CLI) Reap(ctx context.Context, alive func(pid int) bool) (int, error) {
 		return 0, errors.New("reap: host id not set")
 	}
 	filter := "label=" + LabelHost + "=" + d.Host
-	ps, err := d.output(ctx, nil, "ps", "-a", "--filter", filter, "--format", "{{.ID}}\t{{.Labels}}")
+	// Labels are read one by one with .Label: the comma-joined .Labels listing is ambiguous when a value has a comma.
+	format := `{{.%s}}\t{{.Label "` + LabelHost + `"}}\t{{.Label "` + LabelRun + `"}}\t{{.Label "` + LabelPID + `"}}`
+	ps, err := d.output(ctx, nil, "ps", "-a", "--filter", filter, "--format", fmt.Sprintf(format, "ID"))
 	if err != nil {
 		return 0, err
 	}
-	vols, err := d.output(ctx, nil, "volume", "ls", "--filter", filter, "--format", "{{.Name}}\t{{.Labels}}")
+	vols, err := d.output(ctx, nil, "volume", "ls", "--filter", filter, "--format", fmt.Sprintf(format, "Name"))
 	if err != nil {
 		return 0, err
 	}
 
 	dead := func(line string) (string, bool) {
-		id, labels, ok := strings.Cut(line, "\t")
-		if !ok {
+		f := strings.Split(line, "\t")
+		if len(f) != 4 || f[1] != d.Host || f[2] == "" { // only this host's run-scoped objects; caches have no run label
 			return "", false
 		}
-		l := parseLabels(labels)
-		if l[LabelHost] != d.Host || l[LabelRun] == "" { // only run-scoped objects; caches have no run label
-			return "", false
-		}
-		pid, err := strconv.Atoi(l[LabelPID])
-		return id, err != nil || !alive(pid)
+		pid, err := strconv.Atoi(f[3])
+		return f[0], err != nil || !alive(pid)
 	}
 	var cs, vs []string
 	for _, line := range lines(ps) {

@@ -1,10 +1,7 @@
 // Package docker drives a Docker-API runtime through the docker CLI (design §4.1).
 package docker
 
-import (
-	"sort"
-	"strings"
-)
+import "sort"
 
 // NetHolderImage runs the per-run network holder: busybox 1.37, pinned by index digest. It only needs `ip`
 // and `sleep`.
@@ -22,7 +19,7 @@ const netHolderScript = "ip link add idem0 type dummy && ip addr add 10.254.254.
 func NetHolderArgs(name string, labels map[string]string) []string {
 	args := []string{"run", "--detach", "--name", name, "--network", "none", "--dns", "127.0.0.1", "--cap-add", "NET_ADMIN"}
 	args = append(args, LabelArgs(labels)...)
-	return append(args, NetHolderImage, "sh", "-c", netHolderScript)
+	return append(args, "--entrypoint", "sh", NetHolderImage, "-c", netHolderScript)
 }
 
 // Label keys on every container and volume idem creates (design §4.3).
@@ -90,7 +87,8 @@ func RunArgs(s RunSpec) []string {
 			args = append(args, "--mount", "type=bind,source="+m.Source+",target="+m.Target+",readonly")
 		}
 	}
-	return append(args, s.Image, "sh", "-c", s.Script)
+	// The image's ENTRYPOINT is replaced, so `sh -c` runs the step itself whatever the image declares.
+	return append(args, "--entrypoint", "sh", s.Image, "-c", s.Script)
 }
 
 // LabelArgs turns labels into sorted --label flags.
@@ -100,17 +98,6 @@ func LabelArgs(labels map[string]string) []string {
 		args = append(args, "--label", k+"="+labels[k])
 	}
 	return args
-}
-
-// parseLabels reads docker's "k=v,k=v" label listing.
-func parseLabels(s string) map[string]string {
-	out := map[string]string{}
-	for _, kv := range strings.Split(s, ",") {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			out[k] = v
-		}
-	}
-	return out
 }
 
 func sortedKeys(m map[string]string) []string {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -184,5 +185,35 @@ func TestReapKeepsCacheVolumes(t *testing.T) {
 	}
 	if _, err := d.output(ctx, nil, "volume", "inspect", cache); err != nil {
 		t.Error("reap removed a cache volume")
+	}
+}
+
+func TestEntrypointIsOverridden(t *testing.T) {
+	d, run, ctx := setup(t)
+	img := "idem-test-entrypoint:" + run
+	build := exec.CommandContext(ctx, "docker", "build", "-q", "-t", img, "-")
+	build.Stdin = strings.NewReader("FROM " + busybox + "\nENTRYPOINT [\"echo\", \"ENTRYPOINT-RAN\"]\n")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("docker", "rmi", "-f", img).Run() })
+	var log bytes.Buffer
+	code, err := d.Run(ctx, RunSpec{Name: "idem-" + run + "-ep", Image: img, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()), Script: "echo STEP-RAN"}, &log)
+	d.Remove(ctx, []string{"idem-" + run + "-ep"}, nil)
+	if err != nil || code != 0 || !strings.Contains(log.String(), "STEP-RAN") || strings.Contains(log.String(), "ENTRYPOINT-RAN") {
+		t.Errorf("code %d err %v log %q", code, err, log.String())
+	}
+}
+
+func TestCancelBeforeStart(t *testing.T) {
+	d, run, ctx := setup(t)
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	name := "idem-" + run + "-early"
+	start := time.Now()
+	_, err := d.Run(cctx, RunSpec{Name: name, Image: busybox, NetHolder: "idem-" + run + "-net", Script: "sleep 60", Labels: d.labels(run, os.Getpid())}, &bytes.Buffer{})
+	d.Remove(ctx, []string{name}, nil)
+	if err == nil || time.Since(start) > 30*time.Second {
+		t.Fatalf("err %v after %s: an early cancel must still stop the container", err, time.Since(start))
 	}
 }

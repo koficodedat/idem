@@ -30,7 +30,7 @@ func TestRunArgs(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, joined)
 		}
 	}
-	if tail := got[len(got)-4:]; !reflect.DeepEqual(tail, []string{"img@sha256:aa", "sh", "-c", "pnpm run check"}) {
+	if tail := got[len(got)-5:]; !reflect.DeepEqual(tail, []string{"--entrypoint", "sh", "img@sha256:aa", "-c", "pnpm run check"}) {
 		t.Errorf("tail = %v", tail)
 	}
 	if slices.Contains(got, "--rm") {
@@ -47,13 +47,6 @@ func TestRunArgs(t *testing.T) {
 func TestRunArgsNetwork(t *testing.T) {
 	if slices.Contains(RunArgs(RunSpec{Name: "n", Image: "i", Script: "x", Network: true, NetHolder: "h"}), "container:h") {
 		t.Error("network job got --network none")
-	}
-}
-
-func TestParseLabels(t *testing.T) {
-	got := parseLabels("idem.pid=42,idem.host=mac-1,idem.run=r1")
-	if got[LabelPID] != "42" || got[LabelHost] != "mac-1" || got[LabelRun] != "r1" {
-		t.Errorf("%v", got)
 	}
 }
 
