@@ -591,7 +591,7 @@ before implementation.
 - **Integration (`go test -tags docker`):** a temp git repo and worktree, a tiny public image pinned by digest,
   real hooks, and an `httptest` fake of the GitHub API; covers push → run → record → post → verify, reuse with a
   live job's needs, a failed later audit blocking attest, timeout, Ctrl-C and SIGKILL cleanup (orphan reaping),
-  the internal network (no route out, browsers online), proxy variables not leaking, hooks with idem missing.
+  the network holder (online, no route out), proxy variables not leaking, hooks with idem missing.
 - **CI for idem itself:** idem dogfoods idem once v0 can (bootstrap: plain Actions until then).
 
 ## 11. Migration of addo, duly, puhls
@@ -702,6 +702,6 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (plan PR) | `node_modules` seed could skip lifecycle scripts / keep stale root-script output | §4.3: seed dropped; measured installs are 5–10 s |
 | CodeRabbit (plan PR) | Reaping a shared Docker context could remove another host's objects | §4.3: `idem.host` label; only this host's objects |
 | CodeRabbit (plan PR) | Reaping must not remove persistent cache volumes | §4.3: only `idem.run`-labelled objects are reaped; caches carry `idem.cache` |
-| Task 0 measurement | `--network none` makes Chromium report offline (78 puhls e2e failures) | §4.4: `--internal` network |
-| Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network per run, inter-container traffic off |
+| Task 0 measurement | `--network none` makes Chromium report offline (78 puhls e2e failures) | §4.4: network holder |
+| Security review (Task 6) | One shared internal network let runs reach each other | §4.4: a network holder per run |
 | CodeRabbit (plan PR) | `--internal` network still reaches host services via the gateway | §4.4: per-run network holder; measured |
