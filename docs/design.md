@@ -383,7 +383,7 @@ trusted only if its file name matches its sha and that commit's real tree equals
 `trustedRecords`). The `idem:` range in `.idem.yml` keeps everyone on a repo on compatible versions, so reuse and
 verify see the same version set.
 
-**Amendment to D-11 (Proposed): drop the separate gate-config hash.** `.idem.yml` lives in the tree, so the tree
+**Amendment to D-11 (accepted 2026-11-29): no separate gate-config hash.** `.idem.yml` lives in the tree, so the tree
 hash already covers it. What the tree does not cover is idem's own version and the resolved platform digest; those
 are in the key instead.
 
@@ -605,7 +605,7 @@ record; the job no longer needs to restore `pnpm-workspace.yaml` because the wor
 ## 13. Open questions
 
 - ~~License~~: decided, Apache-2.0 (LICENSE).
-- **Amendment to D-11:** drop the separate config hash (§6.3).
+- ~~Amendment to D-11~~: accepted, no separate config hash (§6.3).
 - **Proposed defaults to confirm:** parallelism 2, attest window 24 h, run/log retention 30 days.
 - **Measure first (implementation plan, step 1):** container run time for duly, addo and puhls (export, install
   from cache, e2e on Linux Chromium/WebKit) against today's 220–361 s; decides the time limits, parallelism and
