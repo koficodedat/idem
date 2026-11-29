@@ -94,12 +94,37 @@ func TestReuseLookupUsesTreeIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	real[shaA] = fmt.Sprintf("%040x", 10000+499)
-	calls := 0
-	treeOf := func(sha string) (string, error) { calls++; return trees(real)(sha) }
-	p := s.FindReuse(shaA, Key{Tree: real[shaA], Digest: "sha256:arm", Idem: "0.1.0"}, treeOf)
-	if p == nil || calls > 2 {
-		t.Errorf("found %v with %d tree lookups; the index should make this one lookup", p, calls)
+	target := fmt.Sprintf("%040x", 500)
+	real[shaA] = real[target]
+	// Corrupt every other record: a scan of pass/*.json would trip over them, the index never reads them.
+	for sha := range real {
+		if sha != target && sha != shaA {
+			os.WriteFile(s.passPath(sha), []byte("corrupt"), 0o644)
+		}
+	}
+	key := Key{Tree: real[shaA], Digest: "sha256:arm", Idem: "0.1.0"}
+	if p := s.FindReuse(shaA, key, trees(real)); p == nil || p.Sha != target {
+		t.Fatalf("found %v via the index", p)
+	}
+	os.Remove(filepath.Join(s.treeDir(real[shaA]), target))
+	if p := s.FindReuse(shaA, key, trees(real)); p != nil {
+		t.Error("found a record without its index entry: the lookup scans")
+	}
+}
+
+func TestIDsValidated(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	if err := s.WriteRun(Run{ID: "../../x", Sha: shaA}); err == nil {
+		t.Error("run id with a path accepted")
+	}
+	if s.Runs("../..") != nil || s.Posted("../x") {
+		t.Error("path-like sha read")
+	}
+	if err := s.MarkPosted("../x", now); err == nil {
+		t.Error("path-like sha marked posted")
+	}
+	if s.FindReuse(shaA, Key{Tree: "../x"}, trees(nil)) != nil {
+		t.Error("path-like tree looked up")
 	}
 }
 

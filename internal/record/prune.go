@@ -15,6 +15,9 @@ func (s Store) Prune(now time.Time, retention time.Duration) error {
 	var errs []error
 	for _, d := range shas {
 		sha := d.Name()
+		if !hexID.MatchString(sha) {
+			continue
+		}
 		runs := s.Runs(sha)
 		keep := ""
 		if latest := s.LatestFull(sha); latest != nil {
@@ -27,7 +30,9 @@ func (s Store) Prune(now time.Time, retention time.Duration) error {
 				continue
 			}
 			errs = append(errs, rmIgnoreMissing(filepath.Join(s.runsDir(sha), r.ID+".json")))
-			errs = append(errs, rmAllIgnoreMissing(s.LogsDir(sha, r.ID)))
+			if runID.MatchString(r.ID) {
+				errs = append(errs, rmAllIgnoreMissing(s.LogsDir(sha, r.ID)))
+			}
 		}
 		if len(kept) == 0 {
 			_ = os.Remove(s.runsDir(sha))

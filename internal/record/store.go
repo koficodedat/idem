@@ -67,12 +67,25 @@ type Store struct{ Dir string }
 // Key is what a pass record vouches for (design §6.3).
 type Key struct{ Tree, Digest, Idem string }
 
-var hexID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+var (
+	hexID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+	runID = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z-]*$`)
+)
+
+// ValidSha reports a full hex object id; everything that builds a path from a sha checks it.
+func ValidSha(sha string) bool { return hexID.MatchString(sha) }
 
 func (s Store) passPath(sha string) string     { return filepath.Join(s.Dir, "pass", sha+".json") }
 func (s Store) treeDir(tree string) string     { return filepath.Join(s.Dir, "by-tree", tree) }
 func (s Store) runsDir(sha string) string      { return filepath.Join(s.Dir, "runs", sha) }
-func (s Store) LogsDir(sha, run string) string { return filepath.Join(s.Dir, "logs", sha, run) }
+// LogsDir is a run's log directory; sha and run must be valid ids (callers create them), else it panics
+// rather than return a path outside the store.
+func (s Store) LogsDir(sha, run string) string {
+	if !hexID.MatchString(sha) || !runID.MatchString(run) {
+		panic(fmt.Sprintf("record: invalid sha %q or run id %q", sha, run))
+	}
+	return filepath.Join(s.Dir, "logs", sha, run)
+}
 
 // WritePass stores a pass record and indexes it by tree.
 func (s Store) WritePass(p Pass) error {
@@ -120,6 +133,9 @@ func (s Store) FindReuse(sha string, k Key, treeOf func(sha string) (string, err
 	if p := s.ReadPass(sha); matches(p) {
 		return p
 	}
+	if !hexID.MatchString(k.Tree) {
+		return nil
+	}
 	entries, _ := os.ReadDir(s.treeDir(k.Tree))
 	for _, e := range entries {
 		if p := s.ReadPass(e.Name()); matches(p) {
@@ -138,7 +154,7 @@ func NewRunID(now time.Time) string {
 
 // WriteRun stores a run record.
 func (s Store) WriteRun(r Run) error {
-	if !hexID.MatchString(r.Sha) || r.ID == "" {
+	if !hexID.MatchString(r.Sha) || !runID.MatchString(r.ID) {
 		return fmt.Errorf("run record: bad sha %q or id %q", r.Sha, r.ID)
 	}
 	return writeJSON(filepath.Join(s.runsDir(r.Sha), r.ID+".json"), r)
@@ -146,6 +162,9 @@ func (s Store) WriteRun(r Run) error {
 
 // Runs returns sha's run records, oldest first.
 func (s Store) Runs(sha string) []Run {
+	if !hexID.MatchString(sha) {
+		return nil
+	}
 	entries, _ := os.ReadDir(s.runsDir(sha))
 	var runs []Run
 	for _, e := range entries {
@@ -175,11 +194,17 @@ func (s Store) LatestFull(sha string) *Run {
 
 // MarkPosted records that success was posted for sha (the hook posts once).
 func (s Store) MarkPosted(sha string, at time.Time) error {
+	if !hexID.MatchString(sha) {
+		return fmt.Errorf("record: bad sha %q", sha)
+	}
 	return writeFile(filepath.Join(s.Dir, "posted", sha), []byte(at.UTC().Format(time.RFC3339)+"\n"))
 }
 
 // Posted reports whether success was posted for sha.
 func (s Store) Posted(sha string) bool {
+	if !hexID.MatchString(sha) {
+		return false
+	}
 	_, err := os.Stat(filepath.Join(s.Dir, "posted", sha))
 	return err == nil
 }
