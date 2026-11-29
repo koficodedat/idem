@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+
+	"github.com/koficodedat/idem/internal/docker"
+	"github.com/koficodedat/idem/internal/lock"
 )
 
 func TestLockRunsCommandAndForwardsExitCode(t *testing.T) {
@@ -21,5 +25,19 @@ func TestLockRunsCommandAndForwardsExitCode(t *testing.T) {
 	}
 	if code := Execute([]string{"lock", "e2e", "true"}, &out, &errOut); code != ExitUsage {
 		t.Errorf("missing --: exit %d", code)
+	}
+}
+
+func TestHolderAliveRules(t *testing.T) {
+	dead := 1 << 30
+	unreachable := &docker.CLI{Bin: "/nonexistent/docker"}
+	if HolderAlive(unreachable)(lock.Holder{PID: dead, RunID: "r"}) {
+		t.Error("a dead holder counted as alive because docker is unreachable")
+	}
+	if !HolderAlive(nil)(lock.Holder{PID: os.Getpid()}) {
+		t.Error("live pid counted as dead")
+	}
+	if !HolderAlive(nil)(lock.Holder{PID: dead, PGID: syscall.Getpgrp()}) {
+		t.Error("holder with a live process group counted as dead")
 	}
 }

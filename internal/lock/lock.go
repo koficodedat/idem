@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -18,7 +20,9 @@ import (
 // Holder is what a lock file records.
 type Holder struct {
 	PID   int       `json:"pid"`
+	PGID  int       `json:"pgid,omitempty"` // a host command's process group (idem lock), alive while it is
 	RunID string    `json:"run"`
+	Nonce string    `json:"nonce"` // unique per acquisition: release removes only its own lock
 	Repo  string    `json:"repo"`
 	Sha   string    `json:"sha"`
 	Since time.Time `json:"since"`
@@ -67,11 +71,15 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 	if note == nil {
 		note = func(string) {}
 	}
+	if !lockName.MatchString(name) {
+		return nil, fmt.Errorf("lock name %q: use a-z, 0-9 and -", name)
+	}
 	file := Path(dir, name)
 	started := time.Now()
 	var lastNote time.Time
 	for {
 		me.Since = time.Now().UTC()
+		me.Nonce = nonce()
 		record, _ := json.Marshal(me)
 		ok, err := create(file, append(record, '\n'))
 		if err != nil {
@@ -81,7 +89,9 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 			if !lastNote.IsZero() {
 				note(fmt.Sprintf("%s lock taken after %s", name, time.Since(started).Round(time.Second)))
 			}
-			return func() { release(file, me) }, nil
+			held := me
+			var once sync.Once
+			return func() { once.Do(func() { release(file, held) }) }, nil
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -119,6 +129,14 @@ func parse(raw []byte) *Holder {
 		return nil
 	}
 	return &h
+}
+
+var lockName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+func nonce() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func privateName(file, tag string) string {
@@ -163,7 +181,7 @@ func removeStale(file string, ino uint64, raw []byte) bool {
 
 func release(file string, me Holder) {
 	raw, _ := os.ReadFile(file)
-	if h := parse(raw); h != nil && h.PID == me.PID && h.RunID == me.RunID {
+	if h := parse(raw); h != nil && h.Nonce == me.Nonce && h.PID == me.PID {
 		_ = os.Remove(file)
 	}
 }
@@ -189,4 +207,24 @@ func short(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+// SetPGID records a host command's process group in the lock this process holds (idem lock).
+func SetPGID(dir, name string, pgid int) error {
+	file := Path(dir, name)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	h := parse(raw)
+	if h == nil || h.PID != os.Getpid() {
+		return errors.New("lock is not held by this process")
+	}
+	h.PGID = pgid
+	b, _ := json.Marshal(h)
+	tmp := privateName(file, "pgid")
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, file)
 }

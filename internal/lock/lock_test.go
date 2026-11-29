@@ -218,3 +218,46 @@ func TestConcurrentWaitersOneHolderAtATime(t *testing.T) {
 		t.Errorf("%d holders at once", maxInside)
 	}
 }
+
+func TestReleaseTwiceKeepsTheNextHolder(t *testing.T) {
+	dir := t.TempDir()
+	me := Holder{PID: os.Getpid(), RunID: "same-run"}
+	release, err := Acquire(context.Background(), dir, "e2e", me, pidAlive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	// Another job of the same run (same pid and run id) takes it next.
+	release2, err := Acquire(context.Background(), dir, "e2e", me, pidAlive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release2()
+	release() // a second call of the first release must not remove the second holder's lock
+	if _, err := os.Stat(Path(dir, "e2e")); err != nil {
+		t.Fatal("a repeated release removed the next holder's lock")
+	}
+}
+
+func TestLockNameValidated(t *testing.T) {
+	for _, bad := range []string{"../x", "E2E", "", "a/b"} {
+		if _, err := Acquire(context.Background(), t.TempDir(), bad, Holder{PID: os.Getpid()}, pidAlive, nil); err == nil {
+			t.Errorf("lock name %q accepted", bad)
+		}
+	}
+}
+
+func TestSetPGID(t *testing.T) {
+	dir := t.TempDir()
+	release, _ := Acquire(context.Background(), dir, "e2e", Holder{PID: os.Getpid(), RunID: "r"}, pidAlive, nil)
+	defer release()
+	if err := SetPGID(dir, "e2e", 4242); err != nil {
+		t.Fatal(err)
+	}
+	var h Holder
+	b, _ := os.ReadFile(Path(dir, "e2e"))
+	json.Unmarshal(b, &h)
+	if h.PGID != 4242 || h.Nonce == "" {
+		t.Errorf("holder %+v", h)
+	}
+}

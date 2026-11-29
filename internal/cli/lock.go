@@ -28,10 +28,12 @@ func LockDir() string {
 	return filepath.Join(home, ".local", "state", "idem", "locks")
 }
 
-// HolderAlive: the holder's pid exists, or (when docker answers) one of its run's containers is running.
+// HolderAlive: the holder's pid exists, its host command's process group still has a member, or one of its
+// run's containers is running. When Docker can't be reached no container can be running, so that check says
+// "gone"; only a timeout (Docker busy) is treated as alive, so a stopped Docker never pins a dead lock.
 func HolderAlive(d *docker.CLI) lock.Alive {
 	return func(h lock.Holder) bool {
-		if docker.PIDAlive(h.PID) {
+		if docker.PIDAlive(h.PID) || (h.PGID > 0 && groupAlive(h.PGID)) {
 			return true
 		}
 		if d == nil || h.RunID == "" {
@@ -40,8 +42,16 @@ func HolderAlive(d *docker.CLI) lock.Alive {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		running, err := d.RunningForRun(ctx, h.RunID)
-		return err != nil || running // can't tell: assume live rather than break someone's run
+		if err != nil {
+			return errors.Is(ctx.Err(), context.DeadlineExceeded)
+		}
+		return running
 	}
+}
+
+func groupAlive(pgid int) bool {
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // NewRunID is a short random run id.
@@ -66,6 +76,11 @@ func newLock() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			wd, _ := os.Getwd()
+			// The child runs in its own process group, recorded in the lock: if idem is killed outright the
+			// lock stays held while the command it protects is still running.
+			child := exec.Command(args[1], args[2:]...)
+			child.Stdin, child.Stdout, child.Stderr = os.Stdin, cmd.OutOrStdout(), cmd.ErrOrStderr()
+			child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd)}
 			release, err := lock.Acquire(ctx, LockDir(), name, me, HolderAlive(&docker.CLI{}), func(s string) {
 				fmt.Fprintln(cmd.ErrOrStderr(), "idem: "+s)
@@ -74,10 +89,11 @@ func newLock() *cobra.Command {
 				return &ExitError{Code: ExitUsage, Err: fmt.Errorf("lock %s: %w", name, err)}
 			}
 			defer release()
-			child := exec.Command(args[1], args[2:]...)
-			child.Stdin, child.Stdout, child.Stderr = os.Stdin, cmd.OutOrStdout(), cmd.ErrOrStderr()
 			if err := child.Start(); err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			if err := lock.SetPGID(LockDir(), name, child.Process.Pid); err != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "idem: could not record the command's process group:", err)
 			}
 			done := make(chan error, 1)
 			go func() { done <- child.Wait() }()
@@ -85,8 +101,14 @@ func newLock() *cobra.Command {
 			select {
 			case werr = <-done:
 			case <-ctx.Done():
-				_ = child.Process.Signal(syscall.SIGTERM)
-				werr = <-done
+				stop() // a second Ctrl-C now kills idem itself
+				_ = syscall.Kill(-child.Process.Pid, syscall.SIGTERM)
+				select {
+				case werr = <-done:
+				case <-time.After(10 * time.Second):
+					_ = syscall.Kill(-child.Process.Pid, syscall.SIGKILL)
+					werr = <-done
+				}
 			}
 			var ee *exec.ExitError
 			if errors.As(werr, &ee) {
