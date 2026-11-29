@@ -1,9 +1,11 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // HookScripts are the git hooks idem installs (committed under .githooks/). Plain POSIX sh. They keep git working
@@ -41,22 +43,42 @@ exit 0
 `,
 }
 
-// InstallHooks writes the scripts into dir (relative to the checkout) and points core.hooksPath at it.
-func (a *App) InstallHooks(dir string) ([]string, error) {
+// hookMark identifies a hook idem wrote; others are the developer's and never overwritten without force.
+const hookMark = "# idem: "
+
+// ErrCustomHook: a hook with that name exists and isn't idem's.
+var ErrCustomHook = errors.New("a hook idem didn't write already exists")
+
+// InstallHooks writes the scripts into dir (relative to the checkout) and points core.hooksPath at it. Existing
+// idem hooks are replaced; another hook is refused unless force (then the developer merges it by hand).
+func (a *App) InstallHooks(dir string, force bool) ([]string, error) {
+	if dir == "" || filepath.IsAbs(dir) || strings.HasPrefix(filepath.Clean(dir), "..") {
+		return nil, fmt.Errorf("hooks directory %q must be relative to the checkout and inside it", dir)
+	}
 	var written []string
-	full := filepath.Join(a.Repo.Dir, dir)
-	if err := os.MkdirAll(full, 0o755); err != nil {
+	root, err := os.OpenRoot(a.Repo.Dir) // writes stay inside the checkout, whatever symlinks it holds
+	if err != nil {
 		return nil, err
 	}
+	defer root.Close()
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	for name := range HookScripts { // check both before writing either
+		b, err := root.ReadFile(filepath.Join(dir, name))
+		if err == nil && !strings.Contains(string(b), hookMark) && !force {
+			return nil, fmt.Errorf("%w: %s (merge it with idem's or pass --force)", ErrCustomHook, filepath.Join(dir, name))
+		}
+	}
 	for name, body := range HookScripts {
-		p := filepath.Join(full, name)
-		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		p := filepath.Join(dir, name)
+		if err := root.WriteFile(p, []byte(body), 0o755); err != nil {
 			return nil, err
 		}
-		if err := os.Chmod(p, 0o755); err != nil {
+		if err := root.Chmod(p, 0o755); err != nil {
 			return nil, err
 		}
-		written = append(written, filepath.Join(dir, name))
+		written = append(written, p)
 	}
 	if _, err := a.Repo.Run("config", "core.hooksPath", dir); err != nil {
 		return nil, fmt.Errorf("setting core.hooksPath: %w", err)

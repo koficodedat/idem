@@ -339,6 +339,7 @@ func newHook() *cobra.Command {
 func newHooks() *cobra.Command {
 	h := &cobra.Command{Use: "hooks", Short: "Install idem's git hooks"}
 	var dir string
+	var force bool
 	install := &cobra.Command{
 		Use:   "install",
 		Short: "Write the hooks into .githooks/ and point core.hooksPath at it",
@@ -348,7 +349,7 @@ func newHooks() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			written, err := a.InstallHooks(dir)
+			written, err := a.InstallHooks(dir, force)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
@@ -360,6 +361,7 @@ func newHooks() *cobra.Command {
 		},
 	}
 	install.Flags().StringVar(&dir, "dir", ".githooks", "hooks directory, relative to the checkout")
+	install.Flags().BoolVar(&force, "force", false, "replace hooks idem didn't write")
 	h.AddCommand(install)
 	return h
 }

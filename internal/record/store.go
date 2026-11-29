@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -60,6 +61,11 @@ type Run struct {
 	Jobs    []JobRec  `json:"jobs"`
 	Live    []JobRec  `json:"live"`
 	Failed  []string  `json:"failed,omitempty"`
+	// The key of the pass this run produced or reused (container runs): attestation needs this exact pass.
+	Tree     string `json:"tree,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+	Idem     string `json:"idem,omitempty"`
 }
 
 // Store is the record directory, <git-common-dir>/idem.
@@ -237,6 +243,27 @@ func (s Store) Posted(owner, name, sha string) bool {
 	}
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+// WithPostLock runs fn while holding this sha's posting lock (flock on posting/<sha>.lock): checking whether
+// success may be posted and posting it, or posting a failure, never interleave for one commit (§7.1).
+func (s Store) WithPostLock(sha string, fn func() error) error {
+	if !hexID.MatchString(sha) {
+		return fmt.Errorf("record: bad sha %q", sha)
+	}
+	if err := os.MkdirAll(filepath.Join(s.Dir, "posting"), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(s.Dir, "posting", sha+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	return fn()
 }
 
 // ClearPosted forgets every success posted for sha: after a failure it must be posted again (§7.1).

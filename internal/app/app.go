@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,13 +191,11 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	if runner.IsPrecondition(runErr) {
 		return out, runErr // nothing ran: no record, nothing to post
 	}
-	if err := a.Store.WriteRun(rec); err != nil {
-		return out, errors.Join(runErr, err)
+	if !o.Native {
+		rec.Tree, rec.Platform, rec.Digest, rec.Idem = tree, res.Platform, res.Digest, a.Version
 	}
-	out.Run = rec
-	if !rec.OK && rec.Mode == record.ModeContainer && !rec.Partial {
-		a.Store.ClearPosted(o.Sha) // a later success must be posted again
-	}
+	// The pass record is written before the run record that vouches for it, so an attest that sees the new run
+	// also sees its pass (and checks they match).
 	if rec.OK && !o.Native && !res.Partial {
 		p := record.Pass{Sha: o.Sha, Tree: tree, Image: record.ImageRef{Index: res.Index, Platform: res.Platform, Digest: res.Digest},
 			Idem: a.Version, StartedAt: rec.At.Add(-res.Duration), DurationMs: res.Duration.Milliseconds()}
@@ -207,9 +207,18 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		}
 		if out.Reused == nil || out.Reused.Sha != o.Sha {
 			if err := a.Store.WritePass(p); err != nil {
-				return out, errors.Join(runErr, err)
+				rec.OK = false // a run whose pass couldn't be stored can't vouch for anything
+				rec.Failed = append(rec.Failed, "record")
+				runErr = errors.Join(runErr, err)
 			}
 		}
+	}
+	if err := a.Store.WriteRun(rec); err != nil {
+		return out, errors.Join(runErr, err)
+	}
+	out.Run = rec
+	if !rec.OK && rec.Mode == record.ModeContainer && !rec.Partial {
+		a.Store.ClearPosted(o.Sha) // a later success must be posted again
 	}
 	_ = a.Store.Prune(a.Now(), c.Retention)
 	return out, runErr
@@ -321,21 +330,32 @@ func versionOK(have, min string) bool {
 	return min == "" || strings.HasSuffix(have, "-dev") || semver.Compare("v"+have, "v"+min) >= 0
 }
 
-func (a *App) github() (*github.Client, error) {
+func (a *App) github(ctx context.Context) (*github.Client, error) {
 	if a.GitHub != nil {
 		return a.GitHub, nil
 	}
-	tok, err := github.Token()
+	base := os.Getenv("IDEM_GITHUB_API") // another API endpoint: tests, or GitHub Enterprise Server's /api/v3
+	if base != "" {
+		u, err := url.Parse(base)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("IDEM_GITHUB_API %q is not a URL", base)
+		}
+		loopback := u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
+		if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+			return nil, fmt.Errorf("IDEM_GITHUB_API must use https (http only for localhost): the token is sent with every request")
+		}
+	}
+	tok, err := github.TokenContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// IDEM_GITHUB_API points idem at another API endpoint (tests, or GitHub Enterprise Server's /api/v3).
-	a.GitHub = &github.Client{Token: tok, BaseURL: os.Getenv("IDEM_GITHUB_API")}
+	a.GitHub = &github.Client{Token: tok, BaseURL: base}
 	return a.GitHub, nil
 }
 
-// Attest posts success for sha to remote's GitHub repo if the records allow it (design §6.4).
-func (a *App) Attest(ctx context.Context, sha, remote string) (bool, string, error) {
+// Attest posts success for sha to remote's GitHub repo if the records allow it (design §6.4). The check and the
+// post happen under the sha's posting lock, so a failure posted meanwhile can't be overtaken by this success.
+func (a *App) Attest(ctx context.Context, sha, remote string) (posted bool, why string, err error) {
 	owner, name, ok := a.Repo.RemoteRepo(remote)
 	if !ok {
 		return false, "", fmt.Errorf("remote %s is not a github.com repository", remote)
@@ -344,38 +364,49 @@ func (a *App) Attest(ctx context.Context, sha, remote string) (bool, string, err
 	if err != nil {
 		return false, "", err
 	}
-	latest, err := a.Store.LatestFull(sha)
-	if err != nil {
-		return false, err.Error(), nil
-	}
 	tree, err := a.Repo.Tree(sha)
 	if err != nil {
 		return false, "", err
 	}
-	var pass *record.Pass
-	if latest != nil && latest.OK {
-		// The pass must cover the whole key: this tree, the digest .idem.yml pins at this commit for the pass's
-		// platform, and an idem version the commit accepts.
-		if p := a.Store.ReadPass(sha); p != nil && p.Tree == tree && p.Image.Digest != "" &&
-			c.Image.Platforms[p.Image.Platform] == p.Image.Digest && versionOK(p.Idem, c.Idem) {
-			pass = p
-		}
-	}
-	if okay, why := record.CanAttest(latest, pass, a.Now(), c.AttestWindow); !okay {
-		return false, why, nil
-	}
-	desc := status.Format(status.Attestation{OK: true, Tree: tree, Platform: pass.Image.Platform, Version: pass.Idem,
-		Seconds: int(time.Duration(pass.DurationMs) * time.Millisecond / time.Second), Reused: shortReuse(pass, sha)})
-	gh, err := a.github()
+	gh, err := a.github(ctx)
 	if err != nil {
 		return false, "", err
 	}
-	if err := gh.PostStatus(ctx, owner, name, sha, "success", desc, status.Context); err != nil {
-		return false, "", err
+	err = a.Store.WithPostLock(sha, func() error {
+		latest, lerr := a.Store.LatestFull(sha)
+		if lerr != nil {
+			why = lerr.Error()
+			return nil
+		}
+		var pass *record.Pass
+		if latest != nil && latest.OK {
+			// The pass must be the one this run vouches for, and cover the whole key: this tree, the digest
+			// .idem.yml pins at this commit for its platform, and an idem version the commit accepts.
+			if p := a.Store.ReadPass(sha); p != nil && p.Tree == tree && p.Image.Digest != "" &&
+				p.Image.Digest == latest.Digest && p.Image.Platform == latest.Platform && latest.Tree == tree &&
+				c.Image.Platforms[p.Image.Platform] == p.Image.Digest && versionOK(p.Idem, c.Idem) {
+				pass = p
+			}
+		}
+		okay, reason := record.CanAttest(latest, pass, a.Now(), c.AttestWindow)
+		if !okay {
+			why = reason
+			return nil
+		}
+		desc := status.Format(status.Attestation{OK: true, Tree: tree, Platform: pass.Image.Platform, Version: pass.Idem,
+			Seconds: int(time.Duration(pass.DurationMs) * time.Millisecond / time.Second), Reused: shortReuse(pass, sha)})
+		if err := gh.PostStatus(ctx, owner, name, sha, "success", desc, status.Context); err != nil {
+			return err
+		}
+		posted, why = true, desc
+		_ = a.Store.MarkPosted(owner, name, sha, a.Now())
+		return nil
+	})
+	if err != nil || !posted {
+		return false, why, err
 	}
-	_ = a.Store.MarkPosted(owner, name, sha, a.Now())
 	a.repairCI(ctx, owner, name, sha)
-	return true, desc, nil
+	return true, why, nil
 }
 
 func shortReuse(p *record.Pass, sha string) string {
@@ -391,7 +422,7 @@ func (a *App) PostFailure(ctx context.Context, sha, remote, tree string, failed 
 	if !ok {
 		return nil
 	}
-	gh, err := a.github()
+	gh, err := a.github(ctx)
 	if err != nil {
 		return err
 	}
@@ -399,14 +430,16 @@ func (a *App) PostFailure(ctx context.Context, sha, remote, tree string, failed 
 		failed = []string{"aborted"}
 	}
 	desc := status.Format(status.Attestation{Tree: tree, Failed: failed})
-	a.Store.ClearPosted(sha)
-	return gh.PostStatus(ctx, owner, name, sha, "failure", desc, status.Context)
+	return a.Store.WithPostLock(sha, func() error {
+		a.Store.ClearPosted(sha)
+		return gh.PostStatus(ctx, owner, name, sha, "failure", desc, status.Context)
+	})
 }
 
 // repairCI reruns failed pull_request runs of the workflow holding the verify step, and names failed push
 // runs (rerunning those may deploy).
 func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
-	gh, err := a.github()
+	gh, err := a.github(ctx)
 	if err != nil {
 		return
 	}
@@ -415,7 +448,7 @@ func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
 		fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
 		return
 	}
-	rerun, push := github.SelectRerun(runs, a.VerifyWorkflow())
+	rerun, push := github.SelectRerun(runs, a.VerifyWorkflow(sha))
 	for _, r := range rerun {
 		if err := gh.RerunFailed(ctx, owner, name, r.ID); err == nil {
 			fmt.Fprintf(a.Out, "reran failed %s run %d\n", r.Path, r.ID)
@@ -426,12 +459,19 @@ func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
 	}
 }
 
-// VerifyWorkflow is the workflow file that uses the idem verify action, found by its text; ci.yml otherwise.
-func (a *App) VerifyWorkflow() string {
-	files, _ := filepath.Glob(filepath.Join(a.Repo.Dir, ".github", "workflows", "*.y*ml"))
-	for _, f := range files {
-		if b, err := os.ReadFile(f); err == nil && strings.Contains(string(b), "koficodedat/idem/verify") {
-			return ".github/workflows/" + filepath.Base(f)
+// VerifyWorkflow is the workflow file of sha's tree that uses the idem verify action (the workflow whose failed
+// pull_request runs a post may rerun); ci.yml when none is found.
+func (a *App) VerifyWorkflow(sha string) string {
+	list, err := a.Repo.Run("ls-tree", "--name-only", "--end-of-options", sha, ".github/workflows/")
+	if err == nil {
+		fsys := a.Repo.TreeFS(sha)
+		for _, p := range strings.Split(list, "\n") {
+			if !strings.HasSuffix(p, ".yml") && !strings.HasSuffix(p, ".yaml") {
+				continue
+			}
+			if b, err := fs.ReadFile(fsys, p); err == nil && strings.Contains(string(b), "koficodedat/idem/verify") {
+				return p
+			}
 		}
 	}
 	return ".github/workflows/ci.yml"
@@ -450,7 +490,7 @@ func (a *App) GitHubStatus(ctx context.Context, sha, remote string) (*github.Sta
 	if !ok {
 		return nil, nil
 	}
-	gh, err := a.github()
+	gh, err := a.github(ctx)
 	if err != nil {
 		return nil, err
 	}

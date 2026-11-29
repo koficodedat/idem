@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -153,7 +154,8 @@ func (e *env) recordPass(sha string) {
 	if err := s.WritePass(record.Pass{Sha: sha, Tree: tree, Image: record.ImageRef{Platform: "linux/arm64", Digest: fakeDigest}, Idem: "0.0.0-dev", StartedAt: now, DurationMs: 9000}); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := s.WriteRun(record.Run{ID: record.NewRunID(now), Sha: sha, Mode: record.ModeContainer, OK: true, At: now}); err != nil {
+	if err := s.WriteRun(record.Run{ID: record.NewRunID(now), Sha: sha, Mode: record.ModeContainer, OK: true, At: now,
+		Tree: tree, Platform: "linux/arm64", Digest: fakeDigest, Idem: "0.0.0-dev"}); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -293,5 +295,56 @@ func TestFetchDoesNotStartIdemWithoutRuns(t *testing.T) {
 	e.mustGit("fetch", "-q", "origin")
 	if _, err := os.Stat(trace); err == nil {
 		t.Error("the reference-transaction hook started idem for refs with no runs")
+	}
+}
+
+func TestAttestNeedsTheRunsOwnPass(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e := setupEnv(t, gh, true)
+	sha := e.commit("mismatch")
+	tree := e.mustGit("rev-parse", sha+"^{tree}")
+	s := e.store()
+	now := time.Now().UTC()
+	s.WritePass(record.Pass{Sha: sha, Tree: tree, Image: record.ImageRef{Platform: "linux/arm64", Digest: fakeDigest}, Idem: "0.0.0-dev", StartedAt: now})
+	// The latest run vouches for a different pass (another digest): no success may be posted.
+	s.WriteRun(record.Run{ID: record.NewRunID(now), Sha: sha, Mode: record.ModeContainer, OK: true, At: now,
+		Tree: tree, Platform: "linux/amd64", Digest: "sha256:" + strings.Repeat("e", 64)})
+	e.mustGit("push", "-q", "--no-verify", "origin", "main")
+	if gh.count() != 0 {
+		t.Errorf("posted %v for a run that doesn't vouch for the stored pass", gh.posts)
+	}
+}
+
+func TestHooksInstallKeepsCustomHooks(t *testing.T) {
+	e := setupEnv(t, nil, true)
+	os.WriteFile(filepath.Join(e.work, ".githooks", "pre-push"), []byte("#!/bin/sh\nmy-own-checks\n"), 0o755)
+	run := func(args ...string) (string, error) {
+		cmd := exec.Command(idemBin, append([]string{"hooks", "install"}, args...)...)
+		cmd.Dir, cmd.Env = e.work, append(os.Environ(), e.vars...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run(); err == nil || !strings.Contains(out, "didn't write") {
+		t.Fatalf("custom hook replaced: %v %s", err, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.work, ".githooks", "pre-push")); !strings.Contains(string(b), "my-own-checks") {
+		t.Fatal("custom hook changed")
+	}
+	if out, err := run("--dir", "/tmp/elsewhere"); err == nil || !strings.Contains(out, "relative") {
+		t.Errorf("absolute --dir: %v %s", err, out)
+	}
+	if out, err := run("--force"); err != nil {
+		t.Errorf("--force: %v %s", err, out)
+	}
+}
+
+func TestGitHubAPIOverrideMustBeHTTPS(t *testing.T) {
+	t.Setenv("GH_TOKEN", "x")
+	for url, ok := range map[string]bool{"https://ghe.example/api/v3": true, "http://127.0.0.1:9": true, "http://localhost:9": true, "http://ghe.example/api/v3": false} {
+		t.Setenv("IDEM_GITHUB_API", url)
+		_, err := (&App{}).github(context.Background())
+		if (err == nil) != ok {
+			t.Errorf("%s: err %v", url, err)
+		}
 	}
 }

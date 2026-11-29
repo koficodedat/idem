@@ -127,8 +127,15 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 		}
 		moves = append(moves, move{remote, f[1]})
 	}
+	// One deadline for the whole transaction: git waits for this hook.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	seen := map[string]bool{}
 	for _, m := range moves {
+		if ctx.Err() != nil {
+			fmt.Fprintf(a.Out, "idem: out of time; run `idem attest %s`\n", short(m.sha))
+			continue
+		}
 		if seen[m.remote+" "+m.sha] {
 			continue
 		}
@@ -141,9 +148,7 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 		if !gh || a.Store.Posted(owner, name, m.sha) {
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		posted, why, err := a.Attest(pctx, m.sha, m.remote)
-		cancel()
+		posted, why, err := a.Attest(ctx, m.sha, m.remote)
 		switch {
 		case err != nil:
 			fmt.Fprintf(a.Out, "idem: could not post the status for %s (%v); run `idem attest %s`\n", short(m.sha), err, short(m.sha))
