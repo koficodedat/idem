@@ -126,7 +126,8 @@ func ParseGitHubURL(url string) (owner, name string, ok bool) {
 
 // RemoteRepo resolves a named remote to its GitHub owner and name.
 func (r *Repo) RemoteRepo(remote string) (owner, name string, ok bool) {
-	url, err := r.Run("remote", "get-url", remote)
+	// The URL as configured, not `remote get-url` (which applies url.<base>.insteadOf rewrites).
+	url, err := r.Run("config", "--get", "remote."+remote+".url")
 	if err != nil {
 		return "", "", false
 	}

@@ -34,6 +34,56 @@ func newImage() *cobra.Command {
 		},
 	}
 	inputs.Flags().StringVarP(&dir, "dir", "C", ".", "repository root")
-	img.AddCommand(inputs)
+	img.AddCommand(inputs, newImagePull(), newImageBump())
 	return img
+}
+
+func newImagePull() *cobra.Command {
+	return &cobra.Command{
+		Use:   "pull",
+		Short: "Pull the gate image for this machine's platform (the git hooks never pull)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a, err := openApp(cmd)
+			if err != nil {
+				return err
+			}
+			sha, err := a.Repo.Head()
+			if err != nil {
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			ref, err := a.PullImage(cmd.Context(), sha, cmd.ErrOrStderr())
+			if err != nil {
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "ready: "+ref)
+			return nil
+		},
+	}
+}
+
+func newImageBump() *cobra.Command {
+	var pr int
+	c := &cobra.Command{
+		Use:   "bump",
+		Short: "Pin the image built for the working tree's image inputs into .idem.yml",
+		Long: "Finds the image the image workflow built for the current image inputs (tag inputs-<hash>, or\n" +
+			"pr-<n>-<hash> with --pr), checks its dev.idem.inputs label against the inputs, and writes the index\n" +
+			"and per-platform digests into .idem.yml. Commit the change like any other.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a, err := openApp(cmd)
+			if err != nil {
+				return err
+			}
+			ref, err := a.Bump(cmd.Context(), pr, cmd.ErrOrStderr())
+			if err != nil {
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "pinned %s in %s; build provenance is not checked yet (gh attestation verify comes with the image workflow)\n", ref, config.FileName)
+			return nil
+		},
+	}
+	c.Flags().IntVar(&pr, "pr", 0, "use the image built on this pull request (pr-<n>-<hash>)")
+	return c
 }
