@@ -259,8 +259,11 @@ install is fast enough, none of this is built.
   tests were written against (the host's TZ, `en_US.UTF-8`; `C.UTF-8` makes Node's ICU fall back to POSIX number
   formatting). Migration notes list what changes for each repo (`CI=1` switches Playwright's reporter and
   `forbidOnly`).
-- `network: false` (the default) runs the container with `--network none` (loopback still works, so a local
-  `vite preview` + Playwright e2e is fine). Only jobs that must download (install, audit) opt in.
+- `network: false` (the default) puts the container on `idem-internal`, a network idem creates with
+  `docker network create --internal`: it has an interface but no route out. Not `--network none`: with no
+  interface Chromium reports `navigator.onLine === false`, and 78 of puhls' e2e tests failed that way in the
+  Task 0 measurements. Loopback works either way, so a local `vite preview` + Playwright e2e is fine. Only jobs
+  that must download (install, audit) opt in.
 - `shm:` sets `--shm-size` (default `1g`): Docker's 64 MB default crashes Chromium under parallel workers.
 - No host sockets, no Docker socket, no privileged mode, no `--ipc=host`; bind mounts are read-only and limited
   to `idem/secrets` (§4.6) and `ca:`.
