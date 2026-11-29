@@ -20,7 +20,8 @@ type Repo struct {
 // envDrop are variables git exports to hooks (or a user may set) that would point git at another repository.
 var envDrop = []string{
 	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_REPLACE_REF_BASE",
+	"GIT_NO_REPLACE_OBJECTS",
 }
 
 // cleanEnv is the process environment without envDrop.
@@ -39,7 +40,8 @@ func cleanEnv() []string {
 			out = append(out, kv)
 		}
 	}
-	return out
+	// refs/replace/* must not change what a commit's tree is (design §4.3: the workspace is exactly the tree).
+	return append(out, "GIT_NO_REPLACE_OBJECTS=1")
 }
 
 // Open finds the repository containing dir. Inherited GIT_DIR and friends are ignored.

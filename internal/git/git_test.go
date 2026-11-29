@@ -212,3 +212,100 @@ func TestParseGitHubURL(t *testing.T) {
 		}
 	}
 }
+
+// craftedTree commits a tree built with mktree (paths git checkout would refuse).
+func craftedTree(t *testing.T, r *Repo, entries string) string {
+	t.Helper()
+	blob := strings.TrimSpace(gitIn(t, r.Dir, "x\n", "hash-object", "-w", "--stdin"))
+	tree := strings.TrimSpace(gitIn(t, r.Dir, strings.ReplaceAll(entries, "BLOB", blob), "mktree", "--missing"))
+	return strings.TrimSpace(mustGit(t, r.Dir, "commit-tree", tree, "-m", "crafted"))
+}
+
+func gitIn(t *testing.T, dir, stdin string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = cleanEnv()
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func TestWriteTreeTarRefusesUnsafePaths(t *testing.T) {
+	r, _ := newRepo(t, map[string]string{"a": "a"})
+	for name, entries := range map[string]string{
+		"dotgit":       "100644 blob BLOB\t.git\n",
+		"dotgit upper": "100644 blob BLOB\t.GIT\n",
+		"dotdot":       "100644 blob BLOB\t..\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			sha := craftedTree(t, r, entries)
+			if err := r.WriteTreeTar(sha, io.Discard); !errors.Is(err, ErrUnsafePath) {
+				t.Fatalf("err = %v, want ErrUnsafePath", err)
+			}
+		})
+	}
+	t.Run("absolute link", func(t *testing.T) {
+		blob := strings.TrimSpace(gitIn(t, r.Dir, "/etc/passwd", "hash-object", "-w", "--stdin"))
+		tree := strings.TrimSpace(gitIn(t, r.Dir, "120000 blob "+blob+"\tlink\n", "mktree"))
+		sha := strings.TrimSpace(mustGit(t, r.Dir, "commit-tree", tree, "-m", "abs"))
+		if err := r.WriteTreeTar(sha, io.Discard); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("err = %v, want ErrUnsafePath", err)
+		}
+	})
+	t.Run("escaping relative link", func(t *testing.T) {
+		blob := strings.TrimSpace(gitIn(t, r.Dir, "../../outside", "hash-object", "-w", "--stdin"))
+		sub := strings.TrimSpace(gitIn(t, r.Dir, "120000 blob "+blob+"\tl\n", "mktree"))
+		tree := strings.TrimSpace(gitIn(t, r.Dir, "040000 tree "+sub+"\td\n", "mktree"))
+		sha := strings.TrimSpace(mustGit(t, r.Dir, "commit-tree", tree, "-m", "esc"))
+		if err := r.WriteTreeTar(sha, io.Discard); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("err = %v, want ErrUnsafePath", err)
+		}
+	})
+	t.Run("option-like sha", func(t *testing.T) {
+		if err := r.WriteTreeTar("--format=%(objectname)", io.Discard); err == nil {
+			t.Fatal("accepted an option as a sha")
+		}
+	})
+}
+
+func TestWriteTreeTarIgnoresReplaceRefs(t *testing.T) {
+	r, head := newRepo(t, map[string]string{"a": "original\n"})
+	var before bytes.Buffer
+	if err := r.WriteTreeTar(head, &before); err != nil {
+		t.Fatal(err)
+	}
+	orig := mustGit(t, r.Dir, "rev-parse", head+":a")
+	other := strings.TrimSpace(gitIn(t, r.Dir, "replaced\n", "hash-object", "-w", "--stdin"))
+	mustGit(t, r.Dir, "replace", orig, other)
+	var after bytes.Buffer
+	if err := r.WriteTreeTar(head, &after); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before.Bytes(), after.Bytes()) {
+		t.Error("refs/replace changed the tree tar")
+	}
+}
+
+func TestTarHeadersAreNormalized(t *testing.T) {
+	r, head := newRepo(t, map[string]string{"a/b": "x"})
+	var buf bytes.Buffer
+	if err := r.WriteTreeTar(head, &buf); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&buf)
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Uid != 0 || h.Gid != 0 || h.ModTime.Unix() != 0 || h.Uname != "" {
+			t.Errorf("%s: uid %d gid %d mtime %v uname %q", h.Name, h.Uid, h.Gid, h.ModTime, h.Uname)
+		}
+	}
+}
