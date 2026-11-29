@@ -234,11 +234,13 @@ The cache is still writable state shared between runs of different branches; `id
 
 **Install time (Proposed, decided by measurement).** Every container run installs into a fresh workspace, and
 on reuse install runs again for audit. If that makes pushes much slower than today, the fallback is a
-`node_modules` volume filled once by a normal install and mounted into later runs. Its key must cover every
-tracked file the install can read, not just the lockfile: platform digest + the lockfile, every `package.json`,
-`pnpm-workspace.yaml`, `.npmrc`, `patches/`, and any file a lifecycle script names. Later runs get a private copy
-(never the shared volume), so one run's writes can't reach the next. The measurement spike in the implementation
-plan comes first; if the plain install is fast enough, none of this is built.
+`node_modules` **seed**: a volume kept from an earlier install, copied privately into a new run's workspace before
+install runs. Install **always still runs**: on a seeded `node_modules` pnpm reconciles quickly, and it rewrites
+anything the seed got wrong and regenerates outputs outside `node_modules` (which jobs would otherwise lack). The
+seed is keyed by platform digest, the lockfile, every `package.json`, `pnpm-workspace.yaml`, `.npmrc`,
+`patches/` and the install job's effective `env`, so a mismatch only costs speed, never correctness. One run's
+writes never reach the shared seed. The measurement spike in the implementation plan comes first; if the plain
+install is fast enough, none of this is built.
 
 ### 4.4 Environment and network
 
@@ -343,7 +345,8 @@ once before it can merge; that is the price of testing exactly what merges, and 
 
 Under `<git-common-dir>/idem/` (shared by worktrees, never committed), each written via temp file + rename:
 `pass/<sha>.json`, `runs/<sha>/<run id>.json`, `logs/<sha>/<run id>/`. Run records and logs are pruned after 30 days (`retention:` in `.idem.yml`); pass records are kept
-(accepted default).
+(accepted default). The latest full run record of a sha is never pruned, and a config whose `retention` is
+shorter than its `attest-window` is a config error, so attestation evidence always outlives the window.
 
 ### 6.2 Pass record
 
@@ -511,6 +514,12 @@ change, in layers:
 lockfile (`@playwright/test`). `idem image inputs` hashes them (canonical: sorted entries of name + content or
 value); the workflow runs that same command, so there is one implementation. The workflow builds
 `linux/amd64,linux/arm64` with buildx. Ordinary dependency bumps don't rebuild.
+
+**The image names its inputs.** The workflow builds with the label `dev.idem.inputs=<hash>` (from
+`idem image inputs`). The label is part of the image config, so the digest covers it. `idem image bump` reads it
+from the attested image and refuses to pin when it differs from the tree's inputs hash, whatever the tag says;
+the run-time check (§4.2) does the same against the pulled image. A retagged image therefore can't vouch for
+other inputs.
 
 **Tags and trust.** Only runs on the default branch (which use the default branch's own, reviewed workflow) push
 the shared tag `inputs-<hash>`, and only those tags are reused to skip a build. PR runs push `pr-<n>-<hash>`,
@@ -683,3 +692,6 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | CodeRabbit (rev 4) | `node_modules` volume keyed only by lockfile could carry stale install output | §4.3: key covers every install input; private copy per run |
 | CodeRabbit (rev 4) | `@v0.1.x` is not a valid Go version query | §5: `@v0.1` or `@v0.1.0` |
 | CodeRabbit (rev 4) | CODEOWNERS doesn't stop a PR's workflow publishing an image | §7.4 claim narrowed; §8 PR-scoped tags, bump checks the workflow revision |
+| CodeRabbit (rev 5) | Seed volume ignored install env; install outputs outside `node_modules` | §4.3: seed only pre-fills, install always runs, env in key |
+| CodeRabbit (rev 5) | Retention shorter than attest window loses evidence | §6.1: latest full run never pruned; config error |
+| CodeRabbit (rev 5) | Retagged image could pass bump | §8: `dev.idem.inputs` label checked by bump and at run time |
