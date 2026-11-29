@@ -74,14 +74,26 @@ func (s Scan) Run(ctx context.Context, log io.Writer) (int, error) {
 		if !rangeRe.MatchString(r) {
 			return -1, fmt.Errorf("idem/secrets: refusing range %q", r)
 		}
-		script := strings.Join(append(args, "--log-opts="+r, common), " ")
+		// gitleaks treats an unknown revision as an empty scan and passes; both ends must resolve first.
+		base, tip, _ := strings.Cut(r, "..")
+		for _, rev := range []string{base, tip} {
+			if _, err := s.Repo.Run("rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}"); err != nil {
+				return -1, fmt.Errorf("idem/secrets: %s does not resolve to a commit here (fetch it, or scan another range)", rev)
+			}
+		}
+		var quoted []string
+		for _, a := range append(args, "--log-opts="+r, common) {
+			quoted = append(quoted, shQuote(a))
+		}
+		script := strings.Join(quoted, " ")
 		spec := docker.RunSpec{
 			Name: fmt.Sprintf("%s-secrets-%d", s.Name, i), Image: Image, Script: script, NetNone: true,
 			Env: map[string]string{
-				"GIT_DIR":            common,
-				"GIT_CONFIG_COUNT":   "1",
-				"GIT_CONFIG_KEY_0":   "safe.directory",
-				"GIT_CONFIG_VALUE_0": "*",
+				"GIT_DIR":                common,
+				"GIT_NO_REPLACE_OBJECTS": "1", // scan the commits as they are, not local replacements
+				"GIT_CONFIG_COUNT":       "1",
+				"GIT_CONFIG_KEY_0":       "safe.directory",
+				"GIT_CONFIG_VALUE_0":     "*",
 			},
 			Mounts: mounts, Labels: s.Labels,
 		}
@@ -93,3 +105,5 @@ func (s Scan) Run(ctx context.Context, log io.Writer) (int, error) {
 	}
 	return 0, nil
 }
+
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

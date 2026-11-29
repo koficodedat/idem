@@ -90,3 +90,30 @@ func TestFromLinkedWorktree(t *testing.T) {
 		t.Fatalf("exit %d: leak not found from a worktree:\n%s", code, log)
 	}
 }
+
+func TestUnknownBaseIsAnError(t *testing.T) {
+	dir, _, _, clean := repo(t)
+	r, _ := git.Open(dir)
+	_, err := Scan{Docker: &docker.CLI{}, Repo: r, Sha: clean, Ranges: []string{"origin/main.." + clean}, Name: "idem-secrets-test"}.Run(context.Background(), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "does not resolve") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPathWithSpacesAndReplaceRefs(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "my project")
+	os.MkdirAll(parent, 0o755)
+	dir, base, leak, clean := repo(t)
+	moved := filepath.Join(parent, "repo")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	// A clean local replacement for the leaking commit must not hide it.
+	tree := gitC(t, moved, "rev-parse", base+"^{tree}")
+	fake := gitC(t, moved, "commit-tree", tree, "-p", base, "-m", "replacement")
+	gitC(t, moved, "replace", leak, fake)
+	code, log := scan(t, moved, clean, base+".."+clean)
+	if code == 0 || !strings.Contains(log, "leaks found: ") {
+		t.Fatalf("exit %d with a spaced path and a replace ref:\n%s", code, log)
+	}
+}
