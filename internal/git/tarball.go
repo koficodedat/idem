@@ -220,7 +220,12 @@ func (r *Repo) linkTargets(sha string, entries []treeEntry) (map[string]string, 
 	return links, nil
 }
 
-// checkLink refuses a symlink that resolves outside the tree, following the tree's own symlinks hop by hop
+// checkLink refuses a symlink that resolves outside the tree, following the tree's own symlinks hop by hop.
+// Paths are compared exactly, byte for byte: the tar is only ever extracted into a Docker volume on Linux, whose
+// filesystem is case-sensitive and does not normalize Unicode, so "A" and "a" are different paths there too.
+// Never extract this tar onto a case-insensitive filesystem (macOS APFS by default) without adding folding.
+//
+// Details: following the tree's own symlinks hop by hop
 // (`a -> .` then `b -> a/../outside` escapes although each target looks harmless on its own). Absolute targets
 // are refused. Links that resolve to a missing path inside the tree are fine.
 func checkLink(p string, links map[string]string) error {
