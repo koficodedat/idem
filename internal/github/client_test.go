@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var sha = strings.Repeat("a", 40)
 
 func server(t *testing.T, h http.HandlerFunc) *Client {
 	t.Helper()
@@ -22,7 +25,7 @@ func server(t *testing.T, h http.HandlerFunc) *Client {
 func TestPostStatusSendsAuthAndBody(t *testing.T) {
 	var got map[string]string
 	c := server(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/repos/o/r/statuses/abc" {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/o/r/statuses/"+sha {
 			t.Errorf("%s %s", r.Method, r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer tok" {
@@ -32,7 +35,7 @@ func TestPostStatusSendsAuthAndBody(t *testing.T) {
 		w.WriteHeader(201)
 		w.Write([]byte(`{}`))
 	})
-	if err := c.PostStatus(context.Background(), "o", "r", "abc", "success", "idem/1 …", "idem"); err != nil {
+	if err := c.PostStatus(context.Background(), "o", "r", sha, "success", "idem/1 …", "idem"); err != nil {
 		t.Fatal(err)
 	}
 	if got["state"] != "success" || got["context"] != "idem" || got["description"] != "idem/1 …" {
@@ -53,7 +56,7 @@ func TestStatusesPaginates(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(out)
 	})
-	got, err := c.Statuses(context.Background(), "o", "r", "abc")
+	got, err := c.Statuses(context.Background(), "o", "r", sha)
 	if err != nil || len(got) != 103 {
 		t.Fatalf("%d statuses, %v", len(got), err)
 	}
@@ -68,7 +71,7 @@ func TestRetriesServerErrorsButNotClientErrors(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"tree":{"sha":"t1"}}`)
 	})
-	tree, err := c.CommitTree(context.Background(), "o", "r", "abc")
+	tree, err := c.CommitTree(context.Background(), "o", "r", sha)
 	if err != nil || tree != "t1" || calls.Load() != 3 {
 		t.Fatalf("tree %q err %v calls %d", tree, err, calls.Load())
 	}
@@ -79,7 +82,7 @@ func TestRetriesServerErrorsButNotClientErrors(t *testing.T) {
 		w.WriteHeader(422)
 		fmt.Fprint(w, `{"message":"No commit found for SHA: abc"}`)
 	})
-	_, err = c2.CommitTree(context.Background(), "o", "r", "abc")
+	_, err = c2.CommitTree(context.Background(), "o", "r", sha)
 	if !IsNotFound(err) || calls.Load() != 1 {
 		t.Fatalf("err %v calls %d: a 4xx must not be retried", err, calls.Load())
 	}
@@ -95,13 +98,15 @@ func TestGivesUpAfterRetries(t *testing.T) {
 
 // Ported from runs.test.ts.
 func TestSelectRerun(t *testing.T) {
+	ci := ".github/workflows/ci.yml"
 	runs := []Run{
-		{ID: 1, Event: "pull_request", Conclusion: "failure"},
-		{ID: 2, Event: "pull_request", Conclusion: "success"},
-		{ID: 3, Event: "push", Conclusion: "failure"},
-		{ID: 4, Event: "workflow_run", Conclusion: "failure"},
+		{ID: 1, Path: ci, Event: "pull_request", Conclusion: "failure"},
+		{ID: 2, Path: ci, Event: "pull_request", Conclusion: "success"},
+		{ID: 3, Path: ci, Event: "push", Conclusion: "failure"},
+		{ID: 4, Path: ci, Event: "workflow_run", Conclusion: "failure"},
+		{ID: 5, Path: ".github/workflows/preview.yml", Event: "pull_request", Conclusion: "failure"},
 	}
-	rerun, push := SelectRerun(runs)
+	rerun, push := SelectRerun(runs, ci)
 	if len(rerun) != 1 || rerun[0].ID != 1 {
 		t.Errorf("rerun %v", rerun)
 	}
@@ -112,8 +117,19 @@ func TestSelectRerun(t *testing.T) {
 
 func TestTokenFromEnv(t *testing.T) {
 	t.Setenv("GH_TOKEN", " from-gh ")
-	t.Setenv("GITHUB_TOKEN", "from-github")
 	if tok, err := Token(); err != nil || tok != "from-gh" {
 		t.Errorf("token %q %v", tok, err)
+	}
+}
+
+func TestBadShaNeverReachesTheAPI(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) { t.Errorf("request sent: %s", r.URL.Path) })
+	for _, bad := range []string{"../../user", "abc", strings.Repeat("g", 40)} {
+		if err := c.PostStatus(context.Background(), "o", "r", bad, "success", "d", "idem"); err == nil {
+			t.Errorf("sha %q accepted", bad)
+		}
+		if _, err := c.Statuses(context.Background(), "o", "r", bad); err == nil {
+			t.Errorf("sha %q accepted", bad)
+		}
 	}
 }

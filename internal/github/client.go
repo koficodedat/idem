@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -26,12 +27,11 @@ type Client struct {
 	backoff time.Duration
 }
 
-// Token returns a GitHub token: GH_TOKEN, then GITHUB_TOKEN, then `gh auth token`.
+// Token returns a GitHub token: GH_TOKEN, else `gh auth token` (design §7.1). GITHUB_TOKEN is deliberately not
+// read: a stale one in a developer's shell would silently win over their gh login.
 func Token() (string, error) {
-	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v, nil
-		}
+	if v := strings.TrimSpace(os.Getenv("GH_TOKEN")); v != "" {
+		return v, nil
 	}
 	out, err := exec.Command("gh", "auth", "token").Output()
 	if err != nil || strings.TrimSpace(string(out)) == "" {
@@ -164,14 +164,30 @@ func repoPath(owner, repo string) string {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo)
 }
 
+var objectID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// checkSha keeps anything but a full commit id out of request paths.
+func checkSha(sha string) error {
+	if !objectID.MatchString(sha) {
+		return fmt.Errorf("not a full commit sha: %q", sha)
+	}
+	return nil
+}
+
 // PostStatus creates a commit status.
 func (c *Client) PostStatus(ctx context.Context, owner, repo, sha, state, description, statusContext string) error {
+	if err := checkSha(sha); err != nil {
+		return err
+	}
 	body := map[string]string{"state": state, "description": description, "context": statusContext}
 	return c.do(ctx, http.MethodPost, repoPath(owner, repo)+"/statuses/"+sha, body, nil)
 }
 
 // Statuses lists every status on a commit, newest first, following pages (up to 1,000).
 func (c *Client) Statuses(ctx context.Context, owner, repo, sha string) ([]Status, error) {
+	if err := checkSha(sha); err != nil {
+		return nil, err
+	}
 	var all []Status
 	for page := 1; page <= 10; page++ {
 		var batch []Status
@@ -188,6 +204,9 @@ func (c *Client) Statuses(ctx context.Context, owner, repo, sha string) ([]Statu
 
 // CommitTree returns a commit's tree sha.
 func (c *Client) CommitTree(ctx context.Context, owner, repo, sha string) (string, error) {
+	if err := checkSha(sha); err != nil {
+		return "", err
+	}
 	var out struct {
 		Tree struct {
 			Sha string `json:"sha"`
@@ -211,6 +230,9 @@ type Pull struct {
 
 // PullsForCommit lists pull requests associated with a commit.
 func (c *Client) PullsForCommit(ctx context.Context, owner, repo, sha string) ([]Pull, error) {
+	if err := checkSha(sha); err != nil {
+		return nil, err
+	}
 	var out []Pull
 	err := c.do(ctx, http.MethodGet, repoPath(owner, repo)+"/commits/"+sha+"/pulls?per_page=100", nil, &out)
 	return out, err
@@ -228,6 +250,9 @@ type Run struct {
 
 // RunsForCommit lists workflow runs whose head is sha.
 func (c *Client) RunsForCommit(ctx context.Context, owner, repo, sha string) ([]Run, error) {
+	if err := checkSha(sha); err != nil {
+		return nil, err
+	}
 	var out struct {
 		Runs []Run `json:"workflow_runs"`
 	}
@@ -251,11 +276,12 @@ func (c *Client) OwnerType(ctx context.Context, owner, repo string) (string, err
 	return out.Owner.Type, err
 }
 
-// SelectRerun picks the runs a repair reruns by itself: failed pull_request runs only. A failed push run is
-// returned separately: rerunning it may deploy, which stays the owner's call (ported from runs.ts).
-func SelectRerun(runs []Run) (rerun, pushOnly []Run) {
+// SelectRerun picks the runs a repair reruns by itself: failed pull_request runs of the workflow that holds the
+// verify step (workflowPath, e.g. ".github/workflows/ci.yml"), and nothing else (design §7.2). A failed push run
+// of that workflow is returned separately: rerunning it may deploy, which stays the owner's call (runs.ts).
+func SelectRerun(runs []Run, workflowPath string) (rerun, pushOnly []Run) {
 	for _, r := range runs {
-		if r.Conclusion != "failure" {
+		if r.Conclusion != "failure" || r.Path != workflowPath {
 			continue
 		}
 		switch r.Event {
