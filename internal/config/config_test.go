@@ -77,6 +77,13 @@ func TestErrors(t *testing.T) {
 		{"proxy with credentials", head + "env: {HTTPS_PROXY: 'http://u:p@proxy:3128'}\njobs: {a: {steps: [{run: x}]}}\n", "proxy URLs with credentials"},
 		{"step proxy with credentials", head + "jobs: {a: {steps: [{run: x, env: {http_proxy: 'http://u:p@h'}}]}}\n", "proxy URLs with credentials"},
 		{"bad shm", head + "jobs: {a: {shm: lots, steps: [{run: x}]}}\n", "not a size"},
+		{"second document", head + "jobs: {a: {steps: [{run: x}]}}\n---\nbogus: 1\n", "only one YAML document"},
+		{"empty jobs", head + "jobs: {}\n", "at least one job"},
+		{"null need", head + "jobs: {a: {needs: [~], steps: [{run: x}]}}\n", "empty list item"},
+		{"null step", head + "jobs: {a: {steps: [{run: x}, ~]}}\n", "empty list item"},
+		{"null job", head + "jobs:\n  a:\n", "a job needs steps or uses"},
+		{"anchor", head + "env: &e {A: b}\njobs: {a: {env: *e, steps: [{run: x}]}}\n", "anchors and aliases are not supported"},
+		{"proxy creds without scheme", head + "env: {HTTPS_PROXY: 'user:pass@proxy:8080'}\njobs: {a: {steps: [{run: x}]}}\n", "proxy URLs with credentials"},
 		{"with on run step", head + "jobs: {a: {steps: [{run: x, with: {a: b}}]}}\n", "with is only allowed next to uses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,7 +113,7 @@ func TestParseDuration(t *testing.T) {
 			t.Errorf("ParseDuration(%q) = %v, %v; want %v", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"", "0s", "-1m", "1.5d", "d", "0d", "soon"} {
+	for _, bad := range []string{"", "0s", "-1m", "1.5d", "d", "0d", "soon", "200000d", "213504d"} {
 		if _, err := ParseDuration(bad); err == nil {
 			t.Errorf("ParseDuration(%q) succeeded", bad)
 		}

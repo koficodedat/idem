@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -157,13 +158,13 @@ func Load(path string) (*Config, error) {
 
 // Parse decodes strictly, applies defaults and validates.
 func Parse(data []byte) (*Config, error) {
+	if err := checkShape(data); err != nil {
+		return nil, err
+	}
 	var r raw
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&r); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, errors.New("empty config")
-		}
 		return nil, err
 	}
 	c := &Config{
@@ -207,7 +208,7 @@ func Parse(data []byte) (*Config, error) {
 }
 
 func decodeJobs(node *yaml.Node, c *Config) error {
-	if node.Kind == 0 {
+	if node.Kind == 0 || (node.Kind == yaml.MappingNode && len(node.Content) == 0) {
 		return errors.New("jobs: at least one job is required")
 	}
 	if node.Kind != yaml.MappingNode {
@@ -254,6 +255,65 @@ func decodeJobs(node *yaml.Node, c *Config) error {
 		c.JobOrder = append(c.JobOrder, name)
 	}
 	return nil
+}
+
+// checkShape rejects what strict decoding alone lets through: an empty file, more than one YAML document,
+// anchors and aliases (they would also break per-job strict decoding), and null values in lists or as a job.
+func checkShape(data []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("empty config")
+		}
+		return err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("line %d: only one YAML document is allowed", extra.Line)
+	}
+	var walk func(n *yaml.Node, inSeq bool, path string) error
+	walk = func(n *yaml.Node, inSeq bool, path string) error {
+		if n.Anchor != "" || n.Kind == yaml.AliasNode {
+			return fmt.Errorf("line %d: anchors and aliases are not supported in %s", n.Line, FileName)
+		}
+		if inSeq && n.Kind == yaml.ScalarNode && n.Tag == "!!null" {
+			return fmt.Errorf("line %d: %s: empty list item", n.Line, path)
+		}
+		switch n.Kind {
+		case yaml.DocumentNode:
+			for _, c := range n.Content {
+				if err := walk(c, false, path); err != nil {
+					return err
+				}
+			}
+		case yaml.SequenceNode:
+			for _, c := range n.Content {
+				if err := walk(c, true, path); err != nil {
+					return err
+				}
+			}
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k, v := n.Content[i], n.Content[i+1]
+				p := strings.TrimPrefix(path+"."+k.Value, ".")
+				if strings.Count(p, ".") == 1 && strings.HasPrefix(p, "jobs.") && v.Tag == "!!null" {
+					return fmt.Errorf("line %d: %s: a job needs steps or uses", v.Line, p)
+				}
+				if err := walk(k, false, p); err != nil {
+					return err
+				}
+				if err := walk(v, false, p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(&doc, false, "")
 }
 
 // decodeStrict decodes a node with unknown fields rejected (Node.Decode ignores KnownFields).
