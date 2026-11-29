@@ -1,0 +1,192 @@
+// Package lock is the machine-wide `exclusive:` lock (design §4.5), ported from duly's e2e lock: one holder at
+// a time across repos and worktrees, taken atomically, stale only when its holder is provably gone.
+package lock
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+// Holder is what a lock file records.
+type Holder struct {
+	PID   int       `json:"pid"`
+	RunID string    `json:"run"`
+	Repo  string    `json:"repo"`
+	Sha   string    `json:"sha"`
+	Since time.Time `json:"since"`
+}
+
+const (
+	// PIDReuse: a lock held this long by a live pid is treated as stale (the pid was almost certainly reused).
+	PIDReuse = 6 * time.Hour
+	// UnreadableGrace: an unreadable lock this young may be mid-rename; treat it as live.
+	UnreadableGrace = 5 * time.Second
+	pollEvery       = time.Second
+	retryEvery      = 50 * time.Millisecond
+	remindEvery     = 30 * time.Second
+)
+
+// Alive decides whether a holder still protects anything: its pid exists, or one of its run's containers is
+// still running (an idem killed outright leaves containers behind, design §4.5).
+type Alive func(Holder) bool
+
+// StaleReason says why a lock no longer protects anything, or "" while its holder is live. Pure.
+func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) string {
+	if h == nil || h.PID <= 0 {
+		if fileAge < UnreadableGrace {
+			return ""
+		}
+		return "unreadable lock file"
+	}
+	if !alive(*h) {
+		return fmt.Sprintf("pid %d has exited and none of its containers is running", h.PID)
+	}
+	if h.Since.IsZero() || now.Sub(h.Since) > PIDReuse {
+		return fmt.Sprintf("pid %d has held it for over 6 hours (its pid was probably reused)", h.PID)
+	}
+	return ""
+}
+
+// Path is the lock file for name under dir.
+func Path(dir, name string) string { return filepath.Join(dir, name+".lock") }
+
+// Acquire waits for the lock and takes it. It returns a release function, or ctx's error if ctx ends first.
+// note, when non-nil, receives progress lines ("waiting for e2e …", "removed a stale lock …").
+func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note func(string)) (func(), error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if note == nil {
+		note = func(string) {}
+	}
+	file := Path(dir, name)
+	started := time.Now()
+	var lastNote time.Time
+	for {
+		me.Since = time.Now().UTC()
+		record, _ := json.Marshal(me)
+		ok, err := create(file, append(record, '\n'))
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if !lastNote.IsZero() {
+				note(fmt.Sprintf("%s lock taken after %s", name, time.Since(started).Round(time.Second)))
+			}
+			return func() { release(file, me) }, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		st, err := os.Stat(file)
+		if err != nil {
+			sleep(ctx, retryEvery) // released between our attempt and now
+			continue
+		}
+		raw, _ := os.ReadFile(file)
+		holder := parse(raw)
+		if why := StaleReason(holder, time.Now(), alive, time.Since(st.ModTime())); why != "" {
+			if removeStale(file, inode(st), raw) {
+				note(fmt.Sprintf("removed a stale %s lock (%s)", name, why))
+			} else {
+				sleep(ctx, retryEvery)
+			}
+			continue
+		}
+		if now := time.Now(); lastNote.IsZero() || now.Sub(lastNote) >= remindEvery {
+			who := "a run starting up"
+			if holder != nil {
+				who = fmt.Sprintf("%s @ %s, pid %d", holder.Repo, short(holder.Sha), holder.PID)
+			}
+			note(fmt.Sprintf("waiting for %s (%s, %s so far)", name, who, time.Since(started).Round(time.Second)))
+			lastNote = now
+		}
+		sleep(ctx, pollEvery)
+	}
+}
+
+func parse(raw []byte) *Holder {
+	var h Holder
+	if len(raw) == 0 || json.Unmarshal(raw, &h) != nil {
+		return nil
+	}
+	return &h
+}
+
+func privateName(file, tag string) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s.%s.%d.%s", file, tag, os.Getpid(), hex.EncodeToString(b))
+}
+
+// create makes the lock atomically: write a private file, hard-link it into place (link fails if the lock
+// exists), so nobody ever reads a half-written lock.
+func create(file string, record []byte) (bool, error) {
+	tmp := privateName(file, "new")
+	if err := os.WriteFile(tmp, record, 0o644); err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(tmp, file); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// removeStale removes the lock only if it is still the file judged stale (same inode and content). Renaming
+// makes it ours alone; if what we renamed isn't what we judged, it is linked back unless someone took the lock.
+func removeStale(file string, ino uint64, raw []byte) bool {
+	aside := privateName(file, "stale")
+	if err := os.Rename(file, aside); err != nil {
+		return false
+	}
+	defer os.Remove(aside)
+	st, err := os.Stat(aside)
+	now, _ := os.ReadFile(aside)
+	if err == nil && inode(st) == ino && string(now) == string(raw) {
+		return true
+	}
+	_ = os.Link(aside, file) // fails if someone took the lock meanwhile; theirs stands
+	return false
+}
+
+func release(file string, me Holder) {
+	raw, _ := os.ReadFile(file)
+	if h := parse(raw); h != nil && h.PID == me.PID && h.RunID == me.RunID {
+		_ = os.Remove(file)
+	}
+}
+
+func inode(st os.FileInfo) uint64 {
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		return uint64(s.Ino)
+	}
+	return 0
+}
+
+func sleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
