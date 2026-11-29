@@ -121,6 +121,7 @@ jobs:
       - run: pnpm test
   build:
     needs: [unit]
+    outputs: [dist/]            # checksummed into the pass record (§6.2)
     steps:
       - run: pnpm build
   e2e:
@@ -351,10 +352,18 @@ Under `<git-common-dir>/idem/` (shared by worktrees, never committed), each writ
   "idem": "0.1.0",
   "startedAt": "2026-12-02T18:04:11Z",
   "durationMs": 93120,
-  "jobs": [{ "name": "build", "ms": 9400 }],
+  "jobs": [{ "name": "build", "ms": 9400, "outputs": { "dist/": "sha256:51e2…" } }],
   "reusedFrom": "77de01c…"
 }
 ```
+
+**Output checksums.** A job may list `outputs:` paths (`build: outputs: [dist/]`). After the job, idem hashes each
+path inside the container: SHA-256 over the sorted relative file paths, each file's mode bits and bytes (symlinks
+by target; timestamps and owners ignored). The hashes go in the pass record, the run view (`✓ build 9.4s
+dist/ sha256:51e2…`) and `idem status`, and `idem status --compare <record file>` diffs two records, e.g. from an
+arm64 and an amd64 machine. They are **reported, not enforced**: idem can't make a build deterministic (D-11), and a
+mismatch is information about the build (embedded paths, timestamps, platform-specific bundling), not a failure.
+`init` adds `outputs` to the build job.
 
 ### 6.3 Reuse
 
@@ -590,11 +599,8 @@ record; the job no longer needs to restore `pnpm-workspace.yaml` because the wor
    against it; replaces `tiers.ts` in the three repos.
 2. **Local web UI** — near-term (D-13): `idem ui` on localhost, run history across repos, logs, artifacts, re-run.
    Adds the cross-repo index it needs.
-3. **Output checksums:** `outputs:` paths hashed into the pass record so two machines can compare build outputs
-   (the "same checksums" check, D-11). Deferred from v0: no repo needs it to replace local-ci, and it is only
-   informative.
-4. Scale with the machine: measured parallelism and resource limits.
-5. More built-ins (`uses: idem/…`) only when a repo needs one.
+3. Scale with the machine: measured parallelism and resource limits.
+4. More built-ins (`uses: idem/…`) only when a repo needs one.
 
 ## 13. Open questions
 
@@ -639,7 +645,7 @@ Revisions 2–4 addressed every finding below; items marked *declined* were not 
 | Review pass 1 | Dirty tree silently ignored | §4.3 warning line |
 | Review pass 1 | 10 min cap equals agents' timeout; pull time | §3 9 min, §4.2 |
 | Review pass 1 | Mutable `@v0`, permissions, private GHCR, hook guarantees, 90 s wait | §7.3, §2, §5 doctor |
-| Review pass 1 | Over-engineering | `outputs` hashing and the global index moved to §12; verify's registry check removed; `init` drafting from `ci.yml` kept (D-15) |
+| Review pass 1 | Over-engineering | the global index moved to §12 (`outputs` hashing too, then restored to v0 at the owner's request: it is the "same checksums" requirement); verify's registry check removed; `init` drafting from `ci.yml` kept (D-15) |
 | Review pass 2 | Pin not tied to the tree's image inputs; PR could pass on the old image | §4.2 inputs check, §3 `inputs-hash`, §8 flow, `idem image inputs` |
 | Review pass 2 | Two bumps, Dependabot, forks | §8 owner flow, `workflow_dispatch` |
 | Review pass 2 | Migration broke T2 (context, lock); "delete T1" overstated | §11 step 4, Goal 6, `idem lock` |
