@@ -115,7 +115,8 @@ func (s Store) Ticket(ctx context.Context, who lock.Holder) (*Ticket, error) {
 
 func (s Store) lock(ctx context.Context, who lock.Holder, note func(string)) (func(), error) {
 	me := lock.Holder{PID: os.Getpid(), RunID: who.RunID, Repo: who.Repo, Sha: who.Sha}
-	return lock.Acquire(ctx, s.Dir, "admit", me, s.alive, note)
+	// The admit lock guards scheduler files only: its holder is alive while its process is, whatever its containers do.
+	return lock.Acquire(ctx, s.Dir, "admit", me, func(h lock.Holder) bool { return pidAlive(h.PID) }, note)
 }
 
 type ticketEntry struct {
@@ -385,6 +386,9 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decid
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		sm, _ = s.Sample(sctx)
 		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, "", err // a sample that ended after the queue deadline must not admit
+		}
 	}
 	leases := s.Leases()
 	if ok, why := decide(sm, leases); !ok {

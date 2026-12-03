@@ -41,7 +41,7 @@ Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `i
 
 Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
 the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default it only **observes**: it never
-delays or limits a run. `scheduler: enforce` makes jobs wait for room (at most 85% of each pool), limits each container
+delays or limits a run. `scheduler: enforce` makes jobs wait for room (by default no more than 85% of each pool; one oversized job may run alone), limits each container
 to its weight, refuses a run that waits past `limits.queue` with exit 3, and retries a memory kill once.
 
 ```sh

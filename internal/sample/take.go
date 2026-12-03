@@ -190,7 +190,7 @@ func (o Options) takeLinux(ctx context.Context, s *sched.Sample) error {
 	s.MemPressure = 1
 	if vm, err := o.read("/proc/vmstat"); err == nil {
 		if n, err := ParseVMStat(vm); err == nil {
-			s.SwapOutBytesPerSec = o.swapRate(n, 4096)
+			s.SwapOutBytesPerSec = o.swapRate(n, int64(os.Getpagesize()))
 		}
 	}
 	return nil
@@ -269,10 +269,12 @@ func ContainerStats(ctx context.Context) ([]RunStat, error) { return Options{}.C
 type swapState struct {
 	At       time.Time `json:"at"`
 	SwapOuts int64     `json:"swapouts"`
+	Rate     float64   `json:"rate"` // bytes/s measured when this baseline was taken
 }
 
 // swapRate is the swap-out rate since the previous reading kept in StateFile, and records this one. 0 when there
-// is no previous reading, the counter went backwards (a reboot), or the readings are under a second apart.
+// is no previous reading or the counter went backwards (a reboot). Readings under a second apart return the last
+// measured rate rather than 0: a zero would read as "no swap pressure" to admission.
 func (o Options) swapRate(swapouts, pageSize int64) float64 {
 	if o.StateFile == "" || pageSize <= 0 {
 		return 0
@@ -283,15 +285,34 @@ func (o Options) swapRate(swapouts, pageSize int64) float64 {
 		_ = json.Unmarshal([]byte(raw), &prev)
 	}
 	dt := now.Sub(prev.At).Seconds()
-	// The baseline only advances once a second has passed, so interleaved readers never see a zero-length interval.
-	if prev.At.IsZero() || dt >= 1 || swapouts < prev.SwapOuts {
-		if err := os.MkdirAll(filepath.Dir(o.StateFile), 0o755); err == nil {
-			raw, _ := json.Marshal(swapState{At: now, SwapOuts: swapouts})
-			_ = os.WriteFile(o.StateFile, raw, 0o644)
-		}
-	}
-	if prev.At.IsZero() || dt < 1 || swapouts < prev.SwapOuts {
+	if prev.At.IsZero() || swapouts < prev.SwapOuts {
+		o.saveSwap(swapState{At: now, SwapOuts: swapouts})
 		return 0
 	}
-	return float64(swapouts-prev.SwapOuts) * float64(pageSize) / dt
+	// The baseline only advances once a second has passed, so interleaved readers never see a zero-length interval.
+	if dt < 1 {
+		return prev.Rate
+	}
+	rate := float64(swapouts-prev.SwapOuts) * float64(pageSize) / dt
+	o.saveSwap(swapState{At: now, SwapOuts: swapouts, Rate: rate})
+	return rate
+}
+
+// saveSwap replaces StateFile whole: a concurrent reader sees the old file or the new one, never a torn one.
+func (o Options) saveSwap(st swapState) {
+	dir := filepath.Dir(o.StateFile)
+	if os.MkdirAll(dir, 0o755) != nil {
+		return
+	}
+	raw, _ := json.Marshal(st)
+	tmp, err := os.CreateTemp(dir, ".samples-*")
+	if err != nil {
+		return
+	}
+	_ = tmp.Chmod(0o644)
+	_, werr := tmp.Write(raw)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil || os.Rename(tmp.Name(), o.StateFile) != nil {
+		_ = os.Remove(tmp.Name())
+	}
 }

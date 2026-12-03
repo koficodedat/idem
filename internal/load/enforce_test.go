@@ -83,14 +83,14 @@ func TestBoostRaisesMemoryOnly(t *testing.T) {
 	m := newMon(t, nil, nil)
 	j := &config.Job{Name: "a", Weight: &config.Weight{CPU: 2, Mem: 4 * gib}}
 	m.Boost("a", 1.5)
-	if w := m.weightFor(j); w.CPU != 2 || w.Mem != 6*gib {
+	if w, _ := m.weightFor(j); w.CPU != 2 || w.Mem != 6*gib {
 		t.Errorf("%+v", w)
 	}
 	m.Boost("a", 1.5)
-	if w := m.weightFor(j); w.Mem != int64(float64(4*gib)*2.25) {
+	if w, _ := m.weightFor(j); w.Mem != int64(float64(4*gib)*2.25) {
 		t.Errorf("%+v", w)
 	}
-	if w := m.weightFor(&config.Job{Name: "other", Weight: j.Weight}); w.Mem != 4*gib {
+	if w, _ := m.weightFor(&config.Job{Name: "other", Weight: j.Weight}); w.Mem != 4*gib {
 		t.Errorf("boost leaked to another job: %+v", w)
 	}
 }
@@ -172,7 +172,62 @@ func TestLearnedWeightHasAFloor(t *testing.T) {
 	m := newMon(t, nil, nil)
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "tiny", PeakCPU: 0.001, PeakMem: 1 << 20, At: time.Now().Add(-time.Hour)}, time.Now())
 	m.Now = nil
-	if w := m.weightFor(job("tiny")); w.CPU < 0.5 || w.Mem < 512<<20 {
+	if w, _ := m.weightFor(job("tiny")); w.CPU < 0.5 || w.Mem < 512<<20 {
 		t.Errorf("%+v", w)
+	}
+}
+
+func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return idle(), nil }
+	m := newMon(t, take, nil) // not warm: the poll has cached nothing
+	m.Mode = userconfig.Enforce
+	m.Now = nil
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	slot, err := m.Enter(context.Background(), &config.Job{Name: "b", Weight: &config.Weight{CPU: 40, Mem: 16 * gib}}, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	defer slot.Done(JobEnd{OK: true})
+	m.mu.Lock()
+	m.last, m.haveLast = sched.Sample{}, false
+	m.mu.Unlock()
+	if cpus, mem := m.Limits("b"); cpus != 12 || mem != 17*gib {
+		t.Errorf("limits %v %d, want the VM's 12 cores and 17 GiB", cpus, mem)
+	}
+}
+
+func TestLockWaitIsBoundedByTheQueueInEnforceOnly(t *testing.T) {
+	m := newMon(t, nil, nil)
+	ctx, cancel := m.BoundLockWait(context.Background())
+	if _, ok := ctx.Deadline(); ok {
+		t.Error("observe must not bound the lock wait")
+	}
+	cancel()
+	m.Mode = userconfig.Enforce
+	m.Queue = 50 * time.Millisecond
+	ctx, cancel = m.BoundLockWait(context.Background())
+	defer cancel()
+	<-ctx.Done()
+	err := m.LockWaitErr(context.Background(), ctx, ctx.Err(), time.Now(), "held by x")
+	var busy *BusyError
+	if !errors.As(err, &busy) || !IsRefusal(err) {
+		t.Fatalf("a lock wait that outlasts the queue is a refusal, got %v", err)
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	bound, bcancel := m.BoundLockWait(cctx)
+	defer bcancel()
+	ccancel()
+	<-bound.Done()
+	if err := m.LockWaitErr(cctx, bound, bound.Err(), time.Now(), ""); IsRefusal(err) {
+		t.Errorf("a cancelled run is not a busy machine: %v", err)
+	}
+}
+
+func TestDefaultGuessStaysAGuessEvenIfHistoryAppearsMidEnter(t *testing.T) {
+	m := newMon(t, nil, nil)
+	j := &config.Job{Name: "fresh"}
+	w, basis := m.weightFor(j)
+	if basis || w != DefaultWeight {
+		t.Fatalf("no history: %+v %v", w, basis)
 	}
 }

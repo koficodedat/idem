@@ -86,8 +86,10 @@ type Slot struct {
 
 	guessed bool
 	entry   metrics.Line // the machine at admission
-	filled  bool         // entry's machine figures are set
+	filled  bool         // entry's machine figures are set (guarded by mu)
+	vmCap   sched.Pool   // the Docker VM's size as admission saw it; container limits never exceed it
 
+	fillMu   sync.Mutex // held for a whole fill, so Done can wait for one in progress
 	mu       sync.Mutex
 	peak     sched.Pool
 	sawBusy  bool
@@ -107,20 +109,20 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	if !m.Enabled() {
 		return nil, nil
 	}
-	weight := m.weightFor(job)
+	weight, basis := m.weightFor(job)
 	place := sched.InVM
 	if native {
 		place = sched.OnHost
 	}
 	s := &Slot{m: m, job: job.Name, native: native, weight: weight}
-	s.guessed = !m.hasBasis(job) // a default guess is admitted for, never enforced as a container cap
+	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
 		Mode: string(m.Mode), WeightCPU: weight.CPU, WeightMem: weight.Mem}
 	var h *sched.Handle
 	var err error
 	if m.Enforcing() {
 		var queued time.Duration
-		h, queued, err = m.admit(ctx, job.Name, place, weight, wait)
+		h, queued, s.vmCap, err = m.admit(ctx, job.Name, place, weight, wait)
 		if err != nil {
 			var busy *BusyError
 			if errors.As(err, &busy) {
@@ -158,12 +160,13 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 // fill records the machine as the job found it. The first sample taken after Enter does this when none was
 // cached yet. Own lease is left out of the lease count and of "other".
 func (s *Slot) fill(sm sched.Sample) {
+	s.fillMu.Lock()
+	defer s.fillMu.Unlock()
 	s.mu.Lock()
 	if s.filled || s.finished {
 		s.mu.Unlock()
 		return
 	}
-	s.filled = true
 	e := s.entry // base fields never change; the machine figures are written back under the lock below
 	s.mu.Unlock()
 	var own string
@@ -193,7 +196,7 @@ func (s *Slot) fill(sm sched.Sample) {
 		e.WouldDelay = why
 	}
 	s.mu.Lock()
-	s.entry = e
+	s.entry, s.filled = e, true // published together
 	s.mu.Unlock()
 }
 
@@ -208,12 +211,13 @@ func (s *Slot) noteBusy(cpu, mem float64) {
 	}
 }
 
-func (m *Monitor) weightFor(job *config.Job) sched.Pool {
+func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 	var w sched.Pool
+	basis := true // declared, or learned from at least one measured run
 	if job.Weight != nil {
 		w = sched.Pool{CPU: job.Weight.CPU, Mem: job.Weight.Mem}
 	} else {
-		w = m.learnedWeight(job)
+		w, basis = m.learnedWeight(job)
 	}
 	m.mu.Lock()
 	f := m.boost[job.Name]
@@ -221,10 +225,10 @@ func (m *Monitor) weightFor(job *config.Job) sched.Pool {
 	if f > 1 {
 		w.Mem = int64(float64(w.Mem) * f)
 	}
-	return w
+	return w, basis
 }
 
-func (m *Monitor) learnedWeight(job *config.Job) sched.Pool {
+func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
 	var hist []sched.Pool
 	for _, l := range lines {
@@ -239,25 +243,11 @@ func (m *Monitor) learnedWeight(job *config.Job) sched.Pool {
 	if w.Mem < minWeight.Mem {
 		w.Mem = minWeight.Mem
 	}
-	return w
+	return w, len(hist) > 0
 }
 
 // minWeight keeps a learned weight (and so a container limit) from becoming something Docker rejects.
 var minWeight = sched.Pool{CPU: 0.5, Mem: 512 << 20}
-
-// hasBasis reports whether a job's weight is declared or learned, rather than the default guess.
-func (m *Monitor) hasBasis(job *config.Job) bool {
-	if job.Weight != nil {
-		return true
-	}
-	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
-	for _, l := range lines {
-		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && (l.PeakCPU > 0 || l.PeakMem > 0) {
-			return true
-		}
-	}
-	return false
-}
 
 // Start begins sampling (idempotent). Call it when the run begins so the first job finds a warm reading.
 func (m *Monitor) Start() {
@@ -364,6 +354,10 @@ func (s *Slot) Done(e JobEnd) {
 		return
 	}
 	s.finished = true
+	s.mu.Unlock()
+	s.fillMu.Lock()   // a fill that began before finished was set completes first
+	s.fillMu.Unlock() //nolint:staticcheck // barrier only
+	s.mu.Lock()
 	peak, busy := s.peak, s.sawBusy
 	l := s.entry
 	s.mu.Unlock()

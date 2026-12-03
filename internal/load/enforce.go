@@ -88,18 +88,22 @@ func (m *Monitor) queueLimit() time.Duration {
 }
 
 // admit waits for room for a job, up to the queue limit. wait receives why the job is waiting.
-func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, weight sched.Pool, wait func(string)) (*sched.Handle, time.Duration, error) {
+func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, weight sched.Pool, wait func(string)) (*sched.Handle, time.Duration, sched.Pool, error) {
 	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job}
 	started := m.now()
 	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
 	defer cancel()
 	tk, err := m.Store.Ticket(qctx, who)
 	if err != nil {
-		return nil, 0, m.busyOrErr(ctx, qctx, err, started, "")
+		return nil, 0, sched.Pool{}, m.busyOrErr(ctx, qctx, err, started, "")
 	}
 	var last string
+	var vm sched.Pool
 	decide := func(sm sched.Sample, leases []sched.Lease) (bool, string) {
 		ok, why := sched.Decide(sm, leases, weight, place, m.ceiling()*100, m.now())
+		if ok {
+			vm = sm.VMCap
+		}
 		return ok, why
 	}
 	h, err := m.Store.AdmitAs(qctx, tk, place, weight, decide, func(why string) {
@@ -109,9 +113,27 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, weig
 		}
 	})
 	if err != nil {
-		return nil, 0, m.busyOrErr(ctx, qctx, err, started, last)
+		return nil, 0, sched.Pool{}, m.busyOrErr(ctx, qctx, err, started, last)
 	}
-	return h, m.now().Sub(started), nil
+	return h, m.now().Sub(started), vm, nil
+}
+
+// BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. Observe and off
+// leave it unbounded, as before.
+func (m *Monitor) BoundLockWait(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !m.Enforcing() {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, m.queueLimit())
+}
+
+// LockWaitErr turns a lock wait that ran out of its bound (not the run being cancelled) into the same *BusyError
+// a queue timeout gives, so the run is refused with exit 3. Any other error comes back unchanged.
+func (m *Monitor) LockWaitErr(ctx, bound context.Context, err error, started time.Time, why string) error {
+	if m.Enforcing() {
+		return m.busyOrErr(ctx, bound, err, started, why)
+	}
+	return err
 }
 
 // busyOrErr turns "the queue limit ran out" into a BusyError and leaves every other error alone (a cancelled run
@@ -169,16 +191,15 @@ func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
 	}
 	m.mu.Lock()
 	s := m.slots[job]
-	last := m.last
 	m.mu.Unlock()
 	if s == nil || s.guessed {
 		return 0, 0
 	}
 	cpus, mem = s.weight.CPU, s.weight.Mem+s.weight.Mem/4
-	if c := last.VMCap.CPU; c > 0 && cpus > c {
+	if c := s.vmCap.CPU; c > 0 && cpus > c {
 		cpus = c
 	}
-	if c := last.VMCap.Mem; c > 0 && mem > c {
+	if c := s.vmCap.Mem; c > 0 && mem > c {
 		mem = c
 	}
 	if mem < minContainerMem {

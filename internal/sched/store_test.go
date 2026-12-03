@@ -445,3 +445,37 @@ func TestQueuedMessageNamesWhoIsAheadAndThePosition(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestAdmitLockOfACrashedAdmitterIsReclaimedEvenWithContainersUp(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Alive = func(h lock.Holder) bool { return h.RunID == "crashed" || h.RunID == "r1" } // the crashed run's containers still run
+	if _, err := lock.Acquire(context.Background(), s.Dir, "admit", lock.Holder{PID: 1 << 30, RunID: "crashed"}, s.Alive, nil); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := s.Ticket(ctxT(t, 5*time.Second), lock.Holder{PID: os.Getpid(), RunID: "r1"})
+	if err != nil {
+		t.Fatalf("the admit lock guards scheduler files only; a dead process must not hold it: %v", err)
+	}
+	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{CPU: 1}, atMost(1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+}
+
+func TestSampleFinishedAfterTheDeadlineDoesNotAdmit(t *testing.T) {
+	s := fastStore(t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Sample = func(context.Context) (Sample, error) { cancel(); return Sample{}, nil }
+	tk, err := s.Ticket(ctx, lock.Holder{PID: os.Getpid(), RunID: "r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, err := s.Admit(ctx, tk, Pool{CPU: 1}, atMost(1), nil); err == nil {
+		h.Release()
+		t.Fatal("admitted after the queue deadline")
+	}
+	if n := len(s.Leases()); n != 0 {
+		t.Errorf("%d leases", n)
+	}
+}
