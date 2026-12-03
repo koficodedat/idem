@@ -22,6 +22,7 @@ import (
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/plan"
 	"github.com/koficodedat/idem/internal/record"
@@ -167,8 +168,16 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	}
 	a.View.Header(header)
 	logDir := a.Store.LogsDir(o.Sha, runID)
+	mon := a.Monitor(runID)
+	mon.Sha = o.Sha
+	if c.Limits.Queue > 0 {
+		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
+	}
+	mon.Start() // a first reading is ready by the time the first job starts
+	defer mon.Stop()
 	res, runErr := runner.Run(ctx, runner.Options{
-		Repo: a.Repo, Config: c, Sha: o.Sha, Tree: tree, Mode: mode, Only: o.Only, Native: o.Native, Keep: o.Keep,
+		Monitor: mon,
+		Repo:    a.Repo, Config: c, Sha: o.Sha, Tree: tree, Mode: mode, Only: o.Only, Native: o.Native, Keep: o.Keep,
 		Parallel: o.Parallel, Docker: a.Docker, View: a.View, RunID: runID, LockDir: a.LockDir, LogDir: logDir,
 		Alive: holderAlive(a.Docker), Platform: platform, CAFile: os.Getenv("IDEM_CA"),
 		Builtins: map[string]runner.Builtin{"idem/secrets": a.secretsBuiltin(o.Sha, o.Ranges, runID)},
@@ -177,19 +186,38 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		return nil, runErr
 	}
 	out.Result = res
+	if load.IsRefusal(runErr) {
+		// The machine, not the code, ended this run: nothing is recorded or posted (design §4.8.5), so a later
+		// pass or another machine's status stands. Only the measurement log hears of it.
+		var resErr *load.ResourceError
+		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+		return out, runErr
+	}
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
 		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder)}
 	if o.Native {
 		rec.Mode = record.ModeNative
 	}
 	for _, j := range res.Jobs {
-		rec.Jobs = append(rec.Jobs, jobRec(j))
+		rec.Jobs = append(rec.Jobs, withPeak(jobRec(j), mon))
 	}
 	for _, j := range res.Live {
-		rec.Live = append(rec.Live, jobRec(j))
+		rec.Live = append(rec.Live, withPeak(jobRec(j), mon))
 	}
 	if runner.IsPrecondition(runErr) {
 		return out, runErr // nothing ran: no record, nothing to post
+	}
+	if mon.Enabled() {
+		passed, resource := 0, false
+		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
+			if j.OK {
+				passed++
+			}
+			resource = resource || j.Resource
+		}
+		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
+			Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+		rec.HostBusy = mon.HostBusy()
 	}
 	if !o.Native {
 		rec.Tree, rec.Platform, rec.Digest, rec.Idem = tree, res.Platform, res.Digest, a.Version
@@ -222,6 +250,14 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	}
 	_ = a.Store.Prune(a.Now(), c.Retention)
 	return out, runErr
+}
+
+// withPeak adds what the job's containers peaked at. Only run records carry it: a pass record is the
+// reproducible part of a run (design §6.2).
+func withPeak(j record.JobRec, mon *load.Monitor) record.JobRec {
+	p := mon.Peak(j.Name)
+	j.PeakCPU, j.PeakMem = p.CPU, p.Mem
+	return j
 }
 
 func jobRec(j runner.JobResult) record.JobRec {

@@ -37,6 +37,22 @@ git push         # from now on every push runs the gates first
 
 Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`.
 
+### The machine scheduler
+
+Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
+the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default it only **observes**: it never
+delays or limits a run. `scheduler: enforce` makes jobs wait for room (at most 85% of each pool), limits each container
+to its weight, refuses a run that waits past `limits.queue` with exit 3, and retries a memory kill once.
+
+```sh
+idem load             # capacity, what idem and everything else is using, who is running, the queue
+idem report --since 7d  # per repo and job: durations, peaks, overlap, how often load got in the way
+```
+
+`~/.config/idem/config.yml` (all optional): `scheduler: off|observe|enforce` (default `observe`), `ceiling: 85`, `queue: 15m`.
+A job can declare its size with `weight: {cpu: 4, mem: 4g}` in `.idem.yml`; `idem lock <name> --cpu 4 --mem 4g -- cmd`
+does the same for a host command. Design §4.8.
+
 ## Docs
 
 - [Design](docs/design.md): how it works and why, including what the trust model does and doesn't give.

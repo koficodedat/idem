@@ -81,3 +81,22 @@ func TestHostIDStableWithoutHostname(t *testing.T) {
 		t.Errorf("host id %q contains the hostname", a)
 	}
 }
+
+func TestRunArgsResourceLimits(t *testing.T) {
+	base := RunSpec{Name: "n", Image: "i@sha256:aa", Script: "x", NetHolder: "h"}
+	if joined := strings.Join(RunArgs(base), " "); strings.Contains(joined, "--cpus") || strings.Contains(joined, "--memory") {
+		t.Errorf("no limits requested, none expected: %s", joined)
+	}
+	s := base
+	s.CPUs, s.MemoryBytes = 2.5, 6<<30
+	joined := strings.Join(RunArgs(s), " ")
+	for _, want := range []string{"--cpus 2.5", "--memory 6442450944b"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in %s", want, joined)
+		}
+	}
+	// The limits come before the image so docker reads them as options.
+	if strings.Index(joined, "--memory") > strings.Index(joined, "i@sha256:aa") {
+		t.Errorf("limits after the image: %s", joined)
+	}
+}

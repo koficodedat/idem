@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/imageinputs"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/plan"
 	"github.com/koficodedat/idem/internal/ui"
@@ -76,7 +78,20 @@ type Options struct {
 	// CAFile is a private CA certificate on this machine (from the host's IDEM_CA), mounted read-only into jobs.
 	// It is a machine setting, never read from the committed config: a PR must not choose host files to mount.
 	CAFile string
+	// Monitor is the machine scheduler's view of this run (design §4.8); nil, or mode off, means none.
+	Monitor *load.Monitor
+
+	startClock func()      // starts the limits.run clock (at the first admission in enforce mode)
+	abort      func(error) // ends the run with a cause
 }
+
+// ErrRunDeadline is what errors.Is matches when limits.run ended the run.
+var ErrRunDeadline = errors.New("run deadline")
+
+type runDeadline struct{ limit time.Duration }
+
+func (e runDeadline) Error() string        { return fmt.Sprintf("run exceeded %s", e.limit) }
+func (e runDeadline) Is(target error) bool { return target == ErrRunDeadline }
 
 // JobResult is one job's outcome.
 type JobResult struct {
@@ -88,6 +103,10 @@ type JobResult struct {
 	Reason   string
 	Outputs  map[string]string
 	LogPath  string
+	// Resource says the job's container was killed for memory. Fatal ends the whole run: the machine stayed busy
+	// past limits.queue (*load.BusyError), or a memory kill repeated (*load.ResourceError).
+	Resource bool
+	Fatal    error
 }
 
 // Result is a run's outcome.
@@ -142,8 +161,31 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 			return res, &PreconditionError{err}
 		}
 	}
-	runCtx, cancel := context.WithTimeout(ctx, o.Config.Limits.Run)
-	defer cancel()
+	// limits.run counts from the first admission when jobs wait for room (enforce), from here otherwise: time spent
+	// queued for the machine is never part of it (design §4.8.3).
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	var clockOnce sync.Once
+	var clock *time.Timer
+	var clockMu sync.Mutex
+	o.startClock = func() {
+		clockOnce.Do(func() {
+			clockMu.Lock()
+			clock = time.AfterFunc(o.Config.Limits.Run, func() { cancelRun(runDeadline{o.Config.Limits.Run}) })
+			clockMu.Unlock()
+		})
+	}
+	defer func() {
+		clockMu.Lock()
+		if clock != nil {
+			clock.Stop()
+		}
+		clockMu.Unlock()
+	}()
+	o.abort = cancelRun
+	if !o.Monitor.Enforcing() {
+		o.startClock()
+	}
 
 	var ex executor
 	if o.Native {
@@ -216,8 +258,11 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	}
 	if err := runCtx.Err(); err != nil {
 		res.OK = false
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return res, fmt.Errorf("run exceeded %s", o.Config.Limits.Run)
+		if ctx.Err() == nil {
+			// Not the caller's cancel: limits.run, or a fatal job (machine busy, repeated memory kill).
+			if cause := context.Cause(runCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+				return res, cause
+			}
 		}
 		return res, err
 	}
@@ -243,45 +288,94 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		defer release()
 	}
-	o.View.Started(job.Name)
-	start := time.Now()
 	timeout := job.Timeout
 	if timeout == 0 {
 		timeout = o.Config.Limits.Job
 	}
-	jctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	for i, step := range job.Steps {
-		fmt.Fprintf(logf, "$ %s\n", stepText(step))
-		code, err := ex.step(jctx, job, i, step, logf)
-		switch {
-		case jctx.Err() != nil && ctx.Err() == nil:
-			r.Reason = fmt.Sprintf("timed out after %s", timeout)
-		case ctx.Err() != nil:
-			r.Reason = "run stopped: " + context.Cause(ctx).Error()
-		case err != nil:
-			r.Reason = err.Error()
-		case code != 0:
-			r.Reason = fmt.Sprintf("exit code %d", code)
+	start := time.Now()
+	started := false
+	for attempt := 0; ; attempt++ {
+		// Observe and off never wait here. Enforce waits for room, and gives up with a *load.BusyError after
+		// limits.queue: the run is refused, not failed.
+		slot, err := o.Monitor.Enter(ctx, job, o.Native, func(why string) { o.View.Waiting(job.Name, why) })
+		if err != nil {
+			var busy *load.BusyError
+			if errors.As(err, &busy) {
+				r.Reason, r.Fatal = busy.Error(), busy
+				if o.abort != nil {
+					o.abort(busy)
+				}
+			} else {
+				r.Reason = "run stopped: " + err.Error()
+			}
+			r.Duration = time.Since(start)
+			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
+			o.View.Done(viewJob(r, nil))
+			return r
 		}
+		if o.startClock != nil {
+			o.startClock()
+		}
+		if !started {
+			o.View.Started(job.Name)
+			started = true
+		}
+		r.OK, r.Reason, r.Resource, r.Outputs = false, "", false, nil
+		limitCPU, limitMem := o.Monitor.Limits(job.Name)
+		jctx, cancel := context.WithTimeout(ctx, timeout)
+		for i, step := range job.Steps {
+			fmt.Fprintf(logf, "$ %s\n", stepText(step))
+			code, err := ex.step(jctx, job, attempt*1000+i, step, logf)
+			var oom *oomError
+			switch {
+			case jctx.Err() != nil && ctx.Err() == nil:
+				r.Reason = fmt.Sprintf("timed out after %s", timeout)
+			case ctx.Err() != nil:
+				r.Reason = "run stopped: " + context.Cause(ctx).Error()
+			case errors.As(err, &oom):
+				r.Reason, r.Resource = oom.Error(), true
+			case err != nil:
+				r.Reason = err.Error()
+			case code != 0:
+				r.Reason = fmt.Sprintf("exit code %d", code)
+			}
+			if r.Reason != "" {
+				break
+			}
+		}
+		cancel()
+		if r.Reason == "" {
+			r.OK = true
+		}
+		r.Duration = time.Since(start)
 		if r.Reason != "" {
+			fmt.Fprintf(logf, "\n[idem] %s\n", r.Reason)
+		}
+		if outs, err := ex.finish(ctx, job, r.OK); err != nil {
+			fmt.Fprintf(logf, "[idem] after the job: %v\n", err)
+			if r.OK {
+				r.OK, r.Reason = false, err.Error()
+			}
+		} else {
+			r.Outputs = outs
+		}
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource})
+		if !r.Resource || !o.Monitor.Enforcing() {
 			break
 		}
-	}
-	if r.Reason == "" {
-		r.OK = true
-	}
-	r.Duration = time.Since(start)
-	if r.Reason != "" {
-		fmt.Fprintf(logf, "\n[idem] %s\n", r.Reason)
-	}
-	if outs, err := ex.finish(ctx, job, r.OK); err != nil {
-		fmt.Fprintf(logf, "[idem] after the job: %v\n", err)
-		if r.OK {
-			r.OK, r.Reason = false, err.Error()
+		if attempt == 0 {
+			// Killed for memory: once more, admitted for 1.5 times the memory (design §4.8.6).
+			o.Monitor.Boost(job.Name, 1.5)
+			fmt.Fprintf(logf, "[idem] retrying once with 1.5 times the memory weight\n")
+			continue
 		}
-	} else {
-		r.Outputs = outs
+		p := o.Monitor.Peak(job.Name)
+		r.Fatal = &load.ResourceError{Job: job.Name, PeakMem: p.Mem, PeakCPU: p.CPU, LimitMem: limitMem, Attempts: attempt + 1, Exhausted: "memory"}
+		_ = limitCPU
+		if o.abort != nil {
+			o.abort(r.Fatal)
+		}
+		break
 	}
 	logf.Sync()
 	o.View.Done(viewJob(r, tail(r.LogPath, 40)))
@@ -351,6 +445,34 @@ func jobEnv(c *config.Config, job *config.Job, s config.Step, tree string) map[s
 	return env
 }
 
+// oomError is a container the kernel killed for memory.
+type oomError struct{ limit int64 }
+
+func (e *oomError) Error() string {
+	if e.limit > 0 {
+		return fmt.Sprintf("killed: out of memory (limit %.1f GiB)", float64(e.limit)/(1<<30))
+	}
+	return "killed: out of memory"
+}
+
+// idemCPUs is the whole number of cores a job was admitted for, exposed to its steps as IDEM_CPUS so a test runner's
+// worker count follows the weight (design §4.8.4). Empty unless the scheduler enforces: observe changes nothing a
+// job can see.
+func idemCPUs(m *load.Monitor, job string) string {
+	if !m.Enforcing() {
+		return ""
+	}
+	w := m.Weight(job).CPU
+	if w <= 0 {
+		return ""
+	}
+	n := int(w)
+	if n < 1 {
+		n = 1
+	}
+	return strconv.Itoa(n)
+}
+
 // ---- native mode -------------------------------------------------------------------------------------------
 
 type nativeExec struct{ o Options }
@@ -381,6 +503,9 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 	}
 	for k, v := range jobEnv(n.o.Config, job, s, n.o.Tree) {
 		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	if c := idemCPUs(n.o.Monitor, job.Name); c != "" {
+		cmd.Env = append(cmd.Env, "IDEM_CPUS="+c)
 	}
 	err := cmd.Run()
 	if cmd.Process != nil {
@@ -555,11 +680,19 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 		spec.Env["NODE_EXTRA_CA_CERTS"] = "/etc/idem/ca.pem"
 		spec.Env["SSL_CERT_FILE"] = "/etc/idem/ca.pem"
 	}
+	spec.CPUs, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
+	if n := idemCPUs(c.o.Monitor, job.Name); n != "" {
+		spec.Env["IDEM_CPUS"] = n
+	}
 	c.track(spec.Name)
 	c.mu.Lock()
 	c.lastRan[job.Name] = spec.Name
 	c.mu.Unlock()
-	return c.o.Docker.Run(ctx, spec, log)
+	code, err := c.o.Docker.Run(ctx, spec, log)
+	if err == nil && code == 137 && c.o.Docker.OOMKilled(ctx, spec.Name) {
+		return code, &oomError{limit: spec.MemoryBytes}
+	}
+	return code, err
 }
 
 func (c *containerExec) finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error) {

@@ -15,8 +15,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/docker"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/version"
 )
 
 // LockDir is the machine-wide lock directory: $XDG_STATE_HOME/idem/locks, else ~/.local/state/idem/locks.
@@ -62,7 +66,9 @@ func NewRunID() string {
 }
 
 func newLock() *cobra.Command {
-	return &cobra.Command{
+	var cpu float64
+	var mem string
+	c := &cobra.Command{
 		Use:   "lock <name> -- <command> [args...]",
 		Short: "Run a host command under an exclusive lock shared with idem jobs",
 		Long: "Runs the command while holding the machine-wide lock <name>, the same lock a job with\n" +
@@ -82,6 +88,24 @@ func newLock() *cobra.Command {
 			child.Stdin, child.Stdout, child.Stderr = os.Stdin, cmd.OutOrStdout(), cmd.ErrOrStderr()
 			child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd)}
+			job := &config.Job{Name: name}
+			if cmd.Flags().Changed("cpu") || cmd.Flags().Changed("mem") {
+				w := &config.Weight{CPU: load.DefaultWeight.CPU, Mem: load.DefaultWeight.Mem}
+				if cmd.Flags().Changed("cpu") {
+					if !(cpu >= config.MinWeightCPU && cpu <= config.MaxWeightCPU) {
+						return &ExitError{Code: ExitUsage, Err: fmt.Errorf("--cpu %v is not between %v and %v", cpu, config.MinWeightCPU, float64(config.MaxWeightCPU))}
+					}
+					w.CPU = cpu
+				}
+				if cmd.Flags().Changed("mem") {
+					n, err := config.ParseSize(mem)
+					if err != nil {
+						return &ExitError{Code: ExitUsage, Err: fmt.Errorf("--mem %q is not a size like 4g or 512m", mem)}
+					}
+					w.Mem = n
+				}
+				job.Weight = w
+			}
 			release, err := lock.Acquire(ctx, LockDir(), name, me, HolderAlive(&docker.CLI{}), func(s string) {
 				fmt.Fprintln(cmd.ErrOrStderr(), "idem: "+s)
 			})
@@ -89,6 +113,23 @@ func newLock() *cobra.Command {
 				return &ExitError{Code: ExitUsage, Err: fmt.Errorf("lock %s: %w", name, err)}
 			}
 			defer release()
+			// The command is counted on the machine (design §4.8.7). Observe never waits; a scheduler that is off
+			// or whose files cannot be written leaves the command to run as before.
+			mon := app.NewMonitor(app.MonitorSpec{StateDir: filepath.Dir(LockDir()), Repo: me.Repo, RunID: me.RunID, Version: version.Version,
+				Alive: HolderAlive(&docker.CLI{}), Now: time.Now})
+			mon.Sha = ""
+			mon.Start()
+			defer mon.Stop()
+			slot, err := mon.Enter(ctx, job, true, func(why string) { fmt.Fprintln(cmd.ErrOrStderr(), "idem: waiting for the machine: "+why) })
+			if err != nil {
+				var busy *load.BusyError
+				if errors.As(err, &busy) {
+					return &ExitError{Code: ExitRefused, Err: err} // the command did not run
+				}
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			cmdOK := false
+			defer func() { slot.Done(load.JobEnd{OK: cmdOK}) }()
 			if err := child.Start(); err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
@@ -113,6 +154,7 @@ func newLock() *cobra.Command {
 			// The leader has exited; descendants it left (a server, a browser) may still run. The lock is
 			// released (deferred) only once the whole group is gone.
 			lock.ReapGroup(child.Process.Pid, 10*time.Second)
+			cmdOK = werr == nil
 			var ee *exec.ExitError
 			if errors.As(werr, &ee) {
 				return &ExitError{Code: ee.ExitCode()}
@@ -123,4 +165,7 @@ func newLock() *cobra.Command {
 			return nil
 		},
 	}
+	c.Flags().Float64Var(&cpu, "cpu", 0, "cores the command is expected to use, for the machine scheduler (default: learned, else 1)")
+	c.Flags().StringVar(&mem, "mem", "", "memory the command is expected to use, like 4g (default: learned, else 1g)")
+	return c
 }

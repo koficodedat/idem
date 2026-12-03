@@ -1,7 +1,10 @@
 // Package docker drives a Docker-API runtime through the docker CLI (design §4.1).
 package docker
 
-import "sort"
+import (
+	"sort"
+	"strconv"
+)
 
 // NetHolderImage runs the per-run network holder: busybox 1.37, pinned by index digest. It only needs `ip`
 // and `sleep`.
@@ -51,8 +54,11 @@ type RunSpec struct {
 	NetHolder string // when !Network: the run's network holder container (see CLI.StartNetHolder)
 	NetNone   bool   // no network at all (for tools that need no online state, like gitleaks); overrides NetHolder
 	Shm       string
-	Mounts    []Mount
-	Labels    map[string]string
+	// CPUs and MemoryBytes are the container's limits (--cpus, --memory); zero means unlimited (design §4.8.4).
+	CPUs        float64
+	MemoryBytes int64
+	Mounts      []Mount
+	Labels      map[string]string
 }
 
 // RunArgs is the `docker` argv (without the binary) that starts spec. Deterministic: env and labels are sorted.
@@ -68,6 +74,12 @@ func RunArgs(s RunSpec) []string {
 	}
 	if s.Shm != "" {
 		args = append(args, "--shm-size", s.Shm)
+	}
+	if s.CPUs > 0 {
+		args = append(args, "--cpus", strconv.FormatFloat(s.CPUs, 'f', -1, 64))
+	}
+	if s.MemoryBytes > 0 {
+		args = append(args, "--memory", strconv.FormatInt(s.MemoryBytes, 10)+"b")
 	}
 	if s.Workdir != "" {
 		args = append(args, "--workdir", s.Workdir)

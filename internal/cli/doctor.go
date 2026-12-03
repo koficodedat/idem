@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/app"
 	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/userconfig"
 	"github.com/koficodedat/idem/internal/version"
 )
 
@@ -115,6 +117,18 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		}
 	}
 
+	uc, uerr := userconfig.LoadDefault()
+	if uerr != nil {
+		add(false, "user config (~/.config/idem/config.yml)", uerr.Error(), "fix or remove the file; the defaults apply meanwhile")
+		uc = userconfig.Defaults()
+	}
+	var merr error
+	if uc.Scheduler != userconfig.Off {
+		merr = writable(a.MetricsDir())
+	}
+	add(merr == nil, fmt.Sprintf("machine scheduler: %s, ceiling %.0f%% (measurements in %s)", uc.Scheduler, uc.Ceiling, a.MetricsDir()),
+		fmt.Sprint(merr), "make "+a.MetricsDir()+" writable, or set `scheduler: off` in ~/.config/idem/config.yml")
+
 	hooksPath, _ := a.Repo.Run("config", "core.hooksPath")
 	add(hooksPath != "", "git hooks installed (core.hooksPath="+hooksPath+")", "core.hooksPath is not set", "idem hooks install")
 
@@ -131,4 +145,18 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		}
 	}
 	return out
+}
+
+// writable reports whether files can be created in dir (made if missing).
+func writable(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".doctor-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	f.Close()
+	return os.Remove(name)
 }

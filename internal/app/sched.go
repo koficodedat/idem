@@ -1,0 +1,81 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/koficodedat/idem/internal/load"
+	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/sample"
+	"github.com/koficodedat/idem/internal/sched"
+	"github.com/koficodedat/idem/internal/userconfig"
+)
+
+// SchedulerDir and MetricsDir are the machine scheduler's state (design §4.8.1, §4.8.9).
+func (a *App) SchedulerDir() string { return filepath.Join(a.StateDir, "sched") }
+func (a *App) MetricsDir() string   { return filepath.Join(a.StateDir, "metrics") }
+
+// Monitor is this run's scheduler view, built from the user config. A broken user config means the defaults and
+// a note, never a failed run. Mode off returns a monitor that does nothing.
+func (a *App) Monitor(runID string) *load.Monitor {
+	return NewMonitor(MonitorSpec{StateDir: a.StateDir, Repo: filepath.Base(a.Repo.Dir), RunID: runID, Version: a.Version,
+		DockerBin: a.Docker.Bin, Alive: holderAlive(a.Docker), Now: a.Now, Note: a.View.Note})
+}
+
+// MonitorSpec is what NewMonitor needs; `idem lock` has no App, so the pieces are explicit.
+type MonitorSpec struct {
+	StateDir, Repo, RunID, Version, DockerBin string
+	Alive                                     lock.Alive
+	Now                                       func() time.Time
+	Note                                      func(string)
+}
+
+// NewMonitor builds a monitor over the state directory's scheduler files and the user config.
+func NewMonitor(sp MonitorSpec) *load.Monitor {
+	uc, err := userconfig.LoadDefault()
+	if err != nil {
+		if sp.Note != nil {
+			sp.Note(fmt.Sprintf("ignoring the idem user config: %v", err))
+		}
+		uc = userconfig.Defaults()
+	}
+	opts := sample.Options{StateFile: filepath.Join(sp.StateDir, "sched", "samples.json")}
+	if bin := sp.DockerBin; bin != "" {
+		opts.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "docker" {
+				name = bin
+			}
+			return sample.ExecRun(ctx, name, args...)
+		}
+	}
+	take := func(ctx context.Context) (sched.Sample, error) { return sample.TakeWith(ctx, opts) }
+	return &load.Monitor{
+		Mode:       uc.Scheduler,
+		Store:      sched.Store{Dir: filepath.Join(sp.StateDir, "sched"), Alive: sp.Alive, Sample: take},
+		MetricsDir: filepath.Join(sp.StateDir, "metrics"),
+		Repo:       sp.Repo,
+		RunID:      sp.RunID,
+		Idem:       sp.Version,
+		Ceiling:    uc.Ceiling / 100,
+		Queue:      uc.Queue,
+		Take:       take,
+		Stats:      func(ctx context.Context) ([]sample.RunStat, error) { return opts.ContainerStats(ctx) },
+		Now:        sp.Now,
+	}
+}
+
+// QueuedRuns are this repository's runs waiting for the machine, with their position in the whole queue
+// (design §4.8.5). Empty in observe mode: nothing waits there.
+func (a *App) QueuedRuns() []load.WaiterView {
+	st := sched.Store{Dir: filepath.Join(a.StateDir, "sched"), Alive: holderAlive(a.Docker)}
+	name := filepath.Base(a.Repo.Dir)
+	var out []load.WaiterView
+	for i, w := range st.Waiting() {
+		if w.Repo == name {
+			out = append(out, load.WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Since: w.Since})
+		}
+	}
+	return out
+}

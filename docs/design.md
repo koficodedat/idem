@@ -143,8 +143,9 @@ jobs:
     uses: idem/secrets          # built-in: gitleaks over the pushed range (§4.6)
 
 limits:
-  run: 9m                       # whole run incl. lock waits, excluding the image pull; default 9m
+  run: 9m                       # whole run from admission (§4.8), excluding the first queue wait, lock waits and the image pull (a later job's queue wait does count); default 9m
   job: 5m                       # default per job; a job's `timeout` overrides (lock waits excluded)
+  queue: 15m                    # optional: this repo's longest wait for the machine (§4.8.5), then exit 3; unset means the user config's queue (default 15m)
 ```
 
 These defaults are placeholders until measured (§13): today beta's T1 takes 220–361 s on warm `node_modules`,
@@ -277,6 +278,7 @@ The cache is still writable state shared between runs of different branches; `id
   no running container carries its run label. The waiting job shows "waiting for e2e (beta @ 3f1c2ab, 40 s)".
 - `--native` runs take the same locks, so a native e2e and a container e2e never overlap. `idem run e2e --native`
   replaces the habit of running `pnpm e2e` by hand on the host.
+- With the scheduler on (§4.8), an exclusive lock is one kind of lease: it keeps its name, path and staleness rule.
 - Per-job `timeout`, run-wide `limits.run`. On timeout, Ctrl-C or a closed terminal, idem kills and removes
   every container it started and records the run as failed (never a pass).
 
@@ -298,6 +300,152 @@ paths, sets `GIT_DIR` and passes `-c safe.directory=*`, so worktrees and uid dif
 `idem run --native` runs the same jobs directly on the host, in the checkout, for speed while coding. It shares
 the live view, logs and locks, writes a run record marked native, never a pass record, and cannot post the status
 (D-11). It says so on its last line.
+
+### 4.8 Machine scheduler
+
+> Added after v0.1.1. A minor update: nothing in §12 changes. Items marked **Proposed** are choices not yet
+> measured; section 4.8.10 says how they are decided.
+
+Pushes from several repos and worktrees run on one machine that also runs everything else. Observed 2026-12-02
+(reported by two adopting repos, not yet checked against logs): at 1-minute load 20–40, gamma runs were
+cancelled at the 9m limit (5 of 7 pushes) and unrelated e2e tests timed out at about 35 s against 3–10 s on a quiet
+machine; one repo's phone e2e failed on timing and also failed on unchanged `origin/main`; two idem runs at once
+both lost. Part of that load was not idem's (agents running Playwright on the host). Before §4.8, `exclusive`
+serialised one named job, `--parallel` applied per run, jobs had no CPU or memory limits, and time spent waiting
+for a lock counted against `limits.run`.
+
+**Decisions** (owner, 2026-12-03): daemonless first, measure before enforcing; the machine is shared, so load
+that is not idem's is measured and treated as "other"; ceiling 85% of each pool; a run that cannot get the machine
+in time blocks the push; stay inside Docker's current VM allocation (idem never resizes it); no retry, no reuse of
+passed jobs after a cancelled run, and no flaky-test flag in this update (decided from the first report).
+
+#### 4.8.1 State
+
+Under `~/.local/state/idem/sched/` (the existing locks stay in `locks/`), written via temp file + rename:
+
+```
+admit.lock              the admission critical section (atomic hard-link create, as §4.5)
+tickets/<seq>-<id>      one per waiting job; seq is a counter taken under admit.lock
+leases/<id>.json        one per running job, native run, or `idem lock` holder
+samples.json            the last machine sample, written by whoever sampled last
+```
+
+A **lease** records id, repo name, sha, job, pid, run label, weight (cpu, mem), admitted-at, heartbeat-at and the
+job's measured cpu and mem. The holder rewrites heartbeat and measurements every 5 s. A lease is stale only when
+its pid is gone **and** no running container carries its run label (the §4.5 rule). Tickets of dead waiters are
+removed the same way.
+
+#### 4.8.2 Pools and "other" load
+
+Two pools, both measured on every admission attempt and every 5 s while a lease is held:
+
+| Pool | Capacity | Used |
+|---|---|---|
+| Docker VM | `docker info`: CPUs and memory of the VM | container stats, summed over all containers in the VM |
+| Host | cores and RAM of the machine | macOS: `sysctl`, `vm_stat` (page size read from its header; it is 16 KiB on Apple Silicon), `memory_pressure`'s free percentage and the swap-out rate. Linux: `/proc/stat`, `/proc/meminfo`, PSI when present |
+
+**other = used − the part of used that idem's leases account for.** It covers dev servers, browsers, simulators,
+agent sessions and anything else. Free capacity is derived from measurement each time, never from a stored
+budget. idem does not signal or limit processes it did not start; it only waits for room.
+
+CPU "used" is utilisation over an interval of at least 1 s, never the load average (which is recorded, not
+decided on). On macOS, memory "used" is `100 − free%` from `memory_pressure`, plus the swap-out rate over the
+last interval; the kernel's pressure level only blocks admission at critical (4). A Mac that has run for days sits
+at level 2 (warning) even when idle: the owner's Mac, near idle on 2026-12-03, had 12 cores, 32 GiB, 76 MB unused,
+16 GB in the compressor and level 2. Using level 2 as a gate would admit nothing. **Proposed.**
+
+Limits of this: other load can rise after a job is admitted. Container limits (4.8.4) and the failure classes
+(4.8.6) bound the damage; they cannot prevent it.
+
+#### 4.8.3 Admission
+
+1. A job takes a ticket and waits. Order is FIFO by ticket across repos and worktrees. **Proposed:** no backfill
+   of smaller jobs past the head until the report shows a need.
+2. Under `admit.lock`, the head ticket is admitted when, in both pools and for both CPU and memory,
+   `used + weight ≤ ceiling × capacity` (ceiling 85%). A job whose weight alone exceeds the ceiling is admitted
+   only when no other lease is held, and says so.
+3. A job admitted a moment ago has not shown its load in the samples. For its first 30 s its lease counts as
+   `max(measured, weight)`, and admissions are at least 3 s apart. **Proposed:** 30 s and 3 s.
+4. Waiters poll with backoff (1 s up to 5 s), and re-check when a lease disappears.
+5. The run clock (`limits.run`) starts at admission of the run's first job. Waiting is not part of it.
+
+#### 4.8.4 Weights and container limits
+
+- A job may declare `weight: {cpu: 4, mem: 4g}`. Optional; the file stays `version: 1`, and a repo that uses it
+  raises its `idem:` minimum (§5), because older idem rejects unknown keys.
+- Otherwise the weight is the p90 of the job's peak container CPU and memory over its last 10 runs (from the
+  metrics log, 4.8.9). With no history, a default per job type applies. **Proposed.**
+- The container gets `--cpus` from the weight and `--memory` at 125% of the memory weight. **Proposed.**
+- `init` ties Playwright's worker count to the CPU weight rather than a fixed number: the generated e2e step passes
+  `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the job's whole CPU weight in `enforce` only (in
+  `observe` a job sees nothing new). A repo's own `--workers` is kept.
+- The run clock (`limits.run`) starts at the first admission in `enforce`; in `observe` and `off` it starts with the
+  run as before.
+
+#### 4.8.5 Waiting and refusing
+
+While queued the live view shows who holds the machine: "queued behind gamma e2e @ 3f1c2ab (2m10s), position 2";
+`idem status` shows the same. A run still queued after `limits.queue` (default 15m) is **refused with exit 3**
+("machine busy"), the push stays blocked, and the message names the holders and an estimate from their typical
+durations. It is never recorded as a failed gate and never writes a pass record: no run record is written, only
+the metrics log hears of it (outcome `machine-busy`). The pre-push hook exits 3 and says so, distinct from its exit
+2 for a precondition (nothing ran, fix something); `idem run` exits 3 too. The `--no-verify` rule of §2 is unchanged.
+
+#### 4.8.6 Failure classes
+
+- Container killed for memory (OOM, `docker inspect` says `OOMKilled`): a **resource failure**. In `enforce` the job
+  is admitted again once, with its memory weight raised by 50% (its steps rerun from the first); a second kill ends
+  the run with exit 3 and the job's peak figures. In `observe` nothing is retried; the job is classed `resource`.
+- A run or job that fails or times out while host load was above the ceiling is **load-affected**, not a plain
+  gate failure. Reports show the class, the load and the failing tests. It is still a failure: no pass record, no
+  status. There is no automatic retry in this update.
+- Both are recorded in the run record (§6.4) and the metrics log.
+
+#### 4.8.7 Native runs and `idem lock`
+
+`idem run --native` and `idem lock <name> -- <cmd>` take leases too, so a repo's own scripts under `idem lock` are
+counted and queued. A native run uses learned weights; `idem lock` takes `--cpu` and `--mem`.
+
+#### 4.8.8 Modes
+
+`scheduler:` in `~/.config/idem/config.yml`:
+
+| Value | Behaviour |
+|---|---|
+| `off` | As before §4.8. |
+| `observe` (default in the first release) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. **Never delays or limits a run.** |
+| `enforce` | Admission, container limits, `limits.queue` and failure classes as above. |
+
+Other keys there: `ceiling: 85` (percent) and `queue: 15m`; a repo's `limits.queue` overrides the queue wait.
+
+#### 4.8.9 Measurement
+
+There is no telemetry and no central hub: nothing leaves the machine but the commit status. The hub is this
+machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in observe and enforce (off writes nothing),
+one line per job per run, kept 90 days with a size cap. **Proposed.** A line holds: time, repo name, sha, job, mode,
+queue wait, run time, peak CPU and memory, host load (1 minute) at start and end, other load, pool capacities, the
+number of other leases held, the outcome class (pass, gate failure, load-affected, resource failure, cancelled at
+the deadline with N of M jobs passed), in `observe` the delay `enforce` would have applied, and the names of tests
+that failed in load-affected runs. No source, logs or paths.
+
+`idem report [--since 7d] [--json]` prints per repo and job: p50 and p90 duration, queue wait, peak CPU and memory,
+overlap rate, load-affected rate, cancelled-at-deadline rate, and how often the ceiling would have delayed a run.
+`idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the leases and
+the queue.
+
+#### 4.8.10 What the report decides
+
+| Signal | Change it points to |
+|---|---|
+| Quiet-machine p90 above 80% of `limits.run` (gamma reported 508 s of 540 s) | Raise that repo's `limits.run`, or cut job time. Weigh the 10-minute agent tool timeout . |
+| High load-affected rate with no idem overlap | The cause is not idem's. Look at "other" before changing idem. |
+| Overlap with load-affected failures | Lower the ceiling or the e2e weight. |
+| Many cancelled-at-deadline runs with most jobs green | Reuse of passed jobs after a cancel (a change to §6.3). |
+| The same tests failing only under load | A flaky-test flag, then retry on timeout. |
+| The ceiling rarely delays anything | Lower it or tighten weights. |
+
+Switch to `enforce` after at least 7 days of `observe` that include normal multi-repo, multi-agent days; set weights
+and the ceiling from the report; compare the following week.
 
 ## 5. UX
 
@@ -330,11 +478,12 @@ Commands (v0):
 | `idem image inputs` | Prints the image inputs hash of the tree; the image workflow calls it, so there is one implementation (§8). |
 | `idem image pull` · `idem cache clear` | Pre-pull the image · drop the cache volumes. |
 | `idem lock <name> -- <cmd>` | Runs a host command under an `exclusive` lock; lets a repo's own scripts (T2 until the follow-up) share idem's e2e lock. |
+| `idem load [--json] [--watch]` · `idem report [--since 7d] [--json]` | Machine load and the queue now (§4.8.9) · what the metrics log says over a period. |
 | `idem hook <name>` | Entry points for the git hooks. |
 | `idem verify` | The GitHub Actions side (§7.3). |
 
 Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error, 3 refused (records can't vouch for this
-commit). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
+commit, or the machine stayed busy past `limits.queue`, §4.8.5). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
 Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
 format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
 installable with `go install github.com/koficodedat/idem/cmd/idem@v0.1` (latest v0.1.z) or an exact
@@ -411,6 +560,10 @@ live-job results and time. The hook and `idem attest <sha>` post success only wh
 3. a trusted pass record covers the key.
 
 Otherwise attest refuses (exit 3) and says to run `idem run`.
+
+With the scheduler on (§4.8), a run record also carries the queue wait, each job's peak CPU and memory, the host load
+and other load at admission, and the outcome class (§4.8.6). A load-affected or resource-failed run is a failed run
+for the rules above.
 
 ## 7. Status, verify and trust
 
@@ -600,6 +753,10 @@ before implementation.
   real hooks, and an `httptest` fake of the GitHub API; covers push → run → record → post → verify, reuse with a
   live job's needs, a failed later audit blocking attest, timeout, Ctrl-C and SIGKILL cleanup (orphan reaping),
   the network holder (online, no route out), proxy variables not leaking, hooks with idem missing.
+- **Scheduler (§4.8):** pure and table-driven: the admission decision (both pools, ceiling, other load, ramp), FIFO
+  across repos, lease and ticket staleness, weight learning, outcome classification, report aggregation. Integration
+  (`-tags docker`): two concurrent runs from two temp repos queue in order, a SIGKILLed holder's lease is reclaimed,
+  an OOM-killed job is a resource failure requeued once, and `observe` never delays a run.
 - **CI for idem itself:** idem dogfoods idem once v0 can (bootstrap: plain Actions until then).
 
 ## 11. Migrating an existing local CI
@@ -623,6 +780,8 @@ Per-repository migration notes are kept outside this repository.
 - **Measure first (implementation plan, step 1):** container run time for beta, alpha and gamma (export, install
   from cache, e2e on Linux Chromium/WebKit) against today's 220–361 s; decides the time limits, parallelism and
   whether the `node_modules` volume (§4.3) is needed.
+- §4.8 defaults marked Proposed (30 s ramp, 3 s spacing, memory margin, per-type default weights, metrics retention,
+  15m queue) are set from the first week of `observe` data (§4.8.10).
 - To check before implementing: free arm64 Actions runners for public repos (§8); artifact attestations on
   private repos (§8); pnpm's side-effects-cache setting name and behaviour (§4.3).
 
