@@ -24,3 +24,10 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
    `koficodedat/idem/verify@<sha>` in the workflows it writes.
 
 3. **Check.** `brew install koficodedat/tap/idem && idem version`, and on a repo: `idem doctor`.
+
+## The machine scheduler
+
+`scheduler: observe` is the default and `enforce` is not released yet (design §4.8.8, plan Task 8). Before tagging a
+release that changes the scheduler, run `idem doctor` (it reports the mode and whether the metrics directory is
+writable) and `idem report` on a machine with real runs. Switching the default to `enforce` is a separate release
+decided from a week of `idem report` output (§4.8.10).

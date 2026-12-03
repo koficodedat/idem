@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,5 +73,20 @@ func TestLoadJSONHasTheSnapshotShape(t *testing.T) {
 	}
 	if s["mode"] != "observe" || s["ceilingPercent"] != 85.0 {
 		t.Errorf("%v %v", s["mode"], s["ceilingPercent"])
+	}
+}
+
+func TestWritableChecksRealCreation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "metrics")
+	if err := writable(dir); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 0 {
+		t.Errorf("probe file left behind: %v", es)
+	}
+	file := filepath.Join(t.TempDir(), "f")
+	_ = os.WriteFile(file, nil, 0o644)
+	if err := writable(filepath.Join(file, "sub")); err == nil {
+		t.Error("a path under a file is not writable")
 	}
 }
