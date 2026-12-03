@@ -171,3 +171,18 @@ func TestUnsupportedOS(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+func TestSwapBaselineOnlyAdvancesAfterASecond(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "s.json")
+	now := time.Unix(1000, 0)
+	o := Options{StateFile: state, Now: func() time.Time { return now }}
+	o.swapRate(100, 16384)
+	now = now.Add(300 * time.Millisecond)
+	if o.swapRate(200, 16384) != 0 {
+		t.Fatal("under a second is no rate")
+	}
+	now = now.Add(1 * time.Second) // 1.3 s since the baseline, which the quick reading must not have moved
+	if got, want := o.swapRate(1100, 16384), 1000.0*16384/1.3; !near(got, want) {
+		t.Errorf("rate %v, want %v", got, want)
+	}
+}

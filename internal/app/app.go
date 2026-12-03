@@ -204,6 +204,9 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	for _, j := range res.Live {
 		rec.Live = append(rec.Live, withPeak(jobRec(j), mon))
 	}
+	if runner.IsPrecondition(runErr) {
+		return out, runErr // nothing ran: no record, nothing to post
+	}
 	if mon.Enabled() {
 		passed := 0
 		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
@@ -214,9 +217,6 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Passed: passed,
 			Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
 		rec.HostBusy = mon.HostBusy()
-	}
-	if runner.IsPrecondition(runErr) {
-		return out, runErr // nothing ran: no record, nothing to post
 	}
 	if !o.Native {
 		rec.Tree, rec.Platform, rec.Digest, rec.Idem = tree, res.Platform, res.Digest, a.Version

@@ -51,6 +51,8 @@ type Monitor struct {
 	busy     bool                  // the host was over the ceiling at some sample during this run
 	last     sched.Sample
 	haveLast bool
+	pollCtx  context.Context
+	pollStop context.CancelFunc
 	stop     chan struct{}
 	done     chan struct{}
 	closed   bool
@@ -82,8 +84,9 @@ type Slot struct {
 	start  time.Time
 	weight sched.Pool
 
-	entry  metrics.Line // the machine at admission
-	filled bool         // entry's machine figures are set
+	guessed bool
+	entry   metrics.Line // the machine at admission
+	filled  bool         // entry's machine figures are set
 
 	mu       sync.Mutex
 	peak     sched.Pool
@@ -110,6 +113,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		place = sched.OnHost
 	}
 	s := &Slot{m: m, job: job.Name, native: native, weight: weight}
+	s.guessed = !m.hasBasis(job) // a default guess is admitted for, never enforced as a container cap
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
 		Mode: string(m.Mode), WeightCPU: weight.CPU, WeightMem: weight.Mem}
 	var h *sched.Handle
@@ -123,8 +127,13 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 				l := s.entry
 				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
 				_ = metrics.Append(m.MetricsDir, l, l.At)
+				return nil, err
 			}
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			// The scheduler's own files failed (unwritable state dir...): never fail the gate for that. Run uncounted.
+			return nil, nil
 		}
 		s.entry.QueueMs = queued.Milliseconds()
 	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, weight); err != nil {
@@ -223,7 +232,31 @@ func (m *Monitor) learnedWeight(job *config.Job) sched.Pool {
 			hist = append(hist, sched.Pool{CPU: l.PeakCPU, Mem: l.PeakMem})
 		}
 	}
-	return sched.LearnWeight(hist, DefaultWeight)
+	w := sched.LearnWeight(hist, DefaultWeight)
+	if w.CPU < minWeight.CPU {
+		w.CPU = minWeight.CPU
+	}
+	if w.Mem < minWeight.Mem {
+		w.Mem = minWeight.Mem
+	}
+	return w
+}
+
+// minWeight keeps a learned weight (and so a container limit) from becoming something Docker rejects.
+var minWeight = sched.Pool{CPU: 0.5, Mem: 512 << 20}
+
+// hasBasis reports whether a job's weight is declared or learned, rather than the default guess.
+func (m *Monitor) hasBasis(job *config.Job) bool {
+	if job.Weight != nil {
+		return true
+	}
+	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
+	for _, l := range lines {
+		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && (l.PeakCPU > 0 || l.PeakMem > 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // Start begins sampling (idempotent). Call it when the run begins so the first job finds a warm reading.
@@ -237,6 +270,7 @@ func (m *Monitor) Start() {
 		return
 	}
 	m.stop, m.done = make(chan struct{}), make(chan struct{})
+	m.pollCtx, m.pollStop = context.WithCancel(context.Background())
 	every := m.Poll
 	if every <= 0 {
 		every = DefaultPoll
@@ -258,7 +292,7 @@ func (m *Monitor) Start() {
 }
 
 func (m *Monitor) pollOnce() {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(m.pollCtx, 20*time.Second)
 	defer cancel()
 	snapshot := func() []*Slot {
 		m.mu.Lock()
@@ -381,6 +415,7 @@ func (m *Monitor) Stop() {
 		m.closed = true
 		if m.stop != nil {
 			close(m.stop)
+			m.pollStop() // an in-flight sample must not delay the end of the run
 		}
 	}
 	done := m.done

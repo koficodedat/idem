@@ -151,3 +151,28 @@ func TestCancelledRunIsNotBusy(t *testing.T) {
 		t.Error("IsRefusal")
 	}
 }
+
+func TestAGuessedWeightIsNeverAContainerCap(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return idle(), nil }
+	m := warm(t, newMon(t, take, nil))
+	m.Mode = userconfig.Enforce
+	m.Now = nil
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	s, err := m.Enter(context.Background(), job("fresh"), false, nil)
+	if err != nil || s == nil {
+		t.Fatal(s, err)
+	}
+	defer s.Done(JobEnd{OK: true})
+	if c, mem := m.Limits("fresh"); c != 0 || mem != 0 {
+		t.Errorf("no declared weight and no history must not cap the container: %v %d", c, mem)
+	}
+}
+
+func TestLearnedWeightHasAFloor(t *testing.T) {
+	m := newMon(t, nil, nil)
+	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "puhls", Job: "tiny", PeakCPU: 0.001, PeakMem: 1 << 20, At: time.Now().Add(-time.Hour)}, time.Now())
+	m.Now = nil
+	if w := m.weightFor(job("tiny")); w.CPU < 0.5 || w.Mem < 512<<20 {
+		t.Errorf("%+v", w)
+	}
+}

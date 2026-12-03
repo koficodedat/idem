@@ -171,7 +171,7 @@ func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
 	s := m.slots[job]
 	last := m.last
 	m.mu.Unlock()
-	if s == nil {
+	if s == nil || s.guessed {
 		return 0, 0
 	}
 	cpus, mem = s.weight.CPU, s.weight.Mem+s.weight.Mem/4

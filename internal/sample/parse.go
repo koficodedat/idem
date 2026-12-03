@@ -208,6 +208,9 @@ func ParseDockerStats(text string) ([]ContainerStat, error) {
 		if err := json.Unmarshal([]byte(l), &r); err != nil {
 			return nil, fmt.Errorf("docker stats: %w", err)
 		}
+		if strings.TrimSpace(r.CPUPerc) == "--" || strings.HasPrefix(strings.TrimSpace(r.MemUsage), "--") {
+			continue // a paused or restarting container has no reading
+		}
 		cpu, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(r.CPUPerc), "%"), 64)
 		if err != nil {
 			return nil, fmt.Errorf("docker stats cpu %q", r.CPUPerc)

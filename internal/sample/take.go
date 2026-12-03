@@ -282,11 +282,14 @@ func (o Options) swapRate(swapouts, pageSize int64) float64 {
 	if raw, err := o.read(o.StateFile); err == nil {
 		_ = json.Unmarshal([]byte(raw), &prev)
 	}
-	if err := os.MkdirAll(filepath.Dir(o.StateFile), 0o755); err == nil {
-		raw, _ := json.Marshal(swapState{At: now, SwapOuts: swapouts})
-		_ = os.WriteFile(o.StateFile, raw, 0o644)
-	}
 	dt := now.Sub(prev.At).Seconds()
+	// The baseline only advances once a second has passed, so interleaved readers never see a zero-length interval.
+	if prev.At.IsZero() || dt >= 1 || swapouts < prev.SwapOuts {
+		if err := os.MkdirAll(filepath.Dir(o.StateFile), 0o755); err == nil {
+			raw, _ := json.Marshal(swapState{At: now, SwapOuts: swapouts})
+			_ = os.WriteFile(o.StateFile, raw, 0o644)
+		}
+	}
 	if prev.At.IsZero() || dt < 1 || swapouts < prev.SwapOuts {
 		return 0
 	}

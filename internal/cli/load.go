@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/report"
@@ -25,7 +26,7 @@ func newLoad() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signalContext(cmd)
 			defer stop()
-			mon := app.NewMonitor(app.MonitorSpec{StateDir: app.StateDir(), Repo: "idem", RunID: "load", Version: version.Version, Now: time.Now})
+			mon := app.NewMonitor(app.MonitorSpec{StateDir: app.StateDir(), Repo: "idem", RunID: "load", Version: version.Version, Alive: HolderAlive(&docker.CLI{}), Now: time.Now})
 			w := cmd.OutOrStdout()
 			for {
 				sm, err := mon.Take(ctx)

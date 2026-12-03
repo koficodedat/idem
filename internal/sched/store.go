@@ -381,7 +381,10 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decid
 	var sm Sample
 	if s.Sample != nil {
 		// A partial sample (host read, Docker down) is still passed: Decide refuses on missing capacity and says so.
-		sm, _ = s.Sample(ctx)
+		// Bounded: a wedged docker must not hold the admit lock, and with it the whole queue, for limits.queue.
+		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		sm, _ = s.Sample(sctx)
+		cancel()
 	}
 	leases := s.Leases()
 	if ok, why := decide(sm, leases); !ok {

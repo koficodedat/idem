@@ -138,3 +138,11 @@ func TestProcParsers(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDockerStatsSkipsAContainerWithNoReading(t *testing.T) {
+	text := `{"ID":"a","Name":"x","CPUPerc":"--","MemUsage":"0B / 0B"}` + "\n" + `{"ID":"b","Name":"y","CPUPerc":"50.00%","MemUsage":"1GiB / 2GiB"}`
+	st, err := ParseDockerStats(text)
+	if err != nil || len(st) != 1 || st[0].ID != "b" {
+		t.Errorf("%+v %v", st, err)
+	}
+}
