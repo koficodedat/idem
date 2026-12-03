@@ -1,0 +1,174 @@
+// Package metrics is the scheduler's measurement log (design §4.8.9): one JSON line per job and per run, in a
+// monthly file under ~/.local/state/idem/metrics/. `idem report` reads it; nothing leaves the machine.
+package metrics
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	// Version is the line schema version. Readers skip lines of a newer version.
+	Version = 1
+	// Retention is how long monthly files are kept.
+	Retention = 90 * 24 * time.Hour
+	// MaxFileBytes caps one monthly file; further lines that month are dropped (ErrFull).
+	MaxFileBytes = 32 << 20
+	// maxLine keeps one line within a single atomic append.
+	maxLine = 3500
+)
+
+// Kinds of line.
+const (
+	KindJob = "job"
+	KindRun = "run"
+)
+
+// ErrFull means the monthly file has reached MaxFileBytes and the line was dropped.
+var ErrFull = errors.New("metrics file is full")
+
+// Line is one measurement.
+type Line struct {
+	V    int       `json:"v"`
+	At   time.Time `json:"at"`
+	Kind string    `json:"kind"` // job | run
+	Repo string    `json:"repo"`
+	Sha  string    `json:"sha,omitempty"`
+	Run  string    `json:"run"`
+	Job  string    `json:"job,omitempty"`
+	Idem string    `json:"idem,omitempty"`
+	Mode string    `json:"mode"` // scheduler mode: observe | enforce
+
+	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline
+	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)
+	DurMs   int64  `json:"durMs"`
+
+	// What the work used (container stats peak, or the process tree for native).
+	PeakCPU float64 `json:"peakCpu,omitempty"` // cores
+	PeakMem int64   `json:"peakMem,omitempty"` // bytes
+	// What it was admitted for.
+	WeightCPU float64 `json:"weightCpu,omitempty"`
+	WeightMem int64   `json:"weightMem,omitempty"`
+
+	// The machine when the job was admitted (or started, in observe): fractions of capacity, 0..1.
+	HostCPU         float64 `json:"hostCpu,omitempty"`
+	HostMem         float64 `json:"hostMem,omitempty"`
+	OtherCPU        float64 `json:"otherCpu,omitempty"`
+	OtherMem        float64 `json:"otherMem,omitempty"`
+	Load1           float64 `json:"load1,omitempty"`
+	MemPressure     int     `json:"memPressure,omitempty"`
+	SwapBytesPerSec float64 `json:"swapBps,omitempty"`
+	Leases          int     `json:"leases,omitempty"` // idem jobs running at the time
+	// WouldDelay is, in observe, the reason enforce mode would have made this job wait ("" when it would not).
+	WouldDelay string `json:"wouldDelay,omitempty"`
+
+	// Run lines only.
+	JobsPassed int `json:"jobsPassed,omitempty"`
+	JobsTotal  int `json:"jobsTotal,omitempty"`
+}
+
+func file(dir string, t time.Time) string {
+	return filepath.Join(dir, t.UTC().Format("2006-01")+".jsonl")
+}
+
+// Append writes l to its month's file as one atomic append (a single write of one line, under the size limit
+// that makes concurrent runs' lines never interleave), then prunes files past Retention. A failure to write
+// must never fail a run: callers ignore the error.
+func Append(dir string, l Line, now time.Time) error {
+	if l.V == 0 {
+		l.V = Version
+	}
+	if l.At.IsZero() {
+		l.At = now
+	}
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxLine {
+		return fmt.Errorf("metrics line is %d bytes, over %d", len(raw), maxLine)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	path := file(dir, l.At)
+	if st, err := os.Stat(path); err == nil && st.Size() >= MaxFileBytes {
+		return ErrFull
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(append(raw, '\n'))
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	prune(dir, now)
+	return werr
+}
+
+// prune removes monthly files that ended before now − Retention.
+func prune(dir string, now time.Time) {
+	es, _ := os.ReadDir(dir)
+	for _, e := range es {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		month, err := time.Parse("2006-01", strings.TrimSuffix(name, ".jsonl"))
+		if err != nil {
+			continue
+		}
+		if end := month.AddDate(0, 1, 0); now.Sub(end) > Retention {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+// Read returns every line at or after since, oldest first, from all monthly files. Unreadable lines and lines of
+// a newer schema are skipped, not errors: a report should survive a half-written or foreign line.
+func Read(dir string, since time.Time) ([]Line, error) {
+	es, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range es {
+		if strings.HasSuffix(e.Name(), ".jsonl") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	var out []Line
+	for _, n := range names {
+		if month, err := time.Parse("2006-01", strings.TrimSuffix(n, ".jsonl")); err == nil && month.AddDate(0, 1, 0).Before(since) {
+			continue
+		}
+		f, err := os.Open(filepath.Join(dir, n))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		for sc.Scan() {
+			var l Line
+			if json.Unmarshal(sc.Bytes(), &l) != nil || l.V < 1 || l.V > Version || l.At.Before(since) {
+				continue
+			}
+			out = append(out, l)
+		}
+		f.Close()
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	return out, nil
+}
