@@ -71,7 +71,20 @@ type Job struct {
 	Exclusive string
 	Timeout   time.Duration // 0: Limits.Job
 	Shm       string
+	Weight    *Weight // nil: the scheduler learns it from past runs (design §4.8.4)
 }
+
+// Weight is what a job asks of the machine: cores and bytes of memory (design §4.8.4).
+type Weight struct {
+	CPU float64
+	Mem int64
+}
+
+// Bounds of a declared CPU weight, in cores.
+const (
+	MinWeightCPU = 0.1
+	MaxWeightCPU = 256
+)
 
 // Step runs a shell line or an idem built-in.
 type Step struct {
@@ -85,6 +98,9 @@ type Step struct {
 type Limits struct {
 	Run time.Duration
 	Job time.Duration
+	// Queue is the repo's override of how long a run may wait for the machine (design §4.8.5). 0 means unset:
+	// the user config's queue applies (userconfig.Config.QueueFor).
+	Queue time.Duration
 }
 
 // raw mirrors the YAML; KnownFields rejects anything else.
@@ -114,8 +130,14 @@ type rawInputs struct {
 }
 
 type rawLimits struct {
-	Run string `yaml:"run"`
-	Job string `yaml:"job"`
+	Run   string `yaml:"run"`
+	Job   string `yaml:"job"`
+	Queue string `yaml:"queue"`
+}
+
+type rawWeight struct {
+	CPU *float64 `yaml:"cpu"`
+	Mem string   `yaml:"mem"`
 }
 
 type rawJob struct {
@@ -132,6 +154,7 @@ type rawJob struct {
 	Exclusive string            `yaml:"exclusive"`
 	Timeout   string            `yaml:"timeout"`
 	Shm       string            `yaml:"shm"`
+	Weight    *rawWeight        `yaml:"weight"`
 }
 
 type rawStep struct {
@@ -189,6 +212,9 @@ func Parse(data []byte) (*Config, error) {
 	if c.Limits.Job, err = durationOr(r.Limits.Job, DefaultJobLimit, "limits.job"); err != nil {
 		return nil, err
 	}
+	if c.Limits.Queue, err = durationOr(r.Limits.Queue, 0, "limits.queue"); err != nil {
+		return nil, err
+	}
 	if c.AttestWindow, err = durationOr(r.AttestWindow, DefaultAttestWindow, "attest-window"); err != nil {
 		return nil, err
 	}
@@ -227,6 +253,13 @@ func decodeJobs(node *yaml.Node, c *Config) error {
 		}
 		if j.Shm == "" {
 			j.Shm = DefaultShm
+		}
+		if rj.Weight != nil {
+			w, err := parseWeight(rj.Weight)
+			if err != nil {
+				return fmt.Errorf("jobs.%s.weight%w", name, err)
+			}
+			j.Weight = w
 		}
 		if rj.Timeout != "" {
 			d, err := ParseDuration(rj.Timeout)
@@ -322,6 +355,22 @@ func decodeStrict(n *yaml.Node, v any) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	return dec.Decode(v)
+}
+
+// parseWeight validates a declared weight. Its errors start with the field suffix (": ..." or ".cpu: ..."), so the
+// caller prefixes the job path.
+func parseWeight(r *rawWeight) (*Weight, error) {
+	if r.CPU == nil || r.Mem == "" {
+		return nil, errors.New(": cpu and mem are both required")
+	}
+	if !(*r.CPU >= MinWeightCPU && *r.CPU <= MaxWeightCPU) {
+		return nil, fmt.Errorf(".cpu: %v is not between %v and %v", *r.CPU, MinWeightCPU, MaxWeightCPU)
+	}
+	mem, err := ParseSize(r.Mem)
+	if err != nil {
+		return nil, fmt.Errorf(".mem: %w", err)
+	}
+	return &Weight{CPU: *r.CPU, Mem: mem}, nil
 }
 
 func durationOr(s string, def time.Duration, field string) (time.Duration, error) {
