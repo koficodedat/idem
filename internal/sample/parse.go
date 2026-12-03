@@ -115,8 +115,10 @@ func ParseProcStat(text string) (busy, total uint64, err error) {
 			}
 			v = append(v, n)
 		}
-		for _, n := range v {
-			total += n
+		for i, n := range v {
+			if i < 8 { // guest and guest_nice are already inside user and nice
+				total += n
+			}
 		}
 		idle := v[3]
 		if len(v) > 4 {

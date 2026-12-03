@@ -59,6 +59,7 @@ func NewMonitor(sp MonitorSpec) *load.Monitor {
 		RunID:      sp.RunID,
 		Idem:       sp.Version,
 		Ceiling:    uc.Ceiling / 100,
+		Queue:      uc.Queue,
 		Take:       take,
 		Stats:      func(ctx context.Context) ([]sample.RunStat, error) { return opts.ContainerStats(ctx) },
 		Now:        sp.Now,

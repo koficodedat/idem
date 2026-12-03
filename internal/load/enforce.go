@@ -181,8 +181,13 @@ func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
 	if c := last.VMCap.Mem; c > 0 && mem > c {
 		mem = c
 	}
+	if mem < minContainerMem {
+		mem = minContainerMem // docker refuses less than 6 MiB
+	}
 	return cpus, mem
 }
+
+const minContainerMem = 6 << 20
 
 // Weight is what a job was admitted for (zero when it has no slot).
 func (m *Monitor) Weight(job string) sched.Pool {

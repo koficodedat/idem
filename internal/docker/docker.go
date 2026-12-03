@@ -194,7 +194,9 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 
 // OOMKilled reports whether the kernel killed the (exited) container for memory.
 func (d *CLI) OOMKilled(ctx context.Context, name string) bool {
-	out, err := d.output(context.WithoutCancel(ctx), nil, "inspect", "--format", "{{.State.OOMKilled}}", name)
+	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	out, err := d.output(ictx, nil, "inspect", "--format", "{{.State.OOMKilled}}", name)
 	return err == nil && out == "true"
 }
 

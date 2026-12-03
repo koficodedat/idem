@@ -143,7 +143,7 @@ jobs:
     uses: idem/secrets          # built-in: gitleaks over the pushed range (§4.6)
 
 limits:
-  run: 9m                       # whole run from admission (§4.8), excluding queue and lock waits and the image pull; default 9m
+  run: 9m                       # whole run from admission (§4.8), excluding the first queue wait, lock waits and the image pull (a later job's queue wait does count); default 9m
   job: 5m                       # default per job; a job's `timeout` overrides (lock waits excluded)
   queue: 15m                    # optional: this repo's longest wait for the machine (§4.8.5), then exit 3; unset means the user config's queue (default 15m)
 ```
@@ -421,7 +421,7 @@ Other keys there: `ceiling: 85` (percent) and `queue: 15m`; a repo's `limits.que
 #### 4.8.9 Measurement
 
 There is no telemetry and no central hub: nothing leaves the machine but the commit status. The hub is this
-machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in every mode,
+machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in observe and enforce (off writes nothing),
 one line per job per run, kept 90 days with a size cap. **Proposed.** A line holds: time, repo name, sha, job, mode,
 queue wait, run time, peak CPU and memory, host load (1 minute) at start and end, other load, pool capacities, the
 number of other leases held, the outcome class (pass, gate failure, load-affected, resource failure, cancelled at

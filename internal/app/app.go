@@ -208,13 +208,14 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		return out, runErr // nothing ran: no record, nothing to post
 	}
 	if mon.Enabled() {
-		passed := 0
+		passed, resource := 0, false
 		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
 			if j.OK {
 				passed++
 			}
+			resource = resource || j.Resource
 		}
-		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Passed: passed,
+		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
 			Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
 		rec.HostBusy = mon.HostBusy()
 	}
