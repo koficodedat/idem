@@ -10,6 +10,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/metrics"
 )
 
 func TestLockRunsCommandAndForwardsExitCode(t *testing.T) {
@@ -54,5 +55,54 @@ func TestLockHeldUntilDescendantsExit(t *testing.T) {
 	}
 	if time.Since(start) < 1500*time.Millisecond {
 		t.Errorf("returned after %s, before the background child ended", time.Since(start))
+	}
+}
+
+func TestLockCountsTheCommandOnTheMachine(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // no user config: the default, observe
+	var out, errOut bytes.Buffer
+	code := Execute([]string{"lock", "e2e", "--cpu", "3", "--mem", "2g", "--", "sh", "-c", "exit 0"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	ls, _ := metrics.Read(filepath.Join(state, "idem", "metrics"), time.Now().Add(-time.Hour))
+	if len(ls) != 1 || ls[0].Job != "e2e" || ls[0].WeightCPU != 3 || ls[0].WeightMem != 2<<30 || ls[0].Outcome != "pass" {
+		t.Errorf("metrics: %+v", ls)
+	}
+	if es, _ := os.ReadDir(filepath.Join(state, "idem", "sched", "leases")); len(es) != 0 {
+		t.Errorf("lease left behind: %v", es)
+	}
+}
+
+func TestLockOffTouchesNothingExtra(t *testing.T) {
+	state := t.TempDir()
+	cfg := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	_ = os.MkdirAll(filepath.Join(cfg, "idem"), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg, "idem", "config.yml"), []byte("scheduler: off\n"), 0o644)
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"lock", "e2e", "--", "true"}, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	for _, d := range []string{"metrics", "sched"} {
+		if _, err := os.Stat(filepath.Join(state, "idem", d)); err == nil {
+			t.Errorf("%s created while the scheduler is off", d)
+		}
+	}
+}
+
+func TestLockRejectsBadWeights(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	for _, args := range [][]string{
+		{"lock", "e2e", "--cpu", "0", "--", "true"},
+		{"lock", "e2e", "--mem", "lots", "--", "true"},
+	} {
+		if code := Execute(args, &out, &errOut); code != ExitUsage {
+			t.Errorf("%v: exit %d", args, code)
+		}
 	}
 }
