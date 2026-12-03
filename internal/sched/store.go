@@ -230,7 +230,7 @@ func (s Store) start(who lock.Holder, place Place, want Pool) (*Handle, error) {
 		s:    s,
 		path: filepath.Join(s.leaseDir(), id+".json"),
 		rec: record{
-			Lease:  Lease{ID: id, Repo: who.Repo, Sha: who.Sha, Place: place, Weight: want, Admitted: now},
+			Lease:  Lease{ID: id, Repo: who.Repo, Sha: who.Sha, Job: who.Job, Place: place, Weight: want, Admitted: now},
 			Holder: who,
 			Beat:   now,
 		},

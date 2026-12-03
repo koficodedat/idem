@@ -89,7 +89,7 @@ func (m *Monitor) queueLimit() time.Duration {
 
 // admit waits for room for a job, up to the queue limit. wait receives why the job is waiting.
 func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, weight sched.Pool, wait func(string)) (*sched.Handle, time.Duration, error) {
-	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha}
+	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job}
 	started := m.now()
 	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
 	defer cancel()

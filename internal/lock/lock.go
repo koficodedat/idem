@@ -25,6 +25,7 @@ type Holder struct {
 	Nonce string    `json:"nonce"` // unique per acquisition: release removes only its own lock
 	Repo  string    `json:"repo"`
 	Sha   string    `json:"sha"`
+	Job   string    `json:"job,omitempty"` // the scheduler's lease and ticket holders name their job (design §4.8)
 	Since time.Time `json:"since"`
 }
 

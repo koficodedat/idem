@@ -18,18 +18,19 @@ import (
 func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 	m := newMon(t, nil, nil)
 	m.Mode = userconfig.Enforce
-	// puhls e2e usually passes in 500 s; this one has run for 200 s.
+	m.Now = nil // real time: the lease is stamped with it
+	hour := time.Now().Add(-time.Hour)
+	// puhls e2e usually passes in 500 s.
 	for _, d := range []int64{480000, 500000, 520000} {
-		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "puhls", Job: "e2e", Outcome: "pass", DurMs: d, At: t0.Add(-time.Hour)}, t0)
+		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "puhls", Job: "e2e", Outcome: "pass", DurMs: d, At: hour}, time.Now())
 	}
-	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "puhls", Job: "e2e", Outcome: "gate", DurMs: 1000, At: t0.Add(-time.Hour)}, t0) // failures say nothing about duration
-	h, err := m.Store.Register(lock.Holder{PID: 1, RunID: "x", Repo: "puhls", Sha: "3f1c2abdeadbeef"}, sched.InVM, sched.Pool{CPU: 4})
+	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "puhls", Job: "e2e", Outcome: "gate", DurMs: 1000, At: hour}, time.Now()) // failures say nothing about duration
+	h, err := m.Store.Register(lock.Holder{PID: 1, RunID: "x", Repo: "puhls", Sha: "3f1c2abdeadbeef", Job: "e2e"}, sched.InVM, sched.Pool{CPU: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer h.Release()
 	m.Store.Alive = func(lock.Holder) bool { return true }
-	// Leases come back without a Job (the store keeps repo, sha, weight): the estimate needs it, so a lease records its job.
 	e := m.newBusy(15*time.Minute, "vm mem: 14.0 GiB in use + 8.0 GiB wanted is over the 85% ceiling (14.9 GiB)")
 	msg := e.Error()
 	for _, want := range []string{"machine busy", "15m0s", "over the 85% ceiling", "puhls", "3f1c2ab", "Push again"} {
@@ -37,8 +38,12 @@ func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 			t.Errorf("message lacks %q: %s", want, msg)
 		}
 	}
-	if len(e.Holders) != 1 {
-		t.Errorf("%+v", e.Holders)
+	if len(e.Holders) != 1 || e.Holders[0].Job != "e2e" || !strings.Contains(msg, "puhls e2e @ 3f1c2ab") {
+		t.Errorf("%+v / %s", e.Holders, msg)
+	}
+	// 500 s typical, held for the age of the lease (a moment): room in a few minutes.
+	if e.Estimate < 5*time.Minute || e.Estimate > 9*time.Minute || !strings.Contains(msg, "room may free in about") {
+		t.Errorf("estimate %s in %s", e.Estimate, msg)
 	}
 }
 

@@ -127,7 +127,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 			return nil, err
 		}
 		s.entry.QueueMs = queued.Milliseconds()
-	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha}, place, weight); err != nil {
+	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, weight); err != nil {
 		return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
 	}
 	s.start = m.now()
