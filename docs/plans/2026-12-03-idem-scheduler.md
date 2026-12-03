@@ -43,7 +43,8 @@ captured output.
 3. A linked worktree, a repo path with spaces: leases and the metrics log resolve to the machine-wide directories.
 4. `observe` is truly inert: a run's outcome, exit code, records and timing are the same with the scheduler on or off
    (apart from the added fields). → Task 5 test.
-5. macOS memory: the pressure level, not "used" bytes, drives the memory decision. → Task 2.
+5. macOS memory: the kernel's pressure level sits at 2 (warning) even when idle, so the decision uses the free
+   percentage and the swap-out rate, and only level 4 blocks. CPU uses utilisation over an interval, not load. → Task 2, Task 4.
 6. Exit 3 for "machine busy" must not be confusable with a record refusal in hooks. → Task 8 hook tests.
 
 ---
@@ -53,8 +54,11 @@ captured output.
 **Files:** Create `internal/sample/testdata/` fixtures and a short note in `docs/measurements.md`.
 
 - [ ] **Step 1:** On the Mac that runs the gates, capture, idle and under a puhls e2e: `sysctl hw.ncpu hw.memsize
-  vm.loadavg kern.memorystatus_vm_pressure_level`, `vm_stat`, `memory_pressure`, `docker info --format '{{json .}}'`,
-  `docker stats --no-stream --format '{{json .}}'`, and `uptime`. Capture the same on Linux where available.
+  vm.loadavg kern.memorystatus_vm_pressure_level`, `vm_stat`, `memory_pressure`, `top -l 1 -n 0`, `uptime`, `docker info
+  --format '{{json .NCPU}} {{json .MemTotal}}'`, `docker stats --no-stream --format '{{json .}}'`, the Docker Desktop
+  settings keys (`Cpus`, `MemoryMiB`, `SwapMiB`, `DiskSizeMiB`, capitalised in the file), and two CPU readings a second
+  apart (`iostat -c 2 -w 1` and `top -l 2 -s 1`) to see which gives a true interval utilisation. Capture the same on
+  Linux where available. Idle snapshot: done 2026-12-03 (puhls session).
 - [ ] **Step 2:** Record the Docker Desktop VM's CPUs and memory and the current `--parallel`/Playwright worker
   settings per repo.
 - [ ] PR (fixtures and notes only).
@@ -88,8 +92,9 @@ func LearnWeight(history []Pool, fallback Pool) Pool       // p90 of the last 10
 
 - [ ] `Other` = used minus the measured use of idem's leases; during a lease's first 30 s it counts
   `max(measured, weight)`. Never negative.
-- [ ] `Decide` tests both pools and both dimensions; macOS memory uses `MemPressure`; a want above the ceiling is
-  admitted only with no other lease; every refusal returns a reason naming the pool and dimension.
+- [ ] `Decide` tests both pools and both dimensions; macOS memory uses free percentage and swap-out rate, and
+  `MemPressure` blocks only at 4; a want above the ceiling is admitted only with no other lease; every refusal
+  returns a reason naming the pool and dimension.
 - [ ] Tests: table-driven, including ramp-up, other load rising, an empty machine, and the oversized job.
 - [ ] PR, review, merge.
 
@@ -114,7 +119,8 @@ heartbeat every 5 s; `func (s Store) Leases() []Lease` with stale ones reaped by
 
 **Produces:** `func Take(ctx) (sched.Sample, error)`; `func ContainerStats(ctx, labels) ([]sched.Pool, error)`.
 
-- [ ] Pure parsers for each command's output; the platform files only run the commands.
+- [ ] Pure parsers for each command's output; the platform files only run the commands. `vm_stat` reads its page size
+  from the header (16384 on Apple Silicon). Non-idem containers (no `idem.run` label) count as other in the VM pool.
 - [ ] Docker VM capacity from `docker info`; container use from `docker stats --no-stream`, matched to leases by the
   `idem.run` label.
 - [ ] A failing sampler returns a clear error; callers decide (observe ignores it, enforce waits and retries, then

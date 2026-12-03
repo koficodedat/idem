@@ -342,12 +342,17 @@ Two pools, both measured on every admission attempt and every 5 s while a lease 
 | Pool | Capacity | Used |
 |---|---|---|
 | Docker VM | `docker info`: CPUs and memory of the VM | container stats, summed over all containers in the VM |
-| Host | cores and RAM of the machine | macOS: `sysctl`, `vm_stat` and the memory-pressure level. Linux: `/proc/stat`, `/proc/meminfo`, PSI when present |
+| Host | cores and RAM of the machine | macOS: `sysctl`, `vm_stat` (page size read from its header; it is 16 KiB on Apple Silicon), `memory_pressure`'s free percentage and the swap-out rate. Linux: `/proc/stat`, `/proc/meminfo`, PSI when present |
 
 **other = used − the part of used that idem's leases account for.** It covers dev servers, browsers, simulators,
 agent sessions and anything else. Free capacity is derived from measurement each time, never from a stored
-budget. idem does not signal or limit processes it did not start; it only waits for room. Memory pressure is the
-primary memory signal on macOS, where "used" includes cache and compression. **Proposed.**
+budget. idem does not signal or limit processes it did not start; it only waits for room.
+
+CPU "used" is utilisation over an interval of at least 1 s, never the load average (which is recorded, not
+decided on). On macOS, memory "used" is `100 − free%` from `memory_pressure`, plus the swap-out rate over the
+last interval; the kernel's pressure level only blocks admission at critical (4). A Mac that has run for days sits
+at level 2 (warning) even when idle: the owner's Mac, near idle on 2026-12-03, had 12 cores, 32 GiB, 76 MB unused,
+16 GB in the compressor and level 2. Using level 2 as a gate would admit nothing. **Proposed.**
 
 Limits of this: other load can rise after a job is admitted. Container limits (4.8.4) and the failure classes
 (4.8.6) bound the damage; they cannot prevent it.
