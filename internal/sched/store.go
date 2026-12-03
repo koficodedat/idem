@@ -371,9 +371,8 @@ func (s Store) try(ctx context.Context, t *Ticket, want Pool, decide func(Sample
 	}
 	var sm Sample
 	if s.Sample != nil {
-		if got, err := s.Sample(ctx); err == nil {
-			sm = got
-		}
+		// A partial sample (host read, Docker down) is still passed: Decide refuses on missing capacity and says so.
+		sm, _ = s.Sample(ctx)
 	}
 	leases := s.Leases()
 	if ok, why := decide(sm, leases); !ok {
