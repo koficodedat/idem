@@ -58,7 +58,8 @@ captured output.
   --format '{{json .NCPU}} {{json .MemTotal}}'`, `docker stats --no-stream --format '{{json .}}'`, the Docker Desktop
   settings keys (`Cpus`, `MemoryMiB`, `SwapMiB`, `DiskSizeMiB`, capitalised in the file), and two CPU readings a second
   apart (`iostat -c 2 -w 1` and `top -l 2 -s 1`) to see which gives a true interval utilisation. Capture the same on
-  Linux where available. Idle snapshot: done 2026-12-03 (puhls session).
+  Linux where available. Two near-idle snapshots are in `internal/sample/testdata/` (puhls and trigger sessions, 2026-12-03); a loaded
+  snapshot taken during a real gate, and the second `CPU usage` line of `top -l 2 -s 1`, are still needed.
 - [ ] **Step 2:** Record the Docker Desktop VM's CPUs and memory and the current `--parallel`/Playwright worker
   settings per repo.
 - [ ] PR (fixtures and notes only).
@@ -121,6 +122,9 @@ heartbeat every 5 s; `func (s Store) Leases() []Lease` with stale ones reaped by
 
 - [ ] Pure parsers for each command's output; the platform files only run the commands. `vm_stat` reads its page size
   from the header (16384 on Apple Silicon). Non-idem containers (no `idem.run` label) count as other in the VM pool.
+  Open: the Docker VM's host footprint (`com.apple.Virtualization.VirtualMachine`, 2.6 GB resident and 36% CPU on the
+  trigger snapshot while the container reported 8 GiB) does not equal the sum of container stats. Settle in Task 2 how
+  the host pool avoids counting the VM twice, for example by excluding the VM process from host "other".
 - [ ] Docker VM capacity from `docker info`; container use from `docker stats --no-stream`, matched to leases by the
   `idem.run` label.
 - [ ] A failing sampler returns a clear error; callers decide (observe ignores it, enforce waits and retries, then

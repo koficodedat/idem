@@ -1,0 +1,10 @@
+Processes: 797 total, 3 running, 794 sleeping, 7371 threads 
+2026/12/02 20:29:55
+Load Avg: 3.53, 3.31, 3.60 
+CPU usage: 11.78% user, 14.62% sys, 73.59% idle 
+SharedLibs: 613M resident, 135M data, 85M linkedit.
+MemRegions: 1674396 total, 4805M resident, 152M private, 5667M shared.
+PhysMem: 31G used (4356M wired, 16G compressor), 73M unused.
+VM: 445T vsize, 5703M framework vsize, 71638627(0) swapins, 77646612(0) swapouts.
+Networks: packets: 436845418/733G in, 303932702/537G out.
+Disks: 1494764509/11T read, 310326634/5451G written.
