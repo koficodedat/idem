@@ -406,3 +406,26 @@ func writeAtomic(path string, raw []byte) error {
 	}
 	return nil
 }
+
+// Waiter is a run in the queue.
+type Waiter struct {
+	Seq              int
+	Repo, Sha, RunID string
+	Since            time.Time
+}
+
+// Waiting lists the queued runs, first in line first, skipping tickets whose waiter is gone. It changes nothing.
+func (s Store) Waiting() []Waiter {
+	var out []Waiter
+	for _, t := range s.tickets() {
+		var h *lock.Holder
+		if t.ok {
+			h = &t.who
+		}
+		if lock.StaleReason(h, time.Now(), s.alive, t.age) != "" {
+			continue
+		}
+		out = append(out, Waiter{Seq: t.seq, Repo: t.who.Repo, Sha: t.who.Sha, RunID: t.who.RunID, Since: t.who.Since})
+	}
+	return out
+}

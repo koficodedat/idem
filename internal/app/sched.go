@@ -64,3 +64,17 @@ func NewMonitor(sp MonitorSpec) *load.Monitor {
 		Now:        sp.Now,
 	}
 }
+
+// QueuedRuns are this repository's runs waiting for the machine, with their position in the whole queue
+// (design §4.8.5). Empty in observe mode: nothing waits there.
+func (a *App) QueuedRuns() []load.WaiterView {
+	st := sched.Store{Dir: filepath.Join(a.StateDir, "sched"), Alive: holderAlive(a.Docker)}
+	name := filepath.Base(a.Repo.Dir)
+	var out []load.WaiterView
+	for i, w := range st.Waiting() {
+		if w.Repo == name {
+			out = append(out, load.WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Since: w.Since})
+		}
+	}
+	return out
+}

@@ -397,3 +397,23 @@ func TestContainersKeepALeaseAlive(t *testing.T) {
 		t.Errorf("no pid, no containers: lease should be reaped: %d", n)
 	}
 }
+
+func TestWaitingListsLiveTicketsInOrder(t *testing.T) {
+	s := fastStore(t.TempDir())
+	for i, r := range []string{"puhls", "trigger"} {
+		if _, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: fmt.Sprintf("r%d", i), Repo: r, Sha: "abc"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := s.Waiting()
+	if len(w) != 2 || w[0].Repo != "puhls" || w[1].Repo != "trigger" || w[0].Seq >= w[1].Seq || w[0].Sha != "abc" || w[0].Since.IsZero() {
+		t.Fatalf("%+v", w)
+	}
+	s.Alive = func(lock.Holder) bool { return false }
+	if len(s.Waiting()) != 0 {
+		t.Error("dead waiters listed")
+	}
+	if es, _ := os.ReadDir(s.Dir + "/tickets"); len(es) != 2 {
+		t.Error("Waiting must not remove anything")
+	}
+}

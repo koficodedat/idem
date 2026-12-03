@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
 	"github.com/koficodedat/idem/internal/status"
@@ -169,6 +170,15 @@ type statusReport struct {
 	GitHub  *status.Attestation `json:"github,omitempty"`
 	GHState string              `json:"githubState,omitempty"`
 	GHLogin string              `json:"githubPoster,omitempty"`
+	// Queue is this repository's runs waiting for the machine (design §4.8.5).
+	Queue []load.WaiterView `json:"queue,omitempty"`
+}
+
+func short7(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }
 
 func newStatus() *cobra.Command {
@@ -195,6 +205,7 @@ func newStatus() *cobra.Command {
 			}
 			rep.Tree, _ = a.Repo.Tree(sha)
 			rep.Latest, _ = a.Store.LatestFull(sha)
+			rep.Queue = a.QueuedRuns()
 			if r := statusRemote(a, sha); r != "" {
 				if st, err := a.GitHubStatus(cmd.Context(), sha, r); err == nil && st != nil {
 					rep.GHState, rep.GHLogin = st.State, st.CreatorLogin()
@@ -225,6 +236,9 @@ func newStatus() *cobra.Command {
 			}
 			if rep.Latest != nil {
 				fmt.Fprintf(w, "latest full run: %s, %s%s\n", rep.Latest.At.Local().Format("2006-01-02 15:04"), map[bool]string{true: "passed", false: "failed"}[rep.Latest.OK], failedNote(rep.Latest.Failed))
+			}
+			for _, q := range rep.Queue {
+				fmt.Fprintf(w, "queued: %s @ %s is waiting for the machine, position %d (idem load shows who has it)\n", q.Repo, short7(q.Sha), q.Position)
 			}
 			switch {
 			case rep.GHState == "":
