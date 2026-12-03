@@ -4,6 +4,7 @@ package load
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -40,10 +41,13 @@ type Monitor struct {
 	Stats func(context.Context) ([]sample.RunStat, error)
 	Now   func() time.Time
 	Poll  time.Duration
+	// Queue is the longest a job waits for room in enforce mode (design §4.8.5); 0 means DefaultQueue.
+	Queue time.Duration
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
 	peaks    map[string]sched.Pool // finished jobs' peaks
+	boost    map[string]float64    // weight multipliers after a memory kill
 	busy     bool                  // the host was over the ceiling at some sample during this run
 	last     sched.Sample
 	haveLast bool
@@ -93,7 +97,10 @@ var nameRe = func(run, job string) *regexp.Regexp {
 
 // Enter takes a lease for job. In observe mode it returns at once; whether enforce mode would have delayed the
 // job is recorded in the job's metrics line. A nil Monitor, or mode off, returns a nil Slot (Done is then a no-op).
-func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool) (*Slot, error) {
+//
+// In enforce mode Enter waits for room (calling wait with why while it does) and returns a *BusyError when none
+// came within the queue limit, or ctx's error when the run was cancelled.
+func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait func(string)) (*Slot, error) {
 	if !m.Enabled() {
 		return nil, nil
 	}
@@ -102,13 +109,28 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool) (*Slo
 	if native {
 		place = sched.OnHost
 	}
-	s := &Slot{m: m, job: job.Name, native: native, weight: weight, start: m.now()}
+	s := &Slot{m: m, job: job.Name, native: native, weight: weight}
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
 		Mode: string(m.Mode), WeightCPU: weight.CPU, WeightMem: weight.Mem}
-	h, err := m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha}, place, weight)
-	if err != nil {
+	var h *sched.Handle
+	var err error
+	if m.Enforcing() {
+		var queued time.Duration
+		h, queued, err = m.admit(ctx, job.Name, place, weight, wait)
+		if err != nil {
+			var busy *BusyError
+			if errors.As(err, &busy) {
+				l := s.entry
+				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
+				_ = metrics.Append(m.MetricsDir, l, l.At)
+			}
+			return nil, err
+		}
+		s.entry.QueueMs = queued.Milliseconds()
+	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha}, place, weight); err != nil {
 		return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
 	}
+	s.start = m.now()
 	s.h = h
 	m.mu.Lock()
 	if m.slots == nil {
@@ -178,9 +200,22 @@ func (s *Slot) noteBusy(cpu, mem float64) {
 }
 
 func (m *Monitor) weightFor(job *config.Job) sched.Pool {
+	var w sched.Pool
 	if job.Weight != nil {
-		return sched.Pool{CPU: job.Weight.CPU, Mem: job.Weight.Mem}
+		w = sched.Pool{CPU: job.Weight.CPU, Mem: job.Weight.Mem}
+	} else {
+		w = m.learnedWeight(job)
 	}
+	m.mu.Lock()
+	f := m.boost[job.Name]
+	m.mu.Unlock()
+	if f > 1 {
+		w.Mem = int64(float64(w.Mem) * f)
+	}
+	return w
+}
+
+func (m *Monitor) learnedWeight(job *config.Job) sched.Pool {
 	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
 	var hist []sched.Pool
 	for _, l := range lines {
@@ -328,6 +363,7 @@ func (m *Monitor) HostBusy() bool {
 // RunEnd is how the whole run finished.
 type RunEnd struct {
 	OK          bool
+	Busy        bool // a job waited limits.queue and the run was refused
 	DeadlineHit bool
 	Resource    bool
 	Passed      int
@@ -363,7 +399,7 @@ func (m *Monitor) Finish(e RunEnd) string {
 	m.mu.Lock()
 	busy := m.busy
 	m.mu.Unlock()
-	out := sched.Classify(sched.Facts{OK: e.OK, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy})
+	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
 		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)

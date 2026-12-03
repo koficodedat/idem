@@ -130,19 +130,23 @@ func TestRepoStringsAreValidated(t *testing.T) {
 
 func TestRunLinesAreQuoted(t *testing.T) {
 	_, c := render(t, fixture(t, `"test":"x","e2e":"playwright test --grep 'login: success'"`, true))
-	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test --grep 'login: success'" {
+	if got := c.Jobs["e2e"].Steps[0].Run; got != `pnpm exec playwright test --grep 'login: success' --workers "${IDEM_CPUS:-2}"` {
 		t.Errorf("e2e run %q", got)
 	}
 }
 
 func TestOwnPlaywrightScriptKept(t *testing.T) {
 	_, c := render(t, fixture(t, `"test":"x","e2e":"playwright test --trace off"`, true))
-	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test --trace off" {
+	if got := c.Jobs["e2e"].Steps[0].Run; got != `pnpm exec playwright test --trace off --workers "${IDEM_CPUS:-2}"` {
 		t.Errorf("e2e run %q", got)
 	}
 	_, c = render(t, fixture(t, `"test":"x","e2e":"node scripts/e2e.ts"`, true))
-	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test" {
+	if got := c.Jobs["e2e"].Steps[0].Run; got != `pnpm exec playwright test --workers "${IDEM_CPUS:-2}"` {
 		t.Errorf("wrapper e2e run %q", got)
+	}
+	_, c = render(t, fixture(t, `"test":"x","e2e":"playwright test --workers=3"`, true))
+	if got := c.Jobs["e2e"].Steps[0].Run; got != "pnpm exec playwright test --workers=3" {
+		t.Errorf("the repo's own worker count must win: %q", got)
 	}
 }
 

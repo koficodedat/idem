@@ -7,11 +7,14 @@ const (
 	OutcomeLoadAffected  = "load-affected"      // failed or timed out while the host was over its ceiling
 	OutcomeResource      = "resource"           // out of memory or disk: the job did not get what it needed
 	OutcomeCancelledDead = "cancelled-deadline" // limits.run ended the run before all jobs finished
+	OutcomeBusy          = "machine-busy"       // enforce: no room within limits.queue; never a gate failure or a pass
 )
 
 // Facts is what Classify needs to know about a finished run.
 type Facts struct {
 	OK bool
+	// Busy is a run refused for room: it waited limits.queue and never got the machine.
+	Busy bool
 	// DeadlineHit is limits.run ending the run (not the user cancelling).
 	DeadlineHit bool
 	// ResourceExhausted is an OOM-killed container or an out-of-space error.
@@ -26,6 +29,8 @@ func Classify(f Facts) string {
 	switch {
 	case f.OK:
 		return OutcomePass
+	case f.Busy:
+		return OutcomeBusy
 	case f.ResourceExhausted:
 		return OutcomeResource
 	case f.DeadlineHit:

@@ -376,20 +376,26 @@ Limits of this: other load can rise after a job is admitted. Container limits (4
 - Otherwise the weight is the p90 of the job's peak container CPU and memory over its last 10 runs (from the
   metrics log, 4.8.9). With no history, a default per job type applies. **Proposed.**
 - The container gets `--cpus` from the weight and `--memory` at 125% of the memory weight. **Proposed.**
-- `init` ties Playwright's worker count to the CPU weight rather than a fixed number.
+- `init` ties Playwright's worker count to the CPU weight rather than a fixed number: the generated e2e step passes
+  `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the job's whole CPU weight in `enforce` only (in
+  `observe` a job sees nothing new). A repo's own `--workers` is kept.
+- The run clock (`limits.run`) starts at the first admission in `enforce`; in `observe` and `off` it starts with the
+  run as before.
 
 #### 4.8.5 Waiting and refusing
 
 While queued the live view shows who holds the machine: "queued behind puhls e2e @ 3f1c2ab (2m10s), position 2";
 `idem status` shows the same. A run still queued after `limits.queue` (default 15m) is **refused with exit 3**
 ("machine busy"), the push stays blocked, and the message names the holders and an estimate from their typical
-durations. It is never recorded as a failed gate and never writes a pass record. The `--no-verify` rule of §2 is
-unchanged.
+durations. It is never recorded as a failed gate and never writes a pass record: no run record is written, only
+the metrics log hears of it (outcome `machine-busy`). The pre-push hook exits 3 and says so, distinct from its exit
+2 for a precondition (nothing ran, fix something); `idem run` exits 3 too. The `--no-verify` rule of §2 is unchanged.
 
 #### 4.8.6 Failure classes
 
-- Container killed for memory (OOM), or a Docker error showing exhaustion: a **resource failure**. The run
-  requeues once with the weight raised by 50%; a second kill ends it with exit 3 and the job's peak figures.
+- Container killed for memory (OOM, `docker inspect` says `OOMKilled`): a **resource failure**. In `enforce` the job
+  is admitted again once, with its memory weight raised by 50% (its steps rerun from the first); a second kill ends
+  the run with exit 3 and the job's peak figures. In `observe` nothing is retried; the job is classed `resource`.
 - A run or job that fails or times out while host load was above the ceiling is **load-affected**, not a plain
   gate failure. Reports show the class, the load and the failing tests. It is still a failure: no pass record, no
   status. There is no automatic retry in this update.

@@ -70,7 +70,7 @@ func lines(t *testing.T, m *Monitor) []metrics.Line {
 func TestObserveNeverDelaysButRecordsWhatEnforceWouldDo(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return busyHost(), nil }, nil))
 	start := time.Now()
-	s, err := m.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 4, Mem: 8 * gib}}, false)
+	s, err := m.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 4, Mem: 8 * gib}}, false, nil)
 	if err != nil || s == nil {
 		t.Fatal(s, err)
 	}
@@ -99,7 +99,7 @@ func TestObserveNeverDelaysButRecordsWhatEnforceWouldDo(t *testing.T) {
 
 func TestQuietMachineWouldNotDelay(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return idle(), nil }, nil))
-	s, _ := m.Enter(context.Background(), job("lint"), false)
+	s, _ := m.Enter(context.Background(), job("lint"), false, nil)
 	s.Done(JobEnd{OK: true})
 	if l := lines(t, m)[0]; l.WouldDelay != "" || l.WeightCPU != DefaultWeight.CPU {
 		t.Errorf("%+v", l)
@@ -116,7 +116,7 @@ func TestPeaksMatchOnlyTheJobsOwnContainers(t *testing.T) {
 		}, nil
 	}
 	m := newMon(t, nil, stats)
-	s, _ := m.Enter(context.Background(), job("a"), false)
+	s, _ := m.Enter(context.Background(), job("a"), false, nil)
 	time.Sleep(80 * time.Millisecond)
 	s.Done(JobEnd{OK: true})
 	m.Finish(RunEnd{OK: true, Passed: 1, Total: 1})
@@ -145,9 +145,9 @@ func TestWeightIsLearnedFromHistoryAndDeclaredWins(t *testing.T) {
 
 func TestFailureOnABusyHostIsLoadAffected(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return busyHost(), nil }, nil))
-	a, _ := m.Enter(context.Background(), job("a"), false)
+	a, _ := m.Enter(context.Background(), job("a"), false, nil)
 	a.Done(JobEnd{OK: false})
-	b, _ := m.Enter(context.Background(), job("b"), false)
+	b, _ := m.Enter(context.Background(), job("b"), false, nil)
 	b.Done(JobEnd{OK: true})
 	byJob := map[string]string{}
 	for _, l := range lines(t, m) {
@@ -175,7 +175,7 @@ func TestFailureOnABusyHostIsLoadAffected(t *testing.T) {
 
 func TestQuietFailureIsAGateFailure(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return idle(), nil }, nil))
-	a, _ := m.Enter(context.Background(), job("a"), false)
+	a, _ := m.Enter(context.Background(), job("a"), false, nil)
 	a.Done(JobEnd{OK: false})
 	if l := lines(t, m)[0]; l.Outcome != sched.OutcomeGate {
 		t.Errorf("%s", l.Outcome)
@@ -185,7 +185,7 @@ func TestQuietFailureIsAGateFailure(t *testing.T) {
 func TestOffModeDoesNothing(t *testing.T) {
 	m := newMon(t, func(context.Context) (sched.Sample, error) { return idle(), nil }, nil)
 	m.Mode = userconfig.Off
-	s, err := m.Enter(context.Background(), job("a"), false)
+	s, err := m.Enter(context.Background(), job("a"), false, nil)
 	if s != nil || err != nil {
 		t.Fatal(s, err)
 	}
@@ -204,7 +204,7 @@ func TestOffModeDoesNothing(t *testing.T) {
 
 func TestSamplerFailureDoesNotFailTheRun(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return sched.Sample{}, os.ErrNotExist }, nil))
-	s, err := m.Enter(context.Background(), job("a"), true)
+	s, err := m.Enter(context.Background(), job("a"), true, nil)
 	if err != nil || s == nil {
 		t.Fatal(s, err)
 	}
@@ -217,7 +217,7 @@ func TestSamplerFailureDoesNotFailTheRun(t *testing.T) {
 
 func TestNativeTakesAHostLease(t *testing.T) {
 	m := newMon(t, nil, nil)
-	s, _ := m.Enter(context.Background(), job("a"), true)
+	s, _ := m.Enter(context.Background(), job("a"), true, nil)
 	if ls := m.Store.Leases(); len(ls) != 1 || ls[0].Place != sched.OnHost {
 		t.Errorf("%+v", ls)
 	}
@@ -236,7 +236,7 @@ func TestEnterNeverSamplesItself(t *testing.T) {
 	}, nil)
 	m.Start()
 	start := time.Now()
-	s, _ := m.Enter(context.Background(), job("a"), false)
+	s, _ := m.Enter(context.Background(), job("a"), false, nil)
 	if time.Since(start) > 200*time.Millisecond {
 		t.Fatal("Enter waited for a sample")
 	}

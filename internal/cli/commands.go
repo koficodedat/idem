@@ -81,6 +81,9 @@ func newRun() *cobra.Command {
 			if out == nil || runner.IsPrecondition(runErr) {
 				return &ExitError{Code: ExitUsage, Err: runErr} // nothing ran: nothing recorded or posted
 			}
+			if load.IsRefusal(runErr) {
+				return &ExitError{Code: ExitRefused, Err: runErr} // the machine ended it: not a failed gate, nothing recorded
+			}
 			res := out.Result
 			ok := res.OK && runErr == nil
 			verdict := fmt.Sprintf("idem: %s in %s", map[bool]string{true: "passed", false: "FAILED"}[ok], res.Duration.Round(1e8))

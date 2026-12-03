@@ -188,6 +188,11 @@ func (d *Detected) jobs() []Job {
 		if e2e := d.Scripts["e2e"]; strings.HasPrefix(e2e, "playwright test") && safeRunRe.MatchString(e2e) && !strings.ContainsAny(e2e, ";&|`$<>") {
 			run = "pnpm exec " + e2e
 		}
+		// The worker count follows the job's CPU weight (IDEM_CPUS, set when the scheduler enforces), not a fixed
+		// number; 2 is the fallback when it is not set. A repo's own --workers wins.
+		if !strings.Contains(run, "--workers") {
+			run += ` --workers "${IDEM_CPUS:-2}"`
+		}
 		add("e2e", run, Job{E2E: true})
 	}
 	return jobs

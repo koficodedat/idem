@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/git"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/runner"
 )
 
@@ -18,6 +19,9 @@ const (
 	HookOK      = 0
 	HookFailed  = 1
 	HookRefused = 2
+	// HookBusy: the machine had no room within limits.queue, or a job was killed for memory twice (design §4.8.5).
+	// Distinct from HookRefused so a script can tell "try again later" from "fix something".
+	HookBusy = 3
 )
 
 // PrePush is the pre-push hook: run the gates on the pushed commit before git sends it (design §2).
@@ -63,6 +67,9 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	case errors.Is(err, runner.ErrImageMissing):
 		a.View.Footer("idem: " + err.Error() + ". The hook never pulls (a first pull can take minutes); pull, then push again.")
 		return HookRefused
+	case load.IsRefusal(err):
+		a.View.Footer("idem: " + err.Error() + " The push is cancelled; nothing was recorded or posted.")
+		return HookBusy
 	case out == nil || runner.IsPrecondition(err):
 		// Nothing ran (unpinned image, no image for this platform, idem too old, Docker failing at setup…):
 		// nothing is recorded or posted, so another machine's valid status is never overwritten.

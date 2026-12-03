@@ -417,3 +417,31 @@ func TestWaitingListsLiveTicketsInOrder(t *testing.T) {
 		t.Error("Waiting must not remove anything")
 	}
 }
+
+func TestAdmitAsRecordsThePlace(t *testing.T) {
+	s := fastStore(t.TempDir())
+	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"})
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, OnHost, Pool{CPU: 1}, atMost(1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	if ls := s.Leases(); len(ls) != 1 || ls[0].Place != OnHost {
+		t.Errorf("%+v", ls)
+	}
+}
+
+func TestQueuedMessageNamesWhoIsAheadAndThePosition(t *testing.T) {
+	s := fastStore(t.TempDir())
+	if _, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r0", Repo: "puhls", Sha: "3f1c2abdeadbeef"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "trigger"})
+	var got string
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, _ = s.Admit(ctx, tk, Pool{}, atMost(9), func(m string) { got = m })
+	if got != "queued behind puhls @ 3f1c2ab, position 2" {
+		t.Errorf("%q", got)
+	}
+}

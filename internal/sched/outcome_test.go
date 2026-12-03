@@ -16,6 +16,7 @@ func TestClassify(t *testing.T) {
 		{"oom on a busy host is still resource", Facts{ResourceExhausted: true, HostBusy: true}, OutcomeResource},
 		{"deadline", Facts{DeadlineHit: true}, OutcomeCancelledDead},
 		{"deadline on a busy host is still the deadline", Facts{DeadlineHit: true, HostBusy: true}, OutcomeCancelledDead},
+		{"refused for room", Facts{Busy: true, HostBusy: true}, OutcomeBusy},
 		{"oom then deadline", Facts{ResourceExhausted: true, DeadlineHit: true}, OutcomeResource},
 	} {
 		if got := Classify(c.f); got != c.want {

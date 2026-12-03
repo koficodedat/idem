@@ -309,6 +309,11 @@ func (s Store) lastAdmit() time.Time {
 // the job, then takes a lease for want. It returns ctx's error if ctx ends first, and then t is gone. note
 // receives why the run is waiting (queue position, or decide's reason) when that changes, and every 30 s.
 func (s Store) Admit(ctx context.Context, t *Ticket, want Pool, decide func(Sample, []Lease) (bool, string), note func(string)) (*Handle, error) {
+	return s.AdmitAs(ctx, t, InVM, want, decide, note)
+}
+
+// AdmitAs is Admit for a lease at place (a native run loads the host only).
+func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, want Pool, decide func(Sample, []Lease) (bool, string), note func(string)) (*Handle, error) {
 	if note == nil {
 		note = func(string) {}
 	}
@@ -316,7 +321,7 @@ func (s Store) Admit(ctx context.Context, t *Ticket, want Pool, decide func(Samp
 	var lastNote time.Time
 	wait := or(s.PollMin, DefaultPollMin)
 	for {
-		h, why, err := s.try(ctx, t, want, decide)
+		h, why, err := s.try(ctx, t, place, want, decide)
 		if err != nil {
 			t.Cancel()
 			return nil, err
@@ -343,7 +348,7 @@ func (s Store) Admit(ctx context.Context, t *Ticket, want Pool, decide func(Samp
 }
 
 // try is one pass under the admit lock: a lease, or the reason there is none yet.
-func (s Store) try(ctx context.Context, t *Ticket, want Pool, decide func(Sample, []Lease) (bool, string)) (*Handle, string, error) {
+func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decide func(Sample, []Lease) (bool, string)) (*Handle, string, error) {
 	rel, err := s.lock(ctx, t.who, nil)
 	if err != nil {
 		return nil, "", err
@@ -364,7 +369,11 @@ func (s Store) try(ctx context.Context, t *Ticket, want Pool, decide func(Sample
 	}
 	if len(ahead) > 0 {
 		who := ahead[0].who
-		return nil, fmt.Sprintf("queued, %d ahead (next: %s)", len(ahead), orStr(who.Repo, "another run")), nil
+		sha := ""
+		if who.Sha != "" {
+			sha = " @ " + who.Sha[:min(len(who.Sha), 7)]
+		}
+		return nil, fmt.Sprintf("queued behind %s%s, position %d", orStr(who.Repo, "another run"), sha, len(ahead)+1), nil
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
 		return nil, "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart", nil
@@ -378,7 +387,7 @@ func (s Store) try(ctx context.Context, t *Ticket, want Pool, decide func(Sample
 	if ok, why := decide(sm, leases); !ok {
 		return nil, why, nil
 	}
-	h, err := s.start(t.who, InVM, want)
+	h, err := s.start(t.who, place, want)
 	if err != nil {
 		return nil, "", err
 	}

@@ -170,6 +170,9 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	logDir := a.Store.LogsDir(o.Sha, runID)
 	mon := a.Monitor(runID)
 	mon.Sha = o.Sha
+	if c.Limits.Queue > 0 {
+		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
+	}
 	mon.Start() // a first reading is ready by the time the first job starts
 	defer mon.Stop()
 	res, runErr := runner.Run(ctx, runner.Options{
@@ -183,6 +186,13 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		return nil, runErr
 	}
 	out.Result = res
+	if load.IsRefusal(runErr) {
+		// The machine, not the code, ended this run: nothing is recorded or posted (design §4.8.5), so a later
+		// pass or another machine's status stands. Only the measurement log hears of it.
+		var resErr *load.ResourceError
+		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+		return out, runErr
+	}
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
 		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder)}
 	if o.Native {

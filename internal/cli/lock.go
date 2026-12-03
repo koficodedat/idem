@@ -120,7 +120,14 @@ func newLock() *cobra.Command {
 			mon.Sha = ""
 			mon.Start()
 			defer mon.Stop()
-			slot, _ := mon.Enter(ctx, job, true)
+			slot, err := mon.Enter(ctx, job, true, func(why string) { fmt.Fprintln(cmd.ErrOrStderr(), "idem: waiting for the machine: "+why) })
+			if err != nil {
+				var busy *load.BusyError
+				if errors.As(err, &busy) {
+					return &ExitError{Code: ExitRefused, Err: err} // the command did not run
+				}
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
 			cmdOK := false
 			defer func() { slot.Done(load.JobEnd{OK: cmdOK}) }()
 			if err := child.Start(); err != nil {
