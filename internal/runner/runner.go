@@ -22,6 +22,7 @@ import (
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/imageinputs"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/plan"
 	"github.com/koficodedat/idem/internal/ui"
@@ -76,7 +77,17 @@ type Options struct {
 	// CAFile is a private CA certificate on this machine (from the host's IDEM_CA), mounted read-only into jobs.
 	// It is a machine setting, never read from the committed config: a PR must not choose host files to mount.
 	CAFile string
+	// Monitor is the machine scheduler's view of this run (design §4.8); nil, or mode off, means none.
+	Monitor *load.Monitor
 }
+
+// ErrRunDeadline is what errors.Is matches when limits.run ended the run.
+var ErrRunDeadline = errors.New("run deadline")
+
+type runDeadline struct{ limit time.Duration }
+
+func (e runDeadline) Error() string        { return fmt.Sprintf("run exceeded %s", e.limit) }
+func (e runDeadline) Is(target error) bool { return target == ErrRunDeadline }
 
 // JobResult is one job's outcome.
 type JobResult struct {
@@ -217,7 +228,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if err := runCtx.Err(); err != nil {
 		res.OK = false
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return res, fmt.Errorf("run exceeded %s", o.Config.Limits.Run)
+			return res, runDeadline{o.Config.Limits.Run}
 		}
 		return res, err
 	}
@@ -243,6 +254,8 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		defer release()
 	}
+	slot, _ := o.Monitor.Enter(ctx, job, o.Native) // observe never waits; nil when the scheduler is off
+	defer func() { slot.Done(load.JobEnd{OK: r.OK}) }()
 	o.View.Started(job.Name)
 	start := time.Now()
 	timeout := job.Timeout

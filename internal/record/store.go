@@ -28,6 +28,9 @@ type JobRec struct {
 	Ms      int64             `json:"ms"`
 	OK      bool              `json:"ok"`
 	Outputs map[string]string `json:"outputs,omitempty"`
+	// What the job's containers peaked at (run records only; scheduler §4.8): cores and bytes.
+	PeakCPU float64 `json:"peakCpu,omitempty"`
+	PeakMem int64   `json:"peakMem,omitempty"`
 }
 
 // Pass is a pass record (design §6.2): the reproducible part of a green full container run.
@@ -66,6 +69,12 @@ type Run struct {
 	Platform string `json:"platform,omitempty"`
 	Digest   string `json:"digest,omitempty"`
 	Idem     string `json:"idem,omitempty"`
+	// Scheduler fields (design §4.8, §6.4). Outcome is pass, gate, load-affected, resource or cancelled-deadline;
+	// absent when the scheduler was off. QueueMs is the wait for the machine (0 in observe). HostBusy says the host
+	// was over the ceiling at some point in the run.
+	Outcome  string `json:"outcome,omitempty"`
+	QueueMs  int64  `json:"queueMs,omitempty"`
+	HostBusy bool   `json:"hostBusy,omitempty"`
 }
 
 // Store is the record directory, <git-common-dir>/idem.

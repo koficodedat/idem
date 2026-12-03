@@ -43,7 +43,7 @@ func (o Options) os() string {
 func (o Options) run(ctx context.Context, name string, args ...string) (string, error) {
 	r := o.Run
 	if r == nil {
-		r = execRun
+		r = ExecRun
 	}
 	b, err := r(ctx, name, args...)
 	return string(b), err
@@ -65,7 +65,8 @@ func (o Options) now() time.Time {
 	return time.Now()
 }
 
-func execRun(ctx context.Context, name string, args ...string) ([]byte, error) {
+// ExecRun is the default Runner: it runs the command and returns stdout.
+func ExecRun(ctx context.Context, name string, args ...string) ([]byte, error) {
 	var out, errb bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = &out, &errb
