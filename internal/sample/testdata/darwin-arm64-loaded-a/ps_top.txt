@@ -1,0 +1,16 @@
+  PID  %CPU %MEM    RSS COMM
+30045 260.6 13.2 4434496 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+97707  91.5  3.0 1020096 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/158.0.8127.108/Helpers/Google Chrome Helper (Aperitif Renderer).app/Contents/MacOS/Google Chrome Helper (Aperitif Renderer)
+  393  25.4  0.3  98016 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+    1  24.3  0.0  12448 /sbin/launchd
+19247  19.0  1.1 355568 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+43950  16.6  0.0    464 yes
+43931  15.7  0.0    464 yes
+43951  14.7  0.0    464 yes
+43915  12.7  0.0    464 yes
+43945  12.6  0.0    464 yes
+43932  11.8  0.0    464 yes
+19273  11.7  0.3 116448 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/158.0.8127.108/Helpers/Google Chrome Helper (Aperitif).app/Contents/MacOS/Google Chrome Helper (Aperitif)
+43926  11.5  0.0    464 yes
+43941  11.3  0.0    464 yes
+43914  11.2  0.0    464 yes
