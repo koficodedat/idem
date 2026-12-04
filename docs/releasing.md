@@ -6,7 +6,7 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
 1. **Tag and publish the binaries.** On an up-to-date `main` with green CI:
 
    ```sh
-   git tag -a v0.1.0 -m "idem 0.1.0" && git push origin v0.1.0
+   git tag -a v<version> -m "idem <version>" && git push origin v<version>
    GITHUB_TOKEN=$(gh auth token) goreleaser release --clean
    ```
 
@@ -17,7 +17,7 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
    `setup/action.yml` and `verify/action.yml`, open a PR, merge it, then tag the merge commit:
 
    ```sh
-   git tag -a actions-v0.1.0 -m "actions for idem 0.1.0" <merge sha> && git push origin actions-v0.1.0
+   git tag -a actions-v<version> -m "actions for idem <version>" <merge sha> && git push origin actions-v<version>
    ```
 
    `idem init` resolves `actions-v<its version>` to that commit and pins `koficodedat/idem/setup@<sha>` and
