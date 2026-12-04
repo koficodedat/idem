@@ -4,6 +4,7 @@ package metrics
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,17 +159,44 @@ func Read(dir string, since time.Time) ([]Line, error) {
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), 1<<20)
-		for sc.Scan() {
-			var l Line
-			if json.Unmarshal(sc.Bytes(), &l) != nil || l.V < 1 || l.V > Version || l.At.Before(since) {
-				continue
+		br := bufio.NewReaderSize(f, 64<<10)
+		for {
+			raw, err := readLine(br, 1<<20)
+			if len(raw) > 0 {
+				var l Line
+				if json.Unmarshal(raw, &l) == nil && l.V >= 1 && l.V <= Version && !l.At.Before(since) {
+					out = append(out, l)
+				}
 			}
-			out = append(out, l)
+			if err != nil {
+				break
+			}
 		}
 		f.Close()
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
 	return out, nil
+}
+
+// readLine returns the next line without its newline. A line longer than max is skipped whole (nil, nil), so one
+// foreign line cannot hide the measurements after it. The error is io.EOF at the end of the file.
+func readLine(br *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	over := false
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if !over {
+			line = append(line, chunk...)
+			if len(line) > max {
+				over, line = true, nil
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if over {
+			return nil, err
+		}
+		return bytes.TrimRight(line, "\r\n"), err
+	}
 }

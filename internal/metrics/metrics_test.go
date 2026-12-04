@@ -109,3 +109,16 @@ func TestConcurrentAppendsNeverInterleave(t *testing.T) {
 		t.Errorf("%d of 400 lines survived", len(got))
 	}
 }
+
+func TestOversizedForeignLineDoesNotHideLaterLines(t *testing.T) {
+	dir := t.TempDir()
+	_ = Append(dir, Line{Kind: KindJob, Run: "before", At: t0}, t0)
+	f, _ := os.OpenFile(filepath.Join(dir, "2026-12.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
+	fmt.Fprintln(f, strings.Repeat("x", 3<<20))
+	f.Close()
+	_ = Append(dir, Line{Kind: KindJob, Run: "after", At: t0.Add(time.Minute)}, t0)
+	got, err := Read(dir, t0.Add(-time.Hour))
+	if err != nil || len(got) != 2 || got[1].Run != "after" {
+		t.Errorf("%v %+v", err, got)
+	}
+}

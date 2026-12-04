@@ -298,3 +298,30 @@ func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
 		t.Errorf("nil monitor: %q", got)
 	}
 }
+
+func TestEnforceRefusesWhenAnExclusiveLockStaysHeld(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 300*time.Millisecond)
+	cfg, err := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {exclusive: e2e, steps: [{run: 'true'}]}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := t.TempDir()
+	alive := func(lock.Holder) bool { return true }
+	rel, err := lock.Acquire(context.Background(), locks, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, alive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	start := time.Now()
+	res, err := Run(context.Background(), Options{
+		Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", Tree: "tree", Mode: plan.Full, Native: true, Parallel: 1,
+		View: &ui.Plain{W: io.Discard}, RunID: "R", LockDir: locks, LogDir: filepath.Join(t.TempDir(), "logs"), Monitor: mon, Alive: alive,
+	})
+	if !load.IsRefusal(err) || res.OK {
+		t.Fatalf("a lock held past limits.queue is a refusal (exit 3): %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("waited %s", time.Since(start))
+	}
+}

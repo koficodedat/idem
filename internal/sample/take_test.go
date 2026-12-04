@@ -186,3 +186,23 @@ func TestSwapBaselineOnlyAdvancesAfterASecond(t *testing.T) {
 		t.Errorf("rate %v, want %v", got, want)
 	}
 }
+
+func TestSwapRateUnderASecondKeepsTheLastMeasuredRate(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "s.json")
+	now := time.Unix(1000, 0)
+	o := Options{StateFile: state, Now: func() time.Time { return now }}
+	o.swapRate(100, 4096)
+	now = now.Add(2 * time.Second)
+	want := 1000.0 * 4096 / 2
+	if got := o.swapRate(1100, 4096); !near(got, want) {
+		t.Fatalf("rate %v, want %v", got, want)
+	}
+	now = now.Add(200 * time.Millisecond)
+	if got := o.swapRate(1200, 4096); !near(got, want) {
+		t.Errorf("a quick second reader must see the last rate, not 0: %v", got)
+	}
+	left, _ := filepath.Glob(filepath.Join(filepath.Dir(state), ".samples-*"))
+	if len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}

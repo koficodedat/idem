@@ -132,13 +132,13 @@ func TestWeightIsLearnedFromHistoryAndDeclaredWins(t *testing.T) {
 		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: float64(i), PeakMem: int64(i) * gib, At: t0.Add(-time.Duration(i) * time.Hour)}, t0)
 	}
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "other", Job: "e2e", PeakCPU: 99, PeakMem: 99 * gib, At: t0}, t0)
-	if w := m.weightFor(job("e2e")); w.CPU != 9 || w.Mem != 9*gib {
+	if w, _ := m.weightFor(job("e2e")); w.CPU != 9 || w.Mem != 9*gib {
 		t.Errorf("learned weight %+v", w)
 	}
-	if w := m.weightFor(job("nohistory")); w != DefaultWeight {
+	if w, _ := m.weightFor(job("nohistory")); w != DefaultWeight {
 		t.Errorf("default weight %+v", w)
 	}
-	if w := m.weightFor(&config.Job{Name: "e2e", Weight: &config.Weight{CPU: 2, Mem: 1 * gib}}); w.CPU != 2 || w.Mem != 1*gib {
+	if w, _ := m.weightFor(&config.Job{Name: "e2e", Weight: &config.Weight{CPU: 2, Mem: 1 * gib}}); w.CPU != 2 || w.Mem != 1*gib {
 		t.Errorf("declared weight %+v", w)
 	}
 }

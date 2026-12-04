@@ -280,9 +280,25 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 	defer logf.Close()
 	if job.Exclusive != "" {
 		me := lock.Holder{PID: os.Getpid(), RunID: o.RunID, Repo: filepath.Base(o.Repo.Dir), Sha: o.Sha}
-		release, err := lock.Acquire(ctx, o.LockDir, job.Exclusive, me, o.Alive, func(s string) { o.View.Waiting(job.Name, s) })
+		lstart := time.Now()
+		var lwhy string
+		lctx, lcancel := o.Monitor.BoundLockWait(ctx)
+		release, err := lock.Acquire(lctx, o.LockDir, job.Exclusive, me, o.Alive, func(s string) { lwhy = s; o.View.Waiting(job.Name, s) })
+		// Also on success: a lock taken just after the queue limit ran out is still a refusal.
+		if err = o.Monitor.LockWaitErr(ctx, lctx, err, lstart, lwhy); err != nil && release != nil {
+			release()
+		}
+		lcancel()
 		if err != nil {
-			r.Reason = "while waiting for the " + job.Exclusive + " lock: " + err.Error()
+			var busy *load.BusyError
+			if errors.As(err, &busy) {
+				r.Reason, r.Fatal = busy.Error(), busy
+				if o.abort != nil {
+					o.abort(busy)
+				}
+			} else {
+				r.Reason = "while waiting for the " + job.Exclusive + " lock: " + err.Error()
+			}
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
