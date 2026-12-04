@@ -223,6 +223,24 @@ func TestLockWaitIsBoundedByTheQueueInEnforceOnly(t *testing.T) {
 	}
 }
 
+func TestLockTakenAfterTheQueueLimitIsStillARefusal(t *testing.T) {
+	m := newMon(t, nil, nil)
+	m.Mode = userconfig.Enforce
+	m.Queue = 20 * time.Millisecond
+	bound, cancel := m.BoundLockWait(context.Background())
+	defer cancel()
+	<-bound.Done()
+	err := m.LockWaitErr(context.Background(), bound, nil, time.Now(), "")
+	if !IsRefusal(err) {
+		t.Fatalf("a lock acquired after the bound expired must be refused, got %v", err)
+	}
+	live, lcancel := m.BoundLockWait(context.Background())
+	defer lcancel()
+	if err := m.LockWaitErr(context.Background(), live, nil, time.Now(), ""); err != nil {
+		t.Errorf("an on-time acquisition is unchanged: %v", err)
+	}
+}
+
 func TestDefaultGuessStaysAGuessEvenIfHistoryAppearsMidEnter(t *testing.T) {
 	m := newMon(t, nil, nil)
 	j := &config.Job{Name: "fresh"}

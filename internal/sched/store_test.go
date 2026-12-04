@@ -479,3 +479,30 @@ func TestSampleFinishedAfterTheDeadlineDoesNotAdmit(t *testing.T) {
 		t.Errorf("%d leases", n)
 	}
 }
+
+func TestLeaseCheckFinishedAfterTheDeadlineDoesNotAdmit(t *testing.T) {
+	s := fastStore(t.TempDir())
+	other, err := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0"}, OnHost, Pool{CPU: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	ctx, cancel := context.WithCancel(context.Background())
+	tk, err := s.Ticket(ctx, lock.Holder{PID: os.Getpid(), RunID: "r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Alive = func(h lock.Holder) bool {
+		if h.RunID == "r0" {
+			cancel() // the lease check runs past the deadline
+		}
+		return true
+	}
+	if h, err := s.Admit(ctx, tk, Pool{CPU: 1}, atMost(2), nil); err == nil {
+		h.Release()
+		t.Fatal("admitted after the queue deadline")
+	}
+	if n := len(s.Leases()); n != 1 {
+		t.Errorf("%d leases, want only the first run's", n)
+	}
+}

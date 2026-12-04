@@ -284,8 +284,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		var lwhy string
 		lctx, lcancel := o.Monitor.BoundLockWait(ctx)
 		release, err := lock.Acquire(lctx, o.LockDir, job.Exclusive, me, o.Alive, func(s string) { lwhy = s; o.View.Waiting(job.Name, s) })
-		if err != nil {
-			err = o.Monitor.LockWaitErr(ctx, lctx, err, lstart, lwhy)
+		// Also on success: a lock taken just after the queue limit ran out is still a refusal.
+		if err = o.Monitor.LockWaitErr(ctx, lctx, err, lstart, lwhy); err != nil && release != nil {
+			release()
 		}
 		lcancel()
 		if err != nil {

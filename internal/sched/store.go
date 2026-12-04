@@ -391,6 +391,9 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decid
 		}
 	}
 	leases := s.Leases()
+	if err := ctx.Err(); err != nil {
+		return nil, "", err // a lease check that ended after the queue deadline must not admit
+	}
 	if ok, why := decide(sm, leases); !ok {
 		return nil, why, nil
 	}
