@@ -58,7 +58,7 @@ func render(t *testing.T, dir string) (map[string][]byte, *config.Config) {
 	return files, c
 }
 
-func TestDulyShaped(t *testing.T) {
+func TestBetaShaped(t *testing.T) {
 	files, c := render(t, fixture(t, `"check":"biome check .","typecheck":"tsc","test":"vitest run","build":"vite build","e2e":"node e2e.ts"`, true))
 	p, err := plan.Build(c, plan.Full, nil)
 	if err != nil {
@@ -94,7 +94,7 @@ func TestDulyShaped(t *testing.T) {
 	}
 }
 
-func TestAddoShapedHasSim(t *testing.T) {
+func TestAlphaShapedHasSim(t *testing.T) {
 	_, c := render(t, fixture(t, `"check":"x","typecheck":"x","test":"x","test:sim":"x","build":"x"`, true))
 	if c.Jobs["sim"] == nil || c.Jobs["sim"].Needs[0] != "unit" || c.Jobs["build"].Needs[0] != "sim" {
 		t.Errorf("sim job %+v build %+v", c.Jobs["sim"], c.Jobs["build"])
