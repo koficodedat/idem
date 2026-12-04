@@ -89,8 +89,8 @@ func ParseMemoryPressure(text string) (MemoryPressure, error) {
 
 var topCPU = regexp.MustCompile(`CPU usage:\s*([0-9.]+)% user,\s*([0-9.]+)% sys,\s*([0-9.]+)% idle`)
 
-// ParseTopCPU returns the busy fraction (0..1) from the LAST "CPU usage" line: with `top -l 2 -s 1` the first
-// sample is since boot, only the second covers an interval.
+// ParseTopCPU returns the busy fraction (0..1) from the LAST "CPU usage" line: with `top -l 2 -s 1` only the
+// second sample is sure to cover a full interval.
 func ParseTopCPU(text string) (float64, error) {
 	all := topCPU.FindAllStringSubmatch(text, -1)
 	if len(all) == 0 {

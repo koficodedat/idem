@@ -1,0 +1,6 @@
+hw.ncpu: 12
+hw.memsize: 34359738368
+hw.physicalcpu: 12
+vm.loadavg: { 58.96 19.24 8.95 }
+kern.memorystatus_vm_pressure_level: 2
+14:58  up 17:48, 1 user, load averages: 58.96 19.24 8.95
