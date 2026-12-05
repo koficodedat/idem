@@ -118,6 +118,12 @@ func TestPostDeployErrors(t *testing.T) {
 		{"unnamed post-deploy job", head + pdJobs + "post-deploy: {}\n", `jobs.e2e-hosted: post-deploy job is named by no target`},
 		{"ordinary needs post-deploy", head + "jobs:\n  e2e-hosted: {post-deploy: true, steps: [{run: x}]}\n  a: {needs: [e2e-hosted], steps: [{run: x}]}\npost-deploy:\n  alpha:\n    on: push\n    url: https://example.dev\n    steps:\n      - jobs: [e2e-hosted]\n" + goodMatch, "jobs.a.needs: ordinary job can't need post-deploy job"},
 		{"post-deploy and live", head + "jobs:\n  a: {post-deploy: true, live: true, steps: [{run: x}]}\npost-deploy:\n  alpha:\n    on: push\n    url: https://example.dev\n    steps:\n      - jobs: [a]\n" + goodMatch, "jobs.a: post-deploy and live can't be combined"},
+		{"http wait url", pdTarget(pdJobs, ok+"      - wait: {url: \"http://example.dev/up\"}\n"), "post-deploy.alpha.steps[1].wait.url: "},
+		{"wait url userinfo", pdTarget(pdJobs, ok+"      - wait: {url: \"https://u:pw@example.dev\"}\n"), "post-deploy.alpha.steps[1].wait.url: "},
+		{"wait url empty host", pdTarget(pdJobs, ok+"      - wait: {url: \"https:///x\"}\n"), "post-deploy.alpha.steps[1].wait.url: "},
+		{"url userinfo", pdTarget(pdJobs, "    on: push\n    url: https://u:pw@example.dev\n    steps:\n"+goodMatch), "post-deploy.alpha.url: "},
+		{"url empty host", pdTarget(pdJobs, "    on: push\n    url: https://\n    steps:\n"+goodMatch), "post-deploy.alpha.url: "},
+		{"url empty host with path", pdTarget(pdJobs, "    on: push\n    url: https:///x\n    steps:\n"+goodMatch), "post-deploy.alpha.url: "},
 		{"bad name", head + pdJobs + "post-deploy:\n  Alpha_1:\n" + ok, "post-deploy.Alpha_1: "},
 		{"bad timeout", pdTarget(pdJobs, ok+"    timeout: soon\n"), "post-deploy.alpha.timeout: "},
 		{"step two keys", pdTarget(pdJobs, ok+"      - {run: x, jobs: [build]}\n"), "post-deploy.alpha.steps[1]: "},
@@ -129,6 +135,13 @@ func TestPostDeployErrors(t *testing.T) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestPostDeployWaitURLValid(t *testing.T) {
+	y := pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - wait: {url: \"https://{sha7}.example.dev/up\"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
+	if _, err := Parse([]byte(y)); err != nil {
+		t.Fatal(err)
 	}
 }
 

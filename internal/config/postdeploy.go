@@ -208,9 +208,28 @@ func validateTarget(c *Config, t *Target) error {
 	return validateTargetSteps(c, t, at)
 }
 
+// checkHTTPS requires an https URL with a host and no credentials. A placeholder may stand in for the host.
+func checkHTTPS(field, u string) error {
+	rest, ok := strings.CutPrefix(u, "https://")
+	if !ok {
+		return fmt.Errorf("%s: %q must start with https://", field, u)
+	}
+	host := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		host = rest[:i]
+	}
+	switch {
+	case host == "":
+		return fmt.Errorf("%s: %q has no host", field, u)
+	case strings.Contains(host, "@"):
+		return fmt.Errorf("%s: %q must not contain credentials", field, u)
+	}
+	return nil
+}
+
 func validateTargetURL(field string, t *Target) error {
-	if !strings.HasPrefix(t.URL, "https://") {
-		return fmt.Errorf("%s: %q must start with https://", field, t.URL)
+	if err := checkHTTPS(field, t.URL); err != nil {
+		return err
 	}
 	return checkPlaceholders(field, t.URL, []string{"{sha}", "{sha7}", "{pr}"}, t.On)
 }
@@ -255,6 +274,11 @@ func validateWait(at string, w *Wait, on string) error {
 	}
 	if set != 1 {
 		return fmt.Errorf("%s: set exactly one of workflow, comment, url or run", at)
+	}
+	if w.URL != "" {
+		if err := checkHTTPS(at+".url", w.URL); err != nil {
+			return err
+		}
 	}
 	if w.Comment != "" && on != "pull_request" {
 		return fmt.Errorf("%s.comment: only allowed with on: pull_request", at)
