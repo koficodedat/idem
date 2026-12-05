@@ -636,16 +636,22 @@ func (f *roleExec) finish(context.Context, *config.Job, bool) (map[string]string
 // Design §4.8.5: a job already failed when the queue limit ends a wait. The run is an ordinary failed run (exit 1),
 // not machine-busy. The queued job is not started and the job still working is cancelled: neither is failed.
 func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return roomFor(3), nil }
+	// Room for 6 cores: the first job gets its 4, the second only the 2 left (a reduced grant), so a cancelled job
+	// whose line lost its mark would also turn the run load-affected.
+	take := func(context.Context) (sched.Sample, error) {
+		r := roomFor(6)
+		r.VMCap = r.HostCap // container jobs load the Docker VM pool too
+		return r, nil
+	}
 	// Long enough for two admissions that race for the admit lock; the third job's own wait then runs it out.
 	mon, _ := enforceMon(t, take, 2*time.Second)
-	defer mon.Finish(load.RunEnd{})
+	t.Cleanup(mon.Stop)
 	// Two jobs start (two at a time); the third waits for one of them, then for the machine.
-	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n  c: {steps: [{run: x}]}\n")
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n  b: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n  c: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n")
 	o.Monitor = mon
 	ex := &roleExec{start: func() {
 		// Another repo takes the room the first job leaves, and keeps it.
-		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2})
+		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 4})
 		if err != nil {
 			t.Error(err)
 		} else {
@@ -653,6 +659,7 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 		}
 	}}
 	s := fakeSession(t, o, ex)
+	s.o.Native = false // admitted as container jobs, so the grants can be reduced; the fake executor runs the steps
 	res, err := s.RunJobs(context.Background(), nil)
 	if !errors.Is(err, ErrQueueAfterFailure) || load.IsRefusal(err) {
 		t.Fatalf("err = %v (refusal %v), want an ordinary failure", err, load.IsRefusal(err))
@@ -677,6 +684,23 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 	}
 	if q := jobNamed(res, queued); !q.NotTested || q.Fatal != nil {
 		t.Errorf("%+v: not started, and no fatal refusal", q)
+	}
+	// The job lines say so too, and the cancelled job's reduced grant does not make the run load-affected.
+	if out := mon.Finish(load.RunEnd{OK: false, Total: 3, NotStarted: 1}); out != sched.OutcomeGate {
+		t.Errorf("run outcome %q, want gate", out)
+	}
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	for _, l := range ls {
+		if l.Kind != metrics.KindJob {
+			continue
+		}
+		cancelled := l.Job == started[1]
+		if l.Cancelled != cancelled || l.NotStarted {
+			t.Errorf("job %s line: cancelled %v, notStarted %v (cancelled job is %s)", l.Job, l.Cancelled, l.NotStarted, started[1])
+		}
+		if cancelled && !(l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU) {
+			t.Errorf("fixture: the cancelled job's grant %v of %v is not reduced", l.GrantCPU, l.WeightCPU)
+		}
 	}
 }
 
@@ -755,7 +779,7 @@ func TestJobsAfterTheRunEndedNeverStart(t *testing.T) {
 func TestJobAdmittedAfterTheTimeIsUsedUpIsNotStarted(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
 	mon, _ := enforceMon(t, take, 5*time.Second)
-	defer mon.Finish(load.RunEnd{})
+	t.Cleanup(mon.Stop)
 	cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -780,6 +804,23 @@ func TestJobAdmittedAfterTheTimeIsUsedUpIsNotStarted(t *testing.T) {
 	}
 	if !errors.Is(context.Cause(ctx), ErrRunDeadline) {
 		t.Errorf("cause %v", context.Cause(ctx))
+	}
+	// The job's line is marked, and the run is not load-affected by a job that never started.
+	if out := mon.Finish(load.RunEnd{OK: false, Total: 1, NotStarted: 1}); out == sched.OutcomeLoadAffected {
+		t.Errorf("run outcome %q", out)
+	}
+	var jobLines int
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	for _, l := range ls {
+		if l.Kind == metrics.KindJob {
+			jobLines++
+			if l.Job != "a" || !l.NotStarted || l.Cancelled {
+				t.Errorf("line %+v: want a not started, not cancelled", l)
+			}
+		}
+	}
+	if jobLines != 1 {
+		t.Errorf("%d job lines, want 1", jobLines)
 	}
 }
 
