@@ -234,6 +234,7 @@ type Pull struct {
 	Number         int        `json:"number"`
 	MergedAt       *time.Time `json:"merged_at"`
 	MergeCommitSha string     `json:"merge_commit_sha"`
+	State          string     `json:"state"` // "open" or "closed"
 	Head           struct {
 		Sha string `json:"sha"`
 	} `json:"head"`
@@ -247,6 +248,34 @@ func (c *Client) PullsForCommit(ctx context.Context, owner, repo, sha string) ([
 	var out []Pull
 	err := c.do(ctx, http.MethodGet, repoPath(owner, repo)+"/commits/"+sha+"/pulls?per_page=100", nil, &out)
 	return out, err
+}
+
+// Pull returns one pull request.
+func (c *Client) Pull(ctx context.Context, owner, repo string, number int) (Pull, error) {
+	var out Pull
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", repoPath(owner, repo), number), nil, &out)
+	return out, err
+}
+
+// IssueComments lists the bodies of every comment on an issue or pull request, following pages (up to 1,000).
+func (c *Client) IssueComments(ctx context.Context, owner, repo string, number int) ([]string, error) {
+	var all []string
+	for page := 1; page <= 10; page++ {
+		var batch []struct {
+			Body string `json:"body"`
+		}
+		path := fmt.Sprintf("%s/issues/%d/comments?per_page=100&page=%d", repoPath(owner, repo), number, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		for _, b := range batch {
+			all = append(all, b.Body)
+		}
+		if len(batch) < 100 {
+			break
+		}
+	}
+	return all, nil
 }
 
 // Run is a workflow run.

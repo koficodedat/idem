@@ -172,3 +172,38 @@ func TestTruncatedBodyIsRetried(t *testing.T) {
 		t.Fatalf("tree %q err %v calls %d", tree, err, calls.Load())
 	}
 }
+
+func TestIssueCommentsFollowsPages(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/issues/7/comments" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		n := 100
+		if page == 2 {
+			n = 2
+		}
+		var out []map[string]string
+		for i := range n {
+			out = append(out, map[string]string{"body": fmt.Sprintf("c%d-%d", page, i)})
+		}
+		json.NewEncoder(w).Encode(out)
+	})
+	got, err := c.IssueComments(context.Background(), "o", "r", 7)
+	if err != nil || len(got) != 102 || got[0] != "c1-0" || got[101] != "c2-1" {
+		t.Fatalf("got %d, %v", len(got), err)
+	}
+}
+
+func TestPullDecodesStateAndHead(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/pulls/9" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.Write([]byte(`{"number":9,"state":"closed","head":{"sha":"` + sha + `"}}`))
+	})
+	p, err := c.Pull(context.Background(), "o", "r", 9)
+	if err != nil || p.State != "closed" || p.Head.Sha != sha || p.Number != 9 {
+		t.Fatalf("%+v, %v", p, err)
+	}
+}
