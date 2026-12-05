@@ -433,7 +433,10 @@ func TestReducedGrantRunsTheContainerAtItsGrant(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("%v %+v\n%s", err, res, out)
 	}
-	ids, _ := exec.Command("docker", "ps", "-a", "-q", "--filter", "label="+docker.LabelRun+"="+o.RunID).Output()
+	ids, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "label="+docker.LabelRun+"="+o.RunID).Output()
+	if err != nil {
+		t.Fatalf("docker ps: %v", err)
+	}
 	if len(strings.Fields(string(ids))) == 0 {
 		t.Fatalf("no kept container for run %s", o.RunID)
 	}
@@ -489,7 +492,17 @@ func TestBelowTheFloorIsMachineBusy(t *testing.T) {
 		t.Fatalf("job not marked not started: %+v", res)
 	}
 	// The run's shared network holder may exist; no container may carry the job's name.
-	ids, _ := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=idem-"+o.RunID+"-unit-").Output()
+	all, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "label="+docker.LabelRun+"="+o.RunID).Output()
+	if err != nil {
+		t.Fatalf("docker ps: %v", err)
+	}
+	if strings.TrimSpace(string(all)) == "" {
+		t.Fatal("the run-label listing is empty: it should hold the network holder, so the filter below is shown to see containers")
+	}
+	ids, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=idem-"+o.RunID+"-unit-").Output()
+	if err != nil {
+		t.Fatalf("docker ps: %v", err)
+	}
 	if s := strings.TrimSpace(string(ids)); s != "" {
 		t.Errorf("a container exists for a job that never started: %s", s)
 	}
