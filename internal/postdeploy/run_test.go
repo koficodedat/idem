@@ -1067,7 +1067,32 @@ func TestRunNotStartedJobDoesNotGiveTheReason(t *testing.T) {
 		}}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
 	}
 	o := Run(context.Background(), r.in)
-	if o.Exit != 2 || !strings.Contains(o.Reason, "docker run failed (exit 125)") || strings.Contains(o.Reason, "machine busy") {
+	if o.Exit != 2 || o.State != "error" || !strings.Contains(o.Reason, "docker run failed (exit 125)") || strings.Contains(o.Reason, "machine busy") {
 		t.Fatalf("outcome %+v", o)
+	}
+	// Nor is it named among the jobs that could not run.
+	if got := lastDesc(t, r.log).Reason; !strings.Contains(got, "e2e-hosted could not run") || strings.Contains(got, "smoke") {
+		t.Errorf("status reason %q names the job that never started", got)
+	}
+}
+
+// couldNotRun and firstReason leave out a job that never started and one that was cancelled, wherever it comes.
+func TestCouldNotRunLeavesOutStoppedJobs(t *testing.T) {
+	res := &runner.Result{Jobs: []runner.JobResult{
+		{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: queue limit"},
+		{Name: "lint", Cancelled: true, Reason: "run stopped: queue limit"},
+		{Name: "build", OK: true},
+		{Name: "e2e-hosted", NotTested: true, Reason: "docker run failed (exit 125)"},
+	}}
+	if got := couldNotRun(res); !slices.Equal(got, []string{"e2e-hosted"}) {
+		t.Errorf("couldNotRun = %v", got)
+	}
+	if got := firstReason(res); got != "docker run failed (exit 125)" {
+		t.Errorf("firstReason = %q", got)
+	}
+	// A job that failed by itself still means nil: the step failed, it was not that idem could not run it.
+	res.Jobs = append(res.Jobs, runner.JobResult{Name: "unit", Reason: "exit code 1"})
+	if got := couldNotRun(res); got != nil {
+		t.Errorf("couldNotRun = %v, want nil", got)
 	}
 }
