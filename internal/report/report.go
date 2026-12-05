@@ -37,8 +37,10 @@ type Repo struct {
 	MachineBusyRate     float64 `json:"machineBusyRate"`
 	OtherBelowFloorBusy int     `json:"otherBelowFloorBusy"`
 	// JobsNotStarted sums the jobs the run ended before they started. They are neither failures nor busy runs.
-	JobsNotStarted int   `json:"jobsNotStarted,omitempty"`
-	Jobs           []Job `json:"jobs"`
+	JobsNotStarted int `json:"jobsNotStarted,omitempty"`
+	// JobsCancelled counts job lines a queue limit after a failure stopped while they worked.
+	JobsCancelled int   `json:"jobsCancelled,omitempty"`
+	Jobs          []Job `json:"jobs"`
 }
 
 // Job is one job's figures over the period.
@@ -139,6 +141,9 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 		for _, j := range jn {
 			ls := jobs[jobKey{name, j}]
 			for _, l := range ls {
+				if l.Cancelled {
+					rp.JobsCancelled++
+				}
 				if l.Outcome == sched.OutcomeBusy && l.OtherBelowFloor {
 					rp.OtherBelowFloorBusy++
 				}
@@ -156,15 +161,17 @@ func aggregate(name string, ls []metrics.Line) Job {
 	var overlap, loadAff, delay int
 	var red, unt, ratio []float64
 	for _, l := range ls {
-		// A machine-busy line is a refusal: the job never ran, so it has no duration, peak or grant.
-		if l.Outcome != sched.OutcomeBusy {
+		// A machine-busy line is a refusal, and a not-started or cancelled one was stopped by the run: none is a run
+		// of the job, so none has a duration, peak or grant to count.
+		ran := l.Outcome != sched.OutcomeBusy && !l.NotStarted && !l.Cancelled
+		if ran {
 			dur = append(dur, float64(l.DurMs)/1000)
 		}
-		if l.Mode == "enforce" && l.Outcome != sched.OutcomeBusy {
+		if l.Mode == "enforce" && ran {
 			grant(&j, l, &red, &unt, &ratio)
 		}
 		queue = append(queue, float64(l.QueueMs)/1000)
-		if l.Outcome != sched.OutcomeBusy && (l.PeakCPU > 0 || l.PeakMem > 0) {
+		if ran && (l.PeakCPU > 0 || l.PeakMem > 0) {
 			cpu = append(cpu, l.PeakCPU)
 			mem = append(mem, float64(l.PeakMem))
 		}

@@ -437,6 +437,9 @@ type JobEnd struct {
 	OK bool
 	// Resource is an OOM kill or an out-of-space error.
 	Resource bool
+	// NotStarted and Cancelled mark a job the run stopped (design §4.8.5). The line carries the mark and the job
+	// does not turn the run load-affected.
+	NotStarted, Cancelled bool
 }
 
 // Done releases the lease and writes the job's metrics line. Safe on a nil Slot.
@@ -476,7 +479,8 @@ func (s *Slot) Done(e JobEnd) {
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
 	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
 	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
-	reduced := adm.Reduced()
+	l.NotStarted, l.Cancelled = e.NotStarted, e.Cancelled
+	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
 	if reduced && !e.OK {
 		s.m.mu.Lock()
 		s.m.reduced = true

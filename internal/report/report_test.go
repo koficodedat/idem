@@ -289,3 +289,42 @@ func TestAReducedRunThatWasNotThrottledIsAlsoUnthrottled(t *testing.T) {
 		t.Errorf("%+v", j)
 	}
 }
+
+// A job line for a job the run stopped before it started, or that a queue limit cancelled, is not a run of the
+// job: it has no duration to compare, no grant to learn from and no peak.
+func TestNotStartedAndCancelledJobLinesAreLeftOutOfTheFigures(t *testing.T) {
+	ls := grantLines(10, 70, 10)
+	for i := 0; i < 4; i++ { // would pull ReducedP50S down to 5 s and the unthrottled count up if counted
+		ls = append(ls, enforceJob(5, 4.5, 9, func(l *metrics.Line) { l.NotStarted = true; l.PeakCPU = 9 }))
+		ls = append(ls, enforceJob(0, 4.5, 9, func(l *metrics.Line) { l.Cancelled = true; l.PeakMem = 1 << 30 }))
+	}
+	ls = append(ls, metrics.Line{V: 1, At: t0, Kind: metrics.KindRun, Repo: "gamma", Outcome: "gate", JobsNotStarted: 3})
+	r := Build(ls, t0.Add(-time.Hour), t0)
+	j := e2eOf(t, ls)
+	if j.ReducedGrantRuns != 10 || j.ReducedP50S != 70 || j.AskRows != (AskRows{Uncapped: 10, Mostly: 10}) ||
+		j.PeakCPUP90 != 0 || j.PeakMemP90 != 0 || j.DurationP50S != 30 {
+		t.Errorf("%+v", j)
+	}
+	if rp := r.Repos[0]; rp.JobsNotStarted != 3 || rp.JobsCancelled != 4 {
+		t.Errorf("%+v", rp)
+	}
+}
+
+func TestSignalBoundariesAreExact(t *testing.T) {
+	lines := func(redS, untS int) []metrics.Line {
+		var ls []metrics.Line
+		for i := 0; i < 10; i++ {
+			ls = append(ls, enforceJob(redS, 4.5, 9, func(l *metrics.Line) { l.CPUP90, l.CPUOverShare = 4.5, 0.8 }), enforceJob(untS, 0, 9, nil))
+		}
+		return ls
+	}
+	if j := e2eOf(t, lines(60, 30)); len(j.Signals) != 0 { // exactly 2x is not "more than 2x"
+		t.Errorf("2x: %q", j.Signals)
+	}
+	if j := e2eOf(t, lines(50, 40)); !hasSignal(j, "ask larger") { // exactly 1.25x is "at most"
+		t.Errorf("1.25x: %q", j.Signals)
+	}
+	if j := e2eOf(t, lines(51, 40)); len(j.Signals) != 0 { // just over 1.25x
+		t.Errorf("over 1.25x: %q", j.Signals)
+	}
+}

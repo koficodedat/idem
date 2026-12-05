@@ -491,3 +491,31 @@ func TestReducedGrantFailureIsLoadAffected(t *testing.T) {
 		t.Errorf("job %q, run %q with %d not started", job.Outcome, run.Outcome, run.JobsNotStarted)
 	}
 }
+
+// A job the run stopped (never started, or cancelled by a queue limit) writes a marked line and does not make the
+// run load-affected, even with a reduced grant.
+func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
+	for _, end := range []JobEnd{{NotStarted: true}, {Cancelled: true}} {
+		m := enforcing(t, hostLoad(3.2))
+		slot, err := m.Enter(context.Background(), e2e, false, nil)
+		if err != nil || slot == nil {
+			t.Fatal(slot, err)
+		}
+		if a, _ := m.Admission("e2e"); !a.Reduced() {
+			t.Fatalf("fixture: %+v is not reduced", a)
+		}
+		slot.Done(end)
+		if got := m.Finish(RunEnd{OK: false, Total: 1}); got != sched.OutcomeGate {
+			t.Errorf("%+v: run outcome %q, want gate", end, got)
+		}
+		var job metrics.Line
+		for _, l := range lines(t, m) {
+			if l.Kind == metrics.KindJob {
+				job = l
+			}
+		}
+		if job.NotStarted != end.NotStarted || job.Cancelled != end.Cancelled {
+			t.Errorf("%+v: line %+v", end, job)
+		}
+	}
+}

@@ -295,7 +295,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		endWork := o.beginWork()
 		if attempt == 0 && o.Monitor.Enabled() && o.hasEnded(ctx) {
 			endWork()
-			slot.Done(load.JobEnd{})
+			slot.Done(load.JobEnd{NotStarted: true})
 			r.Reason, r.NotStarted, r.NotTested = "run stopped: "+o.endCause(ctx).Error(), true, true
 			r.Duration = time.Since(start)
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
@@ -354,7 +354,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		} else {
 			r.Outputs = outs
 		}
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource})
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: r.Cancelled})
 		endWork()
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break

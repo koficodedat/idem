@@ -47,6 +47,11 @@ type Line struct {
 	Idem string    `json:"idem,omitempty"`
 	Mode string    `json:"mode"` // scheduler mode: observe | enforce
 
+	// NotStarted: the run ended before the job started. Cancelled: a queue limit after a failure stopped it while it
+	// worked (design §4.8.5). Neither is a run of the job: the report leaves them out of its figures.
+	NotStarted bool `json:"notStarted,omitempty"`
+	Cancelled  bool `json:"cancelled,omitempty"`
+
 	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)
 	DurMs   int64  `json:"durMs"`
