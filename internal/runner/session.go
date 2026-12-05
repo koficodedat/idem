@@ -15,6 +15,7 @@ import (
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/ui"
 )
 
 // Session is one workspace that serves several batches of jobs: a run is one session with one batch, a post-deploy
@@ -33,6 +34,7 @@ type Session struct {
 	mu      sync.Mutex
 	state   map[string]*JobResult // every job decided in this session
 	scripts map[string]bool       // names RunScript has used
+	polls   map[string]string     // RunScriptPoll: the name asked for → the name used
 	closed  bool                  // set by Close: no later call reaches the executor
 	close   sync.Once
 }
@@ -62,7 +64,7 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 			return nil, &PreconditionError{err}
 		}
 	}
-	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, cleanup: func() {}}
+	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
 	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
 	o.abort = s.cancelRun
 	o.startClock, s.stopClock = runClock(o, s.cancelRun)
@@ -262,6 +264,50 @@ func (s *Session) RunScript(ctx context.Context, name, script string) JobResult 
 	return runJob(c.ctx, s.o, s.ex, job)
 }
 
+// quietView hides a job's start and end: a polled script shows only the attempt that ends its step.
+type quietView struct{ ui.View }
+
+func (quietView) Started(string) {}
+func (quietView) Done(ui.Job)    {}
+
+// discarder is an executor that can remove the containers a job left, so a poll leaves none behind.
+type discarder interface {
+	discard(ctx context.Context, job string)
+}
+
+// RunScriptPoll is RunScript for a check that repeats until it passes (design §4.9). Every attempt of one name
+// shares a log, which each attempt replaces, and its containers are removed at once. Nothing is shown: pass the
+// attempt that ends the step to ShowScript.
+func (s *Session) RunScriptPoll(ctx context.Context, name, script string) JobResult {
+	if s.isClosed() {
+		return JobResult{Name: name, Reason: errSessionClosed.Error()}
+	}
+	s.mu.Lock()
+	used, ok := s.polls[name]
+	s.mu.Unlock()
+	if !ok {
+		used = s.scriptName(name)
+		s.mu.Lock()
+		s.polls[name] = used
+		s.mu.Unlock()
+	}
+	job := &config.Job{Name: used, Network: true, Steps: []config.Step{{Run: script}}}
+	c := s.begin(ctx)
+	defer c.end()
+	o := s.o
+	o.View = quietView{o.View}
+	r := runJob(c.ctx, o, s.ex, job)
+	if d, ok := s.ex.(discarder); ok {
+		d.discard(context.WithoutCancel(ctx), used)
+	}
+	return r
+}
+
+// ShowScript shows r, a result of RunScriptPoll, as a finished job.
+func (s *Session) ShowScript(r JobResult) {
+	s.o.View.Done(viewJob(r, tail(r.LogPath, 40)))
+}
+
 func (s *Session) scriptName(name string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -311,6 +357,17 @@ func workspacePath(rel string) (string, error) {
 		return "", fmt.Errorf("workspace path %q must name a file inside the workspace", rel)
 	}
 	return c, nil
+}
+
+// discard removes the containers job ran, as readFile does for its own.
+func (c *containerExec) discard(ctx context.Context, job string) {
+	c.mu.Lock()
+	cs := c.byJob[job]
+	delete(c.byJob, job)
+	c.mu.Unlock()
+	if len(cs) > 0 {
+		_ = c.o.Docker.Remove(ctx, cs, nil)
+	}
 }
 
 // readFile runs a short container on the workspace, like the outputs hash, that prints the file.

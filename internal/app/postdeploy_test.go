@@ -180,6 +180,12 @@ func (s *fakeSession) RunScript(_ context.Context, name, _ string) runner.JobRes
 	return runner.JobResult{Name: name, OK: true}
 }
 
+func (s *fakeSession) RunScriptPoll(ctx context.Context, name, script string) runner.JobResult {
+	return s.RunScript(ctx, name, script)
+}
+
+func (s *fakeSession) ShowScript(runner.JobResult) {}
+
 func (s *fakeSession) ReadFile(context.Context, string) ([]byte, error) {
 	return nil, errors.New("no files here")
 }

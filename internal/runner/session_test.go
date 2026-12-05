@@ -30,6 +30,8 @@ type countExec struct {
 	steps map[string]int
 	jobs  []*config.Job
 	reads []string
+
+	discarded []string // the jobs whose containers were removed
 }
 
 func (f *countExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
@@ -48,6 +50,12 @@ func (f *countExec) step(_ context.Context, job *config.Job, _ int, _ config.Ste
 
 func (f *countExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
 	return nil, nil
+}
+
+func (f *countExec) discard(_ context.Context, job string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.discarded = append(f.discarded, job)
 }
 
 func (f *countExec) readFile(_ context.Context, rel string) ([]byte, error) {
@@ -353,5 +361,55 @@ func TestReadFileCapHoldsUnderIoCopy(t *testing.T) {
 	io.Copy(exact, struct{ io.Reader }{strings.NewReader("12345")})
 	if exact.over || exact.String() != "12345" {
 		t.Errorf("exactly max: over=%v kept %q", exact.over, exact.String())
+	}
+}
+
+// doneView records the jobs the view finished and the ones it started.
+type doneView struct {
+	ui.Plain
+	mu            sync.Mutex
+	done, started []string
+}
+
+func (v *doneView) Done(j ui.Job) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.done = append(v.done, j.Name)
+}
+
+func (v *doneView) Started(n string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.started = append(v.started, n)
+}
+
+// A polled check runs many times: nothing is shown per attempt and each attempt's containers go at once, but the
+// attempt that ends the step can be shown, from the one log.
+func TestRunScriptPollIsQuietAndTidy(t *testing.T) {
+	ex := &countExec{fail: map[string]bool{"check": true}}
+	o := sessionOptions(t, sessionYAML)
+	v := &doneView{Plain: ui.Plain{W: io.Discard}}
+	o.View = v
+	s := fakeSession(t, o, ex)
+	ctx := context.Background()
+	var last JobResult
+	for i := 0; i < 4; i++ {
+		last = s.RunScriptPoll(ctx, "check", "false")
+		if last.OK || last.Name != "check" {
+			t.Fatalf("attempt %d: %+v", i, last)
+		}
+	}
+	if len(v.done) != 0 || len(v.started) != 0 {
+		t.Errorf("polls were shown: done %v started %v", v.done, v.started)
+	}
+	if len(ex.discarded) != 4 {
+		t.Errorf("%d container removals, want one per attempt: %v", len(ex.discarded), ex.discarded)
+	}
+	s.ShowScript(last)
+	if !reflect.DeepEqual(v.done, []string{"check"}) {
+		t.Errorf("shown %v, want the one attempt", v.done)
+	}
+	if r := s.RunScript(ctx, "check", "true"); r.Name == "check" {
+		t.Errorf("a plain script reused the poll's name %q", r.Name)
 	}
 }

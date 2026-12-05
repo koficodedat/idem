@@ -28,6 +28,7 @@ type fakeJobs struct {
 	batches [][]string
 	scripts []string // the names passed to RunScript, in order
 	reads   int
+	shown   []string // the scripts ShowScript showed
 }
 
 func (f *fakeJobs) RunJobs(_ context.Context, names []string) (*runner.Result, error) {
@@ -57,6 +58,17 @@ func (f *fakeJobs) RunScript(_ context.Context, name, _ string) runner.JobResult
 		return f.script(name, len(f.scripts))
 	}
 	return runner.JobResult{Name: name, OK: true}
+}
+
+// RunScriptPoll counts as a RunScript call; ShowScript records what the view would show.
+func (f *fakeJobs) RunScriptPoll(ctx context.Context, name, script string) runner.JobResult {
+	return f.RunScript(ctx, name, script)
+}
+
+func (f *fakeJobs) ShowScript(r runner.JobResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shown = append(f.shown, r.Name)
 }
 
 func (f *fakeJobs) ReadFile(_ context.Context, rel string) ([]byte, error) {
@@ -503,7 +515,7 @@ func TestRunTimeoutDuringWait(t *testing.T) {
 	if reason := lastDesc(t, r.log).Reason; !strings.HasPrefix(reason, "target timeout (50ms)") {
 		t.Errorf("reason %q", reason)
 	}
-	if r.sleeps[0] != 10*time.Second {
+	if len(r.sleeps) == 0 || r.sleeps[0] != 10*time.Second {
 		t.Errorf("workflow polled every %s, want 10s", r.sleeps[0])
 	}
 	if r.jobs.calls() != 0 {
@@ -521,7 +533,7 @@ func TestRunWaitURLTimeoutKeepsLastAnswer(t *testing.T) {
 	if o.Exit != 2 || !strings.Contains(o.Reason, "HTTP 503") || !strings.HasPrefix(o.Reason, "target timeout") {
 		t.Fatalf("outcome %+v", o)
 	}
-	if r.sleeps[0] != 5*time.Second {
+	if len(r.sleeps) == 0 || r.sleeps[0] != 5*time.Second {
 		t.Errorf("url polled every %s, want 5s", r.sleeps[0])
 	}
 }
@@ -539,6 +551,46 @@ func TestRunWaitRunRetriesWithOneNamePerStep(t *testing.T) {
 	}
 	if !slices.Equal(r.jobs.scripts, []string{"wait-1", "wait-1"}) || !slices.Equal(r.sleeps, []time.Duration{5 * time.Second}) {
 		t.Errorf("scripts %v sleeps %v", r.jobs.scripts, r.sleeps)
+	}
+}
+
+// A polled script shows only the attempt that ends the step, not each failed try.
+func TestRunPolledScriptsShowOnlyTheLastAttempt(t *testing.T) {
+	for _, kind := range []string{"wait", "match"} {
+		t.Run(kind, func(t *testing.T) {
+			tg := productionTarget()
+			if kind == "wait" {
+				tg.Steps[0].Wait = &config.Wait{Run: "./ready.sh"}
+			} else {
+				tg.Steps[2].Match = &config.Match{Run: "./check.sh"}
+			}
+			r := newRig(tg)
+			r.jobs.script = func(name string, n int) runner.JobResult {
+				return runner.JobResult{Name: name, OK: n >= 5, Reason: "exit 1"}
+			}
+			if o := Run(context.Background(), r.in); o.Exit != 0 {
+				t.Fatalf("outcome %+v", o)
+			}
+			if len(r.jobs.shown) != 1 {
+				t.Errorf("shown %v after 5 tries, want one", r.jobs.shown)
+			}
+		})
+	}
+}
+
+func TestRunPolledScriptShowsTheFailureThatEndsTheStep(t *testing.T) {
+	tg := productionTarget()
+	tg.Steps[0].Wait = &config.Wait{Run: "./ready.sh"}
+	r := newRig(tg)
+	r.realSleeps(50 * time.Millisecond)
+	r.jobs.script = func(name string, n int) runner.JobResult {
+		return runner.JobResult{Name: name, Reason: "exit 1"}
+	}
+	if o := Run(context.Background(), r.in); o.Exit != 2 {
+		t.Fatalf("outcome %+v", o)
+	}
+	if len(r.jobs.shown) != 1 {
+		t.Errorf("shown %v, want the last failed try once", r.jobs.shown)
 	}
 }
 

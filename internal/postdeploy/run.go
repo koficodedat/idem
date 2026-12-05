@@ -17,6 +17,10 @@ import (
 type Jobber interface {
 	RunJobs(ctx context.Context, names []string) (*runner.Result, error)
 	RunScript(ctx context.Context, name, script string) runner.JobResult
+	// RunScriptPoll is RunScript for a check that repeats: it shows nothing and leaves no containers. ShowScript
+	// shows the attempt that ends the step.
+	RunScriptPoll(ctx context.Context, name, script string) runner.JobResult
+	ShowScript(r runner.JobResult)
 	ReadFile(ctx context.Context, rel string) ([]byte, error)
 }
 

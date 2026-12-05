@@ -104,8 +104,11 @@ func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
 		}
 	default:
 		name := scriptName("wait", i)
+		var lastTry *runner.JobResult
+		defer func() { showTry(a.in.Jobs, lastTry) }()
 		err = until(ctx, p, func(ctx context.Context) (bool, error) {
-			r := a.in.Jobs.RunScript(ctx, name, w.Run)
+			r := a.in.Jobs.RunScriptPoll(ctx, name, w.Run)
+			lastTry = &r
 			if r.Fatal != nil {
 				return false, fatal{r.Fatal}
 			}
@@ -119,6 +122,13 @@ func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
 		return nil
 	}
 	return a.stopped(ctx, err, "", last)
+}
+
+// showTry shows the attempt that ended a polled step, if any ran.
+func showTry(j Jobber, r *runner.JobResult) {
+	if r != nil {
+		j.ShowScript(*r)
+	}
 }
 
 // lastAnswer keeps what the last GET answered; WaitURL itself keeps polling past errors.
@@ -143,6 +153,7 @@ func (a *attempt) match(ctx context.Context, i int, m *config.Match) *verdict {
 	p := a.in.Poll
 	p.Every = pollEvery
 	ms := &matchState{}
+	defer func() { showTry(a.in.Jobs, ms.try) }()
 	last := ""
 	err := until(ctx, p, func(ctx context.Context) (bool, error) {
 		msg, err := a.matchOnce(ctx, i, m, ms)
@@ -169,6 +180,7 @@ func (a *attempt) match(ctx context.Context, i int, m *config.Match) *verdict {
 type matchState struct {
 	local []byte
 	read  bool
+	try   *runner.JobResult // the last run attempt, shown when the step ends
 }
 
 // matchOnce checks each kind of m in turn. It returns what the first that does not hold saw, "" when all hold, and
@@ -212,7 +224,8 @@ func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *mat
 		}
 	}
 	if m.Run != "" {
-		r := a.in.Jobs.RunScript(ctx, scriptName("match", i), m.Run)
+		r := a.in.Jobs.RunScriptPoll(ctx, scriptName("match", i), m.Run)
+		ms.try = &r
 		if r.Fatal != nil {
 			return "", fatal{r.Fatal}
 		}

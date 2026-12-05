@@ -495,7 +495,8 @@ type containerExec struct {
 	labels     map[string]string
 	mu         sync.Mutex
 	containers []string
-	lastRan    map[string]string // job → name of the last container that ran for it
+	lastRan    map[string]string   // job → name of the last container that ran for it
+	byJob      map[string][]string // job → every container that ran for it, for discard
 	ctx        context.Context
 	reads      atomic.Int64 // ReadFile containers so far, for unique names
 }
@@ -542,7 +543,7 @@ func newContainerExec(ctx context.Context, o Options, res *Result) (*containerEx
 	res.Platform, res.Digest, res.Index = platform, digest, c.Image.Index
 
 	ex := &containerExec{
-		o: o, image: image, ctx: ctx, lastRan: map[string]string{},
+		o: o, image: image, ctx: ctx, lastRan: map[string]string{}, byJob: map[string][]string{},
 		volume: "idem-" + o.RunID,
 		holder: "idem-" + o.RunID + "-net",
 		labels: map[string]string{docker.LabelRun: o.RunID, docker.LabelPID: fmt.Sprint(os.Getpid()), docker.LabelHost: o.Docker.Host},
@@ -625,6 +626,7 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 	c.track(spec.Name)
 	c.mu.Lock()
 	c.lastRan[job.Name] = spec.Name
+	c.byJob[job.Name] = append(c.byJob[job.Name], spec.Name)
 	c.mu.Unlock()
 	code, err := c.o.Docker.Run(ctx, spec, log)
 	if err == nil && code == 137 && c.o.Docker.OOMKilled(ctx, spec.Name) {
