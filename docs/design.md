@@ -452,8 +452,8 @@ and the ceiling from the report; compare the following week.
 ### 4.9 Post-deploy targets
 
 Some checks only mean something against a deployed copy: the end-to-end specs run against a preview URL or against
-production. A **post-deploy target** is a named, ordered list of steps that waits for a deploy, proves the hosted
-site is this commit, runs ordinary jobs against it and posts a status. It replaces the per-repo scripts that do this
+production. A **post-deploy target** is a named, ordered list of steps that waits for a deploy, checks that the hosted
+site is this commit's, runs ordinary jobs against it and posts a status. It replaces the per-repo scripts that do this
 today (D-18), and names no particular host, deploy tool or framework.
 
 ```yaml
@@ -489,14 +489,14 @@ replaces `url`, still applies the guards, runs everything and posts nothing, for
 
 | Step | Runs | What it does |
 |---|---|---|
-| `wait` | in idem, on the host | Waits until a condition holds, within the timeout. Kinds in this release: `workflow: <file>` (a GitHub Actions run of that workflow on this sha, with the target's `on` event, watched to success; any other end is a failure), `comment: <text>` (the PR has a comment containing the text; `on: pull_request` only), `url: <url>` (a GET answers 2xx). More kinds (a GitHub deployment, a check run) are additive. |
-| `match` | in idem, on the host | Proves the hosted site serves this commit. Kinds: `entry` (a regex over `file`, taken from the workspace, and over the hosted `/`; the first capture group of each must be equal and non-empty) and `health` (GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters). Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js") and nothing is posted. |
+| `wait` | in idem, on the host | Waits until a condition holds, within the timeout. Kinds in this release: `workflow: <file>` (a GitHub Actions run of that workflow on this sha, with the target's `on` event, watched to success; any other end is a failure), `comment: <text>` (the PR has a comment containing the text; `on: pull_request` only), `url: <url>` (a GET answers 2xx), `run: <shell line>` (in the gate image with `network: true`, no token; exit 0 means ready, and it is retried every 5 s until the timeout). More kinds (a GitHub deployment, a check run) are additive. |
+| `match` | in idem, on the host | Checks that the hosted site is this commit's, **to the extent its kinds can show it**. `entry`: a regex over `file`, taken from the workspace, and over the hosted `/`; the first capture group of each must be equal and non-empty. It shows that the hosted page names the same entry asset this commit's build produced; it does **not** show the page itself is the same, since an HTML-only change can leave the asset name unchanged. A `pattern` that captures more of the page (a build marker, the whole `<head>`) makes it stronger. `health`: GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters. This names the commit itself. `run: <shell line>`: a custom check in the gate image with `network: true`, no token, exit 0 meaning it matches. Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js"). **Every target needs at least one `match` step** (a config error otherwise), so a success is never posted with no identity check; the repo chooses how strong the check is, and a success claims exactly what its `match` kinds show. A repo whose build is a function of its tree and has a health endpoint should use both. |
 | `jobs` | the job engine, in containers | Names top-level jobs. Each runs with its `needs` first, exactly as in a normal run: the same image, workspace volume, queue, exclusive locks, limits and logs. One workspace serves the whole target, so a later step sees an earlier job's output (`match` reads `dist/` from it). |
-| `run` | in the gate image | `run: <shell line>`, a step of a synthetic job with `network: true`. The escape hatch for a repo whose deploy or check isn't one of the kinds above: the exit code decides. |
+| `run` | in the gate image | `run: <shell line>`, a step of a synthetic job with `network: true`; the exit code decides. A test step for checks that aren't an ordinary job. (A custom wait or match is `wait: { run: … }` or `match: { run: … }`.) |
 
-Why `wait` and `match` are built into idem and `run` is not: `wait` and `match` need credentials or host access
+Why the `wait` and `match` kinds other than `run` are built into idem and `run` is not: `wait` and `match` need credentials or host access
 (the GitHub token, the workspace's files) and so are fixed code taking typed inputs. **`.idem.yml` never causes a
-host command to run**, because a PR's config would then run commands on the machine of whoever tests the PR; `run`
+host command to run**, because a PR's config would then run commands on the machine of whoever tests the PR; every `run`
 runs in the container like every other step, with no token. The same reasoning bounds `url`: it must be `https`
 (except under `--url`), idem sends no credentials to it, follows no redirect to another host, and only compares what
 comes back. The GitHub token goes only to `api.github.com`.
@@ -528,15 +528,28 @@ config error.
 | `push` | the working tree is clean; HEAD is the default branch and equals `origin/<default>` after a fetch. |
 
 After the last step and before posting, idem re-reads the ref (the PR head, or `origin/<default>` after a fetch). If it
-moved, **nothing is posted** and the exit code is 2. A hosted-site mismatch under `on: push` can mean a newer commit
+moved, the attempt ends with `error` (below) and exit code 2. A hosted-site mismatch under `on: push` can mean a newer commit
 deployed meanwhile, and the message says so.
 
-**Outcome and exit codes.** The target's *gate point* is its last `wait` or `match` step (the start, if it has
-none). What fails before the gate point (a guard, a `wait`, an `install` or `build` job, a `match`) says nothing about
-the site, so nothing is posted and the exit code is 2; the target's `hint:` is printed. What fails after it (a job
-or `run` step, including a job's own `timeout`) posts `failure` and exits 1, the description listing the failed jobs
-(`run` steps as `run`). The target's `timeout`, a moved ref and the scheduler's resource failures (§4.8.6) post
-nothing: 2, 2 and 3. 0 is a posted `success`.
+**Outcome and exit codes.** Once the guards pass and the attempt begins, idem posts `pending` on `idem/<target>`
+(description `running`), which supersedes any earlier `success` for the sha, so a ruleset requiring the context
+never accepts a stale pass while a new attempt runs or after it ends without an answer. (Guards that fail post
+nothing: they say nothing new about the site. A `--url` run posts nothing at all.) The attempt then ends in one
+of these:
+
+| Outcome | Status | Exit |
+|---|---|---|
+| every step passed | `success` | 0 |
+| a job or `run` step after the gate point failed, including a job's own `timeout` | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
+| a guard failed | nothing | 2 |
+| anything else that ends the attempt: a `wait`, an `install` or `build` job, a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
+| the scheduler refused (§4.8.5) or a resource failure (§4.8.6) | `error`, description `not tested: machine busy` | 3 |
+
+The *gate point* is the target's last `wait` or `match` step; a target always has one, as it has a `match`. What fails
+before it says nothing about the site, hence `error` and not `failure`: `error` claims nothing but that this
+attempt gave no answer. The target's `hint:` is printed on every non-zero exit. An idem killed outright leaves
+`pending`, which is the safe state: the next attempt supersedes it. A `--url` run exits 0 when every step passes
+(and 1 or 2 as above), though it posts nothing.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits (the rule
 `limits.run` follows in §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
@@ -547,6 +560,8 @@ nothing: 2, 2 and 3. 0 is a posted `success`.
 ```
 success: idem/1 tree=<40 hex> post-deploy=<target> v=0.1.0 93s
 failure: idem/1 tree=<40 hex> post-deploy=<target> failed: e2e-hosted
+error:   idem/1 tree=<40 hex> post-deploy=<target> not tested: <reason>
+pending: idem/1 tree=<40 hex> post-deploy=<target> running
 ```
 
 Posted only by a container run (D-19), with the same token as §7.1. Verify (§7.3) reads only the context `idem`
