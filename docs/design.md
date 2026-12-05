@@ -143,7 +143,7 @@ jobs:
     uses: idem/secrets          # built-in: gitleaks over the pushed range (§4.6)
 
 limits:
-  run: 9m                       # whole run from admission (§4.8), excluding the first queue wait, lock waits and the image pull (a later job's queue wait does count); default 9m
+  run: 9m                       # time in which a job of the run is working (§4.8.5): queue waits, lock waits and the image pull are left out; default 9m
   job: 5m                       # default per job; a job's `timeout` overrides (lock waits excluded)
   queue: 15m                    # optional: this repo's longest wait for the machine (§4.8.5), then exit 3; unset means the user config's queue (default 15m)
 ```
@@ -307,6 +307,18 @@ the live view, logs and locks, writes a run record marked native, never a pass r
 
 > Added after v0.1.1. A minor update: nothing in §12 changes. Items marked **Proposed** are choices not yet
 > measured; section 4.8.10 says how they are decided.
+>
+> **Amended 2026-12-05 (grants).** Reported by an adopting repo in `enforce` on a 12-core host (ceiling 10.2
+> cores): a unit-test job had a learned weight of 9.0 cores, the p90 of its uncapped peaks, because its test runner
+> starts a worker per visible core. Other load was 1.9–3.2 cores, so `used + weight ≤ ceiling` never held; the job
+> was not oversized, so it waited. The run clock had started at the run's first admission, `limits.run` (9m) is
+> shorter than `limits.queue` (15m), and the run deadline cancelled the queued job: a failure was posted for a job
+> that never started, which 4.8.5 says must be exit 3. Changed: a job that does not fit whole may start with a
+> smaller CPU **grant** (4.8.3); the learned weight no longer comes from uncapped burst peaks (4.8.4); the run clock
+> counts only time in which a job of the run is working, a job still queued after `limits.queue` ends the run as
+> `machine-busy`, and a job that never started is never reported as failed (4.8.5). Unchanged: the 85% ceiling,
+> FIFO without backfill, the memory rules, the config keys. No `.idem.yml` change: a repo gets this by upgrading
+> idem.
 
 Pushes from several repos and worktrees run on one machine that also runs everything else. Observed 2026-12-02
 (reported by two adopting repos, not yet checked against logs): at 1-minute load 20–40, gamma runs were
@@ -332,10 +344,11 @@ leases/<id>.json        one per running job, native run, or `idem lock` holder
 samples.json            the last machine sample, written by whoever sampled last
 ```
 
-A **lease** records id, repo name, sha, job, pid, run label, weight (cpu, mem), admitted-at, heartbeat-at and the
-job's measured cpu and mem. The holder rewrites heartbeat and measurements every 5 s. A lease is stale only when
-its pid is gone **and** no running container carries its run label (the §4.5 rule). Tickets of dead waiters are
-removed the same way.
+A **lease** records id, repo name, sha, job, pid, run label, ask (cpu, mem), grant (cpu, mem; 4.8.3), admitted-at,
+heartbeat-at and the job's measured cpu and mem. A lease written by an idem older than the grants amendment has
+only a weight; it is read as both ask and grant. The holder rewrites heartbeat and measurements every 5 s. A lease
+is stale only when its pid is gone **and** no running container carries its run label (the §4.5 rule). Tickets of
+dead waiters are removed the same way.
 
 #### 4.8.2 Pools and "other" load
 
@@ -361,37 +374,118 @@ Limits of this: other load can rise after a job is admitted. Container limits (4
 
 #### 4.8.3 Admission
 
+A job's **ask** is its weight (4.8.4): the CPU and memory it would like. Its **grant** is what it is admitted for:
+the ask when the ask fits, otherwise, for CPU only, the part of it that fits.
+
 1. A job takes a ticket and waits. Order is FIFO by ticket across repos and worktrees. **Proposed:** no backfill
    of smaller jobs past the head until the report shows a need.
-2. Under `admit.lock`, the head ticket is admitted when, in both pools and for both CPU and memory,
-   `used + weight ≤ ceiling × capacity` (ceiling 85%). A job whose weight alone exceeds the ceiling is admitted
-   only when no other lease is held, and says so.
-3. A job admitted a moment ago has not shown its load in the samples. For its first 30 s its lease counts as
-   `max(measured, weight)`, and admissions are at least 3 s apart. **Proposed:** 30 s and 3 s.
-4. Waiters poll with backoff (1 s up to 5 s), and re-check when a lease disappears.
-5. The run clock (`limits.run`) starts at admission of the run's first job. Waiting is not part of it.
+2. Under `admit.lock`, the head ticket's job is given a grant for each pool it loads (both pools for a container
+   job, the host only for a native one), with `headroom = ceiling × capacity − used` (ceiling 85%):
+   - **Memory is all or nothing**, as before: the memory grant is the memory ask, and it must fit,
+     `used + ask ≤ ceiling × capacity`, in every pool. Memory cannot be throttled: a container over its memory limit
+     is killed, not slowed.
+   - **CPU may be reduced**: the CPU grant is `min(ask, headroom of each pool)`, rounded down to 0.1 core. The job
+     is admitted when that grant is at least its **floor**: `max(25% of the ask, 2 cores)`, never more than the ask,
+     and never more than `ceiling × capacity` of the smaller pool it loads, so that on a machine with no other load
+     every job fits. **Proposed:** 25% and 2 cores. An ask of 2 cores or less is therefore all or nothing, as
+     before.
+   - Below the floor in any pool, or with memory not fitting, the job waits.
 
-#### 4.8.4 Weights and container limits
+   A grant below the ask is a **reduced grant**. The live view says so when the job starts: "unit: started with 4.2
+   of 9.0 cores (other load 3.1 cores)".
+3. A job whose **memory** ask alone exceeds the ceiling is admitted only when no other lease is held, and says so,
+   as before. A **CPU** ask above the ceiling is no longer special: it is granted what fits, which is at most the
+   ceiling, like any other ask. Before, such a job waited for an empty machine and then ran above the ceiling.
+   **Proposed.**
+4. A lease counts at its grant. A job admitted a moment ago has not shown its load in the samples, so for its
+   first 30 s its lease counts as `max(measured, grant)`; after that it counts as measured, which the CPU quota
+   (4.8.4) keeps at or under the grant. Admissions are at least 3 s apart. **Proposed:** 30 s and 3 s.
+5. Waiters poll with backoff (1 s up to 5 s), and re-check when a lease disappears.
+
+The run clock and the queue limit are in 4.8.5.
+
+**Edge cases.**
+
+- **Two waiters.** Order stays FIFO. The head may take all the headroom (its grant is `min(ask, headroom)`); the
+  second waits at least the 3 s spacing and is admitted once what is left reaches its own floor. A head below its
+  floor holds back a smaller job behind it that would fit, as before (no backfill). Two waiters from the same run
+  (`--parallel`) are two waiters like any others; the run's own leases count as used.
+- **A young lease.** A lease in its 30 s ramp counts at its whole grant even if it has not used it yet, so a job
+  admitted just after it may get a smaller grant than it would 30 s later. A grant is fixed for the job's life
+  (idem does not resize a running container), so this errs toward leaving room. The report shows how often it
+  happens (grant against ask, 4.8.9).
+- **The Docker VM has less room than the host.** The CPU grant is the smaller headroom of the two pools, and the
+  container's `--cpus` is the grant, never more than the VM's CPUs (as today). The floor is capped by the smaller
+  pool's ceiling, so a small VM does not make a job impossible to admit; it only makes its grant small.
+- **A guessed weight** (no `weight:` and no history): the ask is the default (1 core), so its floor is its ask and it
+  is all or nothing; its container stays uncapped, as before.
+- **A retry after a memory kill** (4.8.6) asks for 1.5 times the memory and is granted CPU afresh.
+- **Native runs and `idem lock`**: 4.8.7.
+- **Post-deploy targets** (§4.9): a target's `run` steps and the jobs of its `jobs` steps are admitted and granted
+  the same way.
+
+#### 4.8.4 Weights, grants and container limits
 
 - A job may declare `weight: {cpu: 4, mem: 4g}`. Optional; the file stays `version: 1`, and a repo that uses it
-  raises its `idem:` minimum (§5), because older idem rejects unknown keys.
-- Otherwise the weight is the p90 of the job's peak container CPU and memory over its last 10 runs (from the
-  metrics log, 4.8.9). With no history, a default per job type applies. **Proposed.**
-- The container gets `--cpus` from the weight and `--memory` at 125% of the memory weight. **Proposed.**
+  raises its `idem:` minimum (§5), because older idem rejects unknown keys. A declared weight pins the **ask**, not
+  the grant: its CPU part may be reduced like a learned one.
+- Otherwise the memory ask is the p90 of the job's peak container memory over its last 10 runs (from the metrics
+  log, 4.8.9), as before. The CPU ask is learned from the runs' CPU **use**, not their peak, and from what each run
+  was granted (below). With no history, a default per job type applies. **Proposed.**
+- The container gets `--cpus=<grant>` and `--memory` at 125% of the memory ask (memory is never reduced).
+  **Proposed.** A container with a guessed weight stays uncapped.
 - `init` ties Playwright's worker count to the CPU weight rather than a fixed number: the generated e2e step passes
-  `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the job's whole CPU weight in `enforce` only (in
-  `observe` a job sees nothing new). A repo's own `--workers` is kept.
-- The run clock (`limits.run`) starts at the first admission in `enforce`; in `observe` and `off` it starts with the
-  run as before.
+  `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the whole number of cores in the job's **grant**
+  (at least 1) in `enforce` only (in `observe` a job sees nothing new). A repo's own `--workers` is kept. A job
+  that ignores `IDEM_CPUS` (a test runner that starts a worker per visible core) is still held to its grant by the
+  CPU quota: it runs slower, not over.
 
-#### 4.8.5 Waiting and refusing
+**The learned CPU ask.** An uncapped run's peak is whatever the job could grab, not what it needs, and a capped
+run's use is bounded by its grant, so neither is a good ask on its own. Each job's metrics line therefore records
+the mean and p90 of its CPU samples (every 5 s) and its grant (none when the container had no CPU limit). A run
+with a grant is **throttled** when its p90 is above 90% of the grant, and **mostly throttled** when more than half
+its samples are. The CPU ask is the p90 (nearest rank, as before) over the job's last 10 runs of one value per run:
 
-While queued the live view shows who holds the machine: "queued behind gamma e2e @ 3f1c2ab (2m10s), position 2";
-`idem status` shows the same. A run still queued after `limits.queue` (default 15m) is **refused with exit 3**
-("machine busy"), the push stays blocked, and the message names the holders and an estimate from their typical
-durations. It is never recorded as a failed gate and never writes a pass record: no run record is written, only
-the metrics log hears of it (outcome `machine-busy`). The pre-push hook exits 3 and says so, distinct from its exit
-2 for a precondition (nothing ran, fix something); `idem run` exits 3 too. The `--no-verify` rule of §2 is unchanged.
+| Run | Value it contributes |
+|---|---|
+| No CPU limit (observe, an uncapped container), or not throttled | its p90 CPU |
+| Throttled, not mostly | its grant: a throttled run never raises the ask above what it was granted |
+| Mostly throttled | 1.25 × its grant, at most the ceiling of the smaller pool: a job that needs more climbs back slowly |
+
+**Proposed:** 90%, more than half, 1.25. The ask is then floored at 0.5 cores, as before. Lines written by an
+older idem have no p90 and no grant: they count as runs with no CPU limit, with their peak as the p90, and age out
+after 10 runs. The report shows how many runs fell in each row and how long reduced-grant runs took against
+unthrottled ones (4.8.9); 4.8.10 says how the three numbers are tuned.
+
+#### 4.8.5 Waiting, refusing and the run clock
+
+While queued the live view shows who holds the machine: "queued behind gamma e2e @ 3f1c2ab (2m10s), position 2;
+1.4 cores free, needs at least 2.3"; `idem status` shows the same. When **other load alone** leaves less than the
+job's floor in some pool (`ceiling × capacity − other < floor`, so no idem job ending would let it in), it says that
+instead: "queued: other load on the host is 9.1 cores, the ceiling 10.2; this job needs at least 2.3 (asks
+9.0)", and the memory equivalent in GiB. The line is printed when its kind or the holders change, not on every
+poll; `idem load` shows the live figures. **Proposed.**
+
+A job still queued after `limits.queue` (default 15m; each wait for the machine or for an exclusive lock has its
+own) is **refused with exit 3** ("machine busy"): that covers a job that stayed below its floor for the whole
+window. The run's working jobs are stopped, the push stays blocked, and the message names the holders, the other
+load in each pool, the job's floor and ask, and an estimate from the holders' typical durations. It is never
+recorded as a failed gate and never writes a pass record: no run record is written, nothing is posted for `idem`,
+and only the metrics log hears of it (outcome `machine-busy`). That holds when other jobs of the run already
+passed: a run with a job that never started is neither a pass nor a failure. The pre-push hook exits 3 and says
+so, distinct from its exit 2 for a precondition (nothing ran, fix something); `idem run` exits 3 too. The
+`--no-verify` rule of §2 is unchanged.
+
+**The run clock.** `limits.run` counts only time in which at least one job of the run is **working**: from the
+start of its first step's container (a native job's first step process) to the release of its lease. Time in
+which every unfinished job of the run is queued, for the machine or for an exclusive lock, is not counted: the
+clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
+while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. Now the run
+deadline can fall only while a job is working. It stops the working jobs, which are cancelled at the deadline (a
+failure, as before, 4.8.9); a job still queued at that moment is recorded as **not started** and is never named
+in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
+per wait. The rule holds in `enforce` and `observe` (where nothing waits for the machine, so it differs from
+before only in leaving out lock waits); `off` is unchanged. The image pull stays outside the clock (§4.2).
 
 #### 4.8.6 Failure classes
 
@@ -401,12 +495,22 @@ the metrics log hears of it (outcome `machine-busy`). The pre-push hook exits 3 
 - A run or job that fails or times out while host load was above the ceiling is **load-affected**, not a plain
   gate failure. Reports show the class, the load and the failing tests. It is still a failure: no pass record, no
   status. There is no automatic retry in this update.
+- A job that fails or times out while running with a reduced grant (4.8.3) is load-affected too, whatever the host
+  load was: the grant kept the load under the ceiling, but the job had less than it asked for. It is still a
+  failure. **Proposed.**
 - Both are recorded in the run record (§6.4) and the metrics log.
 
 #### 4.8.7 Native runs and `idem lock`
 
 `idem run --native` and `idem lock <name> -- <cmd>` take leases too, so a repo's own scripts under `idem lock` are
-counted and queued. A native run uses learned weights; `idem lock` takes `--cpu` and `--mem`.
+counted and queued. A native run uses learned weights; `idem lock` takes `--cpu` and `--mem`, which are its ask.
+
+Both are granted the same way (4.8.3), on the host pool only, but nothing enforces a grant there: there is no
+container to put a CPU quota on. idem sets `IDEM_CPUS` to the grant for each native step and for the command under
+`idem lock` (in `enforce`), and that is all. A process that ignores it uses what it takes; after the 30 s ramp its
+lease counts as measured, so later waiters see the real load and get less. Their metrics lines record the grant
+but are never counted as throttled (nothing capped them), so their use feeds the learned ask as uncapped runs do.
+Memory stays all or nothing for both. **Proposed.**
 
 #### 4.8.8 Modes
 
@@ -416,7 +520,7 @@ counted and queued. A native run uses learned weights; `idem lock` takes `--cpu`
 |---|---|
 | `off` | As before §4.8. |
 | `observe` (default in the first release) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. **Never delays or limits a run.** |
-| `enforce` | Admission, container limits, `limits.queue` and failure classes as above. |
+| `enforce` | Admission with grants, container limits, `limits.queue` and failure classes as above. |
 
 Other keys there: `ceiling: 85` (percent) and `queue: 15m`; a repo's `limits.queue` overrides the queue wait.
 
@@ -425,15 +529,20 @@ Other keys there: `ceiling: 85` (percent) and `queue: 15m`; a repo's `limits.que
 There is no telemetry and no central hub: nothing leaves the machine but the commit status. The hub is this
 machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in observe and enforce (off writes nothing),
 one line per job per run, kept 90 days with a size cap. **Proposed.** A line holds: time, repo name, sha, job, mode,
-queue wait, run time, peak CPU and memory, host load (1 minute) at start and end, other load, pool capacities, the
-number of other leases held, the outcome class (pass, gate failure, load-affected, resource failure, cancelled at
-the deadline with N of M jobs passed), in `observe` the delay `enforce` would have applied, and the names of tests
-that failed in load-affected runs. No source, logs or paths.
+queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
+of samples at or over 90% of the grant (4.8.4), host load (1 minute) at start and end, other load, pool
+capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
+failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started), in `observe` the delay
+and the grant `enforce` would have applied, and the names of tests that failed in load-affected runs. No source,
+logs or paths.
 
 `idem report [--since 7d] [--json]` prints per repo and job: p50 and p90 duration, queue wait, peak CPU and memory,
-overlap rate, load-affected rate, cancelled-at-deadline rate, and how often the ceiling would have delayed a run.
-`idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the leases and
-the queue.
+overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate (and how often other load alone
+was below the floor), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
+runs had a reduced grant, their median grant against ask, their p50 duration against the p50 of the job's
+unthrottled runs (no CPU limit, or not throttled), and how many runs fell in each row of the learned-ask table
+(4.8.4). `idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the
+leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's floor.
 
 #### 4.8.10 What the report decides
 
@@ -445,9 +554,29 @@ the queue.
 | Many cancelled-at-deadline runs with most jobs green | Reuse of passed jobs after a cancel (a change to §6.3). |
 | The same tests failing only under load | A flaky-test flag, then retry on timeout. |
 | The ceiling rarely delays anything | Lower it or tighten weights. |
+| Reduced-grant runs take at most 1.25 × the job's unthrottled p50 | The job's ask is larger than it needs (a test runner that fills every core it sees). Lower the 1.25 step, or pin a smaller `weight:` for that job. |
+| Reduced-grant runs take more than 2 × the unthrottled p50, or time out | The floor is too low for that job: raise the 25% (to 50%), so it waits for more rather than crawling. |
+| A job's ask keeps rising with mostly-throttled runs and durations do not fall | The 1.25 step is too high, or the 90% threshold too low. |
+| Many machine-busy refusals with other load alone below the floor | The load is not idem's. Look at "other" before lowering the floor. |
+| Reduced grants are rare | Nothing to tune; leave the defaults. |
+
+Grants are tuned only from `enforce` weeks (observe records the grant it would have given, but nothing was capped,
+so durations say nothing about it). Compare at least 10 reduced-grant runs of a job with at least 10 unthrottled
+ones before changing a number, and change one number at a time. **Proposed.**
 
 Switch to `enforce` after at least 7 days of `observe` that include normal multi-repo, multi-agent days; set weights
 and the ceiling from the report; compare the following week.
+
+#### 4.8.11 Not in this release
+
+- Backfill: a smaller job behind a waiting head still waits (4.8.3).
+- Resizing a grant while the job runs (raising `--cpus` when room frees up), or waiting out a young lease's ramp
+  before taking a reduced grant.
+- Reduced memory grants: memory stays all or nothing.
+- A per-job floor key. The existing `weight:` pins the ask, and a pinned ask is reduced like a learned one; a job
+  whose results depend on getting all its cores is a job to fix, and the report shows it (4.8.10).
+- Scaling a job's `timeout` or `limits.run` with its grant.
+- A config key for the floor, the throttle threshold or the step: they stay constants until the report sets them.
 
 ### 4.9 Post-deploy targets
 
@@ -695,8 +824,8 @@ live-job results and time. The hook and `idem attest <sha>` post success only wh
 
 Otherwise attest refuses (exit 3) and says to run `idem run`.
 
-With the scheduler on (§4.8), a run record also carries the queue wait, each job's peak CPU and memory, the host load
-and other load at admission, and the outcome class (§4.8.6). A load-affected or resource-failed run is a failed run
+With the scheduler on (§4.8), a run record also carries the queue wait, each job's CPU ask and grant, its peak CPU
+and memory, the host load and other load at admission, jobs that never started, and the outcome class (§4.8.6). A load-affected or resource-failed run is a failed run
 for the rules above.
 
 ## 7. Status, verify and trust
@@ -887,8 +1016,9 @@ before implementation.
   real hooks, and an `httptest` fake of the GitHub API; covers push → run → record → post → verify, reuse with a
   live job's needs, a failed later audit blocking attest, timeout, Ctrl-C and SIGKILL cleanup (orphan reaping),
   the network holder (online, no route out), proxy variables not leaking, hooks with idem missing.
-- **Scheduler (§4.8):** pure and table-driven: the admission decision (both pools, ceiling, other load, ramp), FIFO
-  across repos, lease and ticket staleness, weight learning, outcome classification, report aggregation. Integration
+- **Scheduler (§4.8):** pure and table-driven: the admission decision (both pools, ceiling, other load, ramp, grant
+  and floor), FIFO across repos, lease and ticket staleness, weight learning (each row of the learned-ask table), the
+  run clock pausing while every job queues, outcome classification, report aggregation. Integration
   (`-tags docker`): two concurrent runs from two temp repos queue in order, a SIGKILLed holder's lease is reclaimed,
   an OOM-killed job is a resource failure requeued once, and `observe` never delays a run.
 - **CI for idem itself:** idem dogfoods idem once v0 can (bootstrap: plain Actions until then).
@@ -915,7 +1045,8 @@ Per-repository migration notes are kept outside this repository.
   from cache, e2e on Linux Chromium/WebKit) against today's 220–361 s; decides the time limits, parallelism and
   whether the `node_modules` volume (§4.3) is needed.
 - §4.8 defaults marked Proposed (30 s ramp, 3 s spacing, memory margin, per-type default weights, metrics retention,
-  15m queue) are set from the first week of `observe` data (§4.8.10).
+  15m queue) are set from the first week of `observe` data (§4.8.10); the grant numbers (floor 25% and 2 cores,
+  throttled at 90%, mostly throttled at half, step 1.25) from `enforce` weeks.
 - To check before implementing: free arm64 Actions runners for public repos (§8); artifact attestations on
   private repos (§8); pnpm's side-effects-cache setting name and behaviour (§4.3).
 
