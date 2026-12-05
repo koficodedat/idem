@@ -128,6 +128,16 @@ func TestPostDeployErrors(t *testing.T) {
 		{"bad timeout", pdTarget(pdJobs, ok+"    timeout: soon\n"), "post-deploy.alpha.timeout: "},
 		{"step two keys", pdTarget(pdJobs, ok+"      - {run: x, jobs: [build]}\n"), "post-deploy.alpha.steps[1]: "},
 		{"step no keys", pdTarget(pdJobs, ok+"      - {}\n"), "post-deploy.alpha.steps[1]: "},
+		// A legacy context must never be idem's own: a PR's config could post over the attestation.
+		{"legacy idem", pdTarget(pdJobs, ok+"    legacy-context: idem\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy idem any case", pdTarget(pdJobs, ok+"    legacy-context: IDEM\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy idem target", pdTarget(pdJobs, ok+"    legacy-context: idem/beta\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy own context", pdTarget(pdJobs, ok+"    legacy-context: idem/alpha\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy space", pdTarget(pdJobs, ok+"    legacy-context: \"old e2e\"\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy colon", pdTarget(pdJobs, ok+"    legacy-context: \"old:e2e\"\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy too long", pdTarget(pdJobs, ok+"    legacy-context: "+strings.Repeat("a", 101)+"\n"), "post-deploy.alpha.legacy-context: "},
+		{"legacy shared", head + pdJobs + "post-deploy:\n  alpha:\n" + ok + "    legacy-context: old-e2e\n  beta:\n" + ok + "    legacy-context: old-e2e\n",
+			`post-deploy.beta.legacy-context: "old-e2e" is also post-deploy.alpha's`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))
@@ -149,5 +159,22 @@ func TestPostDeployPlaceholdersAllowed(t *testing.T) {
 	y := pdTarget(pdJobs, "    on: pull_request\n    url: https://{sha7}.example.dev\n    env: {A: \"{url}/{sha}/{sha7}/{pr}\"}\n    steps:\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
 	if _, err := Parse([]byte(y)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPostDeployLegacyContextAllowed(t *testing.T) {
+	body := "    on: push\n    url: https://example.dev\n    steps:\n" + goodMatch + "      - jobs: [e2e-hosted]\n"
+	for _, name := range []string{"e2e-preview", "ci/e2e.preview_1", "Preview-E2E", strings.Repeat("a", 100), "idemx", "x/idem/y"} {
+		if _, err := Parse([]byte(pdTarget(pdJobs, body+"    legacy-context: \""+name+"\"\n"))); err != nil {
+			t.Errorf("legacy-context %q: %v", name, err)
+		}
+		if err := CheckLegacyContext(name); err != nil {
+			t.Errorf("CheckLegacyContext(%q) = %v", name, err)
+		}
+	}
+	for _, name := range []string{"", "idem", "Idem", "idem/alpha", "IDEM/x", "a b", "a\nb", "a:b", strings.Repeat("a", 101)} {
+		if CheckLegacyContext(name) == nil {
+			t.Errorf("CheckLegacyContext(%q) accepted it", name)
+		}
 	}
 }

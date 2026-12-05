@@ -167,10 +167,17 @@ func checkPlaceholders(field, v string, allowed []string, on string) error {
 
 func validateTargets(c *Config) error {
 	named := map[string]bool{}
+	legacy := map[string]string{} // legacy context: the target that posts it
 	for _, name := range c.TargetOrder {
 		t := c.Targets[name]
 		if err := validateTarget(c, t); err != nil {
 			return err
+		}
+		if l := t.LegacyContext; l != "" {
+			if other, ok := legacy[l]; ok {
+				return fmt.Errorf("post-deploy.%s.legacy-context: %q is also post-deploy.%s's", name, l, other)
+			}
+			legacy[l] = name
 		}
 		for _, s := range t.Steps {
 			for _, j := range s.Jobs {
@@ -204,6 +211,11 @@ func validateTarget(c *Config, t *Target) error {
 	}
 	if err := validateEnv(at+".env", t.Env); err != nil {
 		return err
+	}
+	if t.LegacyContext != "" {
+		if err := CheckLegacyContext(t.LegacyContext); err != nil {
+			return fmt.Errorf("%s.legacy-context: %w", at, err)
+		}
 	}
 	return validateTargetSteps(c, t, at)
 }
@@ -316,6 +328,25 @@ func validateStepJobs(c *Config, at string, jobs []string) error {
 		if _, ok := c.Jobs[j]; !ok {
 			return fmt.Errorf("%s: unknown job %q", at, j)
 		}
+	}
+	return nil
+}
+
+// maxLegacyContext bounds a legacy-context name.
+const maxLegacyContext = 100
+
+var legacyContext = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+// CheckLegacyContext refuses a legacy-context name that is not a plain status context, or that is idem's own: a
+// PR's config must never post over the idem attestation or another target's idem/<name> context.
+func CheckLegacyContext(name string) error {
+	switch lower := strings.ToLower(name); {
+	case lower == "idem" || strings.HasPrefix(lower, "idem/"):
+		return fmt.Errorf("%q is idem's own context: name the old context the repo's ruleset used", name)
+	case len(name) > maxLegacyContext:
+		return fmt.Errorf("%q is longer than %d characters", name, maxLegacyContext)
+	case !legacyContext.MatchString(name):
+		return fmt.Errorf("%q may use only A-Z, a-z, 0-9, '.', '_', '/' and '-'", name)
 	}
 	return nil
 }
