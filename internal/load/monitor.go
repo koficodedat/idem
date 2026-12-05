@@ -130,6 +130,7 @@ type Slot struct {
 	fillMu   sync.Mutex // held for a whole fill, so Done can wait for one in progress
 	mu       sync.Mutex
 	peak     sched.Pool
+	cpus     []float64 // every CPU sample, in cores
 	sawBusy  bool
 	finished bool
 }
@@ -288,20 +289,54 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 
 func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
-	var hist []sched.Pool
+	var runs []sched.RunCPU
+	var mems []int64
 	for _, l := range lines {
 		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && (l.PeakCPU > 0 || l.PeakMem > 0) {
-			hist = append(hist, sched.Pool{CPU: l.PeakCPU, Mem: l.PeakMem})
+			runs = append(runs, m.runCPU(l))
+			mems = append(mems, l.PeakMem)
 		}
 	}
-	w := sched.LearnWeight(hist, DefaultWeight)
+	w := sched.Pool{CPU: sched.LearnCPUAsk(runs, DefaultWeight.CPU), Mem: sched.LearnMem(mems, DefaultWeight.Mem)}
 	if w.CPU < minWeight.CPU {
 		w.CPU = minWeight.CPU
 	}
 	if w.Mem < minWeight.Mem {
 		w.Mem = minWeight.Mem
 	}
-	return w, len(hist) > 0
+	return w, len(runs) > 0
+}
+
+// runCPU reads one metrics line as a run's CPU. A line from an idem older than grants has no p90 and no grant: it
+// is an uncapped run with its peak as the p90.
+func (m *Monitor) runCPU(l metrics.Line) sched.RunCPU {
+	if l.CPUP90 == 0 && l.GrantCPU == 0 {
+		return sched.RunCPU{P90: l.PeakCPU}
+	}
+	r := sched.RunCPU{P90: l.CPUP90, Grant: l.GrantCPU, OverShare: l.CPUOverShare}
+	pool := l.VMCapCPU
+	if l.HostCapCPU > 0 && (pool == 0 || l.HostCapCPU < pool) {
+		pool = l.HostCapCPU
+	}
+	r.Cap = m.ceiling() * pool
+	return r
+}
+
+// cpuStats is the mean, the nearest-rank p90 and the share of samples above sched.ThrottleAt of grant (0 when
+// grant is 0, no limit).
+func cpuStats(samples []float64, grant float64) (mean, p90, over float64) {
+	if len(samples) == 0 {
+		return 0, 0, 0
+	}
+	var sum float64
+	var n int
+	for _, c := range samples {
+		sum += c
+		if grant > 0 && c > sched.ThrottleAt*grant {
+			n++
+		}
+	}
+	return sum / float64(len(samples)), sched.P90(samples), float64(n) / float64(len(samples))
 }
 
 // minWeight keeps a learned weight (and so a container limit) from becoming something Docker rejects.
@@ -382,6 +417,7 @@ func (m *Monitor) pollOnce() {
 
 func (s *Slot) measured(use sched.Pool) {
 	s.mu.Lock()
+	s.cpus = append(s.cpus, use.CPU)
 	if use.CPU > s.peak.CPU {
 		s.peak.CPU = use.CPU
 	}
@@ -416,7 +452,7 @@ func (s *Slot) Done(e JobEnd) {
 	s.fillMu.Lock()   // a fill that began before finished was set completes first
 	s.fillMu.Unlock() //nolint:staticcheck // barrier only
 	s.mu.Lock()
-	peak, busy := s.peak, s.sawBusy
+	peak, busy, cpus := s.peak, s.sawBusy, s.cpus
 	l, adm := s.entry, s.adm
 	s.mu.Unlock()
 	if s.h != nil {
@@ -436,6 +472,7 @@ func (s *Slot) Done(e JobEnd) {
 	l.At = s.m.now()
 	l.DurMs = l.At.Sub(s.start).Milliseconds()
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
+	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
 	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }

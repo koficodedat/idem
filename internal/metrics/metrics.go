@@ -54,6 +54,11 @@ type Line struct {
 	// What the work used (container stats peak, or the process tree for native).
 	PeakCPU float64 `json:"peakCpu,omitempty"` // cores
 	PeakMem int64   `json:"peakMem,omitempty"` // bytes
+	// CPUMean and CPUP90 are the mean and p90 of the job's CPU samples (cores); CPUOverShare is the share of samples
+	// above 90% of GrantCPU (0 without a grant). The learned CPU ask uses them, not the peak.
+	CPUMean      float64 `json:"cpuMean,omitempty"`
+	CPUP90       float64 `json:"cpuP90,omitempty"`
+	CPUOverShare float64 `json:"cpuOver,omitempty"`
 	// What the job asked for. The names are older than grants and kept: an older idem's lines read the same.
 	WeightCPU float64 `json:"weightCpu,omitempty"`
 	WeightMem int64   `json:"weightMem,omitempty"`
