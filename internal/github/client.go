@@ -187,10 +187,18 @@ func checkSha(sha string) error {
 
 // PostStatus creates a commit status.
 func (c *Client) PostStatus(ctx context.Context, owner, repo, sha, state, description, statusContext string) error {
+	return c.PostStatusURL(ctx, owner, repo, sha, state, description, statusContext, "")
+}
+
+// PostStatusURL creates a commit status that links to targetURL; an empty targetURL sends none.
+func (c *Client) PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) error {
 	if err := checkSha(sha); err != nil {
 		return err
 	}
 	body := map[string]string{"state": state, "description": description, "context": statusContext}
+	if targetURL != "" {
+		body["target_url"] = targetURL
+	}
 	return c.do(ctx, http.MethodPost, repoPath(owner, repo)+"/statuses/"+sha, body, nil)
 }
 

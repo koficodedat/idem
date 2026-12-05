@@ -43,6 +43,38 @@ func TestPostStatusSendsAuthAndBody(t *testing.T) {
 	}
 }
 
+// PostStatusURL sends target_url when it is set; PostStatus never sends one.
+func TestPostStatusURLSendsTheTargetURLOnlyWhenSet(t *testing.T) {
+	var bodies []map[string]string
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]string
+		json.NewDecoder(r.Body).Decode(&got)
+		bodies = append(bodies, got)
+		w.WriteHeader(201)
+		w.Write([]byte(`{}`))
+	})
+	if err := c.PostStatusURL(context.Background(), "o", "r", sha, "pending", "d", "idem/preview", "https://pr-7.example.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PostStatus(context.Background(), "o", "r", sha, "success", "d", "idem"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PostStatusURL(context.Background(), "o", "r", sha, "success", "d", "idem", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("bodies %v", bodies)
+	}
+	if b := bodies[0]; b["target_url"] != "https://pr-7.example.dev" || b["context"] != "idem/preview" || b["state"] != "pending" {
+		t.Errorf("body %v", b)
+	}
+	for _, b := range bodies[1:] {
+		if _, ok := b["target_url"]; ok {
+			t.Errorf("body %v has a target_url", b)
+		}
+	}
+}
+
 func TestStatusesPaginates(t *testing.T) {
 	c := server(t, func(w http.ResponseWriter, r *http.Request) {
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
