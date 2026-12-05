@@ -13,6 +13,15 @@ func TestTargetContext(t *testing.T) {
 	}
 }
 
+func TestTargetLongestSuccessFitsInDescription(t *testing.T) {
+	s := FormatTarget(Target{
+		State: "success", Tree: tree, Name: strings.Repeat("n", 40), Version: "0.0.0-dev", Seconds: 99999,
+	})
+	if n := utf8.RuneCountInString(s); n > MaxDescription {
+		t.Errorf("%q is %d characters, want at most %d", s, n, MaxDescription)
+	}
+}
+
 func TestTargetRoundTrip(t *testing.T) {
 	for _, in := range []Target{
 		{State: "success", Tree: tree, Name: "alpha", Version: "0.1.0", Seconds: 93},
