@@ -32,6 +32,10 @@ type Store struct {
 	// Decorate, when set, rewrites a waiting reason before it is written to the ticket and passed to note, so
 	// `idem status` and the waiter say the same. It runs under the admit lock: it must be quick and must not take it.
 	Decorate func(why string) string
+	// CapFloor, when set, caps the floor a ticket is taken with, before admission has worked one out (a waiter
+	// behind another has no decision of its own): by the ceiling of the smaller pool a container job loads, as
+	// admission caps it, so `idem status` and `idem load` agree. Same rules as Decorate.
+	CapFloor func(place Place, floor float64) float64
 
 	// Zero values mean the §4.8.3 defaults: admissions 3 s apart, a 5 s heartbeat, polling from 1 s to 5 s.
 	Spacing, Heartbeat, PollMin, PollMax time.Duration
@@ -133,14 +137,25 @@ func (s Store) TicketFor(ctx context.Context, who lock.Holder, place Place, ask 
 	id := newID()
 	who.Since = time.Now().UTC()
 	t := &Ticket{ID: id, Seq: seq, who: who, path: filepath.Join(s.ticketDir(), fmt.Sprintf("%010d-%s", seq, id)),
-		place: place, ask: ask, floor: Floor(ask.CPU, 0)}
-	if place == OnHost {
-		t.floor = ask.CPU
-	}
+		place: place, ask: ask}
+	t.floor = s.firstFloor(t)
 	if err := writeAtomic(t.path, t.file()); err != nil {
 		return nil, err
 	}
 	return t, nil
+}
+
+// firstFloor is a ticket's floor before admission works one out: a native run or `idem lock` needs its whole ask, a
+// container job its floor, capped by CapFloor when set.
+func (s Store) firstFloor(t *Ticket) float64 {
+	if t.place == OnHost {
+		return t.ask.CPU
+	}
+	f := Floor(t.ask.CPU, 0)
+	if s.CapFloor != nil {
+		f = s.CapFloor(t.place, f)
+	}
+	return f
 }
 
 func (s Store) lock(ctx context.Context, who lock.Holder, note func(string)) (func(), error) {
@@ -425,8 +440,12 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		return nil, waiting{}, fmt.Errorf("ticket %s is gone from the queue", t.ID)
 	}
 	// note records why the job waits, and its floor, in its ticket, so `idem status` and `idem load` can say them; it
-	// rewrites the file only when either changes.
+	// rewrites the file only when either changes. With no floor from a decision (a waiter behind another, or the
+	// spacing) the ticket's first floor stands, capped again from the latest reading.
 	note := func(w waiting, floor float64) (*Handle, waiting, error) {
+		if floor <= 0 && s.CapFloor != nil {
+			floor = s.firstFloor(t)
+		}
 		changed := false
 		if floor > 0 && floor != t.floor {
 			t.floor, changed = floor, true

@@ -126,7 +126,12 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 	started := m.now()
 	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
 	defer cancel()
-	tk, err := m.Store.TicketFor(qctx, who, place, ask)
+	// The free figure and the capped floor go through the store so the ticket, and so `idem status`, carries them too.
+	// Both take m.mu, and nothing holds m.mu while taking the admit lock, so the lock order is safe.
+	st := m.Store
+	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
+	st.CapFloor = m.capFloor
+	tk, err := st.TicketFor(qctx, who, place, ask)
 	if err != nil {
 		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, "")
 	}
@@ -142,10 +147,6 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 		seen = &seenAdmission{sm, leases, d}
 		return d
 	}
-	// The free figure goes through the store so the ticket, and so `idem status`, carries it too. freeNote takes
-	// m.mu, and nothing holds m.mu while taking the admit lock, so the lock order is safe.
-	st := m.Store
-	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
 	h, err := st.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
 		last = why
 		if wait != nil {
@@ -187,6 +188,18 @@ func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place,
 	busy.Ask, busy.Floor, busy.OtherBelowFloor, busy.inVM = ask, seen.d.Floor, seen.d.OtherBelowFloor, place == sched.InVM
 	busy.otherMem = seen.d.Kind == sched.KindOtherMem
 	busy.OtherHost, busy.OtherVM = sched.Other(seen.sm, seen.leases)
+}
+
+// capFloor caps a waiter's floor from the monitor's last cached sample, as `idem load` caps it (cappedFloor). It
+// never takes a new sample; before the first, the floor is left as it is.
+func (m *Monitor) capFloor(place sched.Place, floor float64) float64 {
+	m.mu.Lock()
+	sm, have := m.last, m.haveLast
+	m.mu.Unlock()
+	if !have {
+		return floor
+	}
+	return cappedFloor(sched.Waiter{Place: place, Floor: floor}, sm, m.ceiling()*100)
 }
 
 func gibs(b int64) float64 { return float64(b) / (1 << 30) }

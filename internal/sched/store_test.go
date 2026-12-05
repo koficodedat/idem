@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -788,6 +789,35 @@ func TestFloorChangeIsWrittenWithTheSameReason(t *testing.T) {
 	floor = 2.25
 	mu.Unlock()
 	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Floor == 2.25 })
+}
+
+// CapFloor caps a container ticket's floor when it is taken and while it waits behind another, with no decision of
+// its own: a cap that changes (the first reading arrives) is written then. A native ticket keeps its whole ask.
+func TestCapFloorCapsAContainerTicket(t *testing.T) {
+	s := fastStore(t.TempDir())
+	var mu sync.Mutex
+	limit := 2.0
+	s.CapFloor = func(p Place, f float64) float64 { mu.Lock(); defer mu.Unlock(); return math.Min(f, limit) }
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "ahead"}, OnHost, Pool{CPU: 9})
+	ask := Pool{CPU: 9, Mem: 4}
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, ask)
+	if w := s.Waiting(); len(w) != 2 || w[0].Floor != 9 || w[1].Floor != 2 {
+		t.Fatalf("on taking: %+v", w)
+	}
+	mu.Lock()
+	limit = 1.7
+	mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	go func() {
+		defer close(done)
+		_, _ = s.AdmitAs(ctx, tk, InVM, ask, func(Sample, []Lease) Decision { return Decision{OK: true} }, nil)
+	}()
+	waitFor(t, func() bool {
+		w := s.Waiting()
+		return len(w) == 2 && strings.HasPrefix(w[1].Why, QueuedPrefix) && w[1].Floor == 1.7
+	})
 }
 
 // A waiter says where it runs, so a view can cap a container job's floor by the pools it loads.

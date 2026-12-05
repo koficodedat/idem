@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -437,6 +438,41 @@ func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
 	}
 	if !strings.HasPrefix(why, "queued behind gamma unit") || !strings.Contains(why, "; 2.2 cores free, needs at least 2.3") {
 		t.Errorf("%q", why)
+	}
+}
+
+// A waiter behind another on a small VM (2 cores, ceiling 1.7) has no decision of its own, yet the floor its ticket
+// carries, which `idem status --json` reads, is capped by the smaller pool as `idem load` caps it (design §4.8.3).
+func TestQueuedTicketFloorIsCappedByTheSmallerPool(t *testing.T) {
+	small := func(context.Context) (sched.Sample, error) { s := idle(); s.VMCap.CPU = 2; return s, nil }
+	m := enforcing(t, small)
+	m.Queue = 10 * time.Second
+	m.Store.Alive = func(lock.Holder) bool { return true }
+	ahead, _ := m.Store.Ticket(context.Background(), lock.Holder{PID: 1, RunID: "ahead", Repo: "gamma", Job: "unit", Since: time.Now()})
+	defer ahead.Cancel()
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	go func() { defer close(finished); _, _ = m.Enter(ctx, e2e, false, nil) }()
+	var mine sched.Waiter
+	for i := 0; i < 200 && mine.Why == ""; i++ {
+		for _, w := range m.Store.Waiting() {
+			if w.RunID == "R1" {
+				mine = w
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-finished
+	if !strings.HasPrefix(mine.Why, "queued behind gamma unit") {
+		t.Fatalf("the job is not behind the other waiter: %+v", mine)
+	}
+	if math.Abs(mine.Floor-1.7) > 1e-9 {
+		t.Errorf("ticket floor %v, want 1.7, the small VM's ceiling", mine.Floor)
+	}
+	sm, _ := small(context.Background())
+	if f := cappedFloor(mine, sm, 85); math.Abs(f-mine.Floor) > 1e-9 {
+		t.Errorf("idem load shows %v, idem status %v", f, mine.Floor)
 	}
 }
 
