@@ -125,6 +125,33 @@ func TestWaitWorkflowIgnoresOtherEventAndFile(t *testing.T) {
 	}
 }
 
+// GitHub's API reference shows a run's path with the ref it ran on: ".github/workflows/build.yml@main".
+func TestWaitWorkflowMatchesARefQualifiedPath(t *testing.T) {
+	api := &fakeAPI{runs: func(n int) ([]github.Run, error) {
+		rs := []github.Run{run(9, ".github/workflows/predeploy.yml@main", "push", "completed", "failure")}
+		if n >= 2 {
+			rs = append(rs, run(1, wf+"@refs/heads/main", "push", "completed", "success"))
+		}
+		return rs, nil
+	}}
+	p, sleeps := fakePoll()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sleep := p.Sleep
+	p.Sleep = func(ctx context.Context, d time.Duration) error {
+		if *sleeps >= 5 {
+			cancel()
+		}
+		return sleep(ctx, d)
+	}
+	if err := WaitWorkflow(ctx, api, p, subj, "deploy.yml"); err != nil {
+		t.Fatal(err)
+	}
+	if *sleeps != 1 {
+		t.Errorf("sleeps %d", *sleeps)
+	}
+}
+
 func TestWaitWorkflowRetriesTransientErrors(t *testing.T) {
 	boom := errors.New("boom")
 	api := &fakeAPI{runs: func(n int) ([]github.Run, error) {

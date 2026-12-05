@@ -108,7 +108,7 @@ func WaitWorkflow(ctx context.Context, api API, p Poll, s Subject, file string) 
 		}
 		var newest *github.Run
 		for i, r := range runs {
-			if r.Event != s.On || !strings.HasSuffix(r.Path, "/"+file) {
+			if r.Event != s.On || !workflowFile(r.Path, file) {
 				continue
 			}
 			if newest == nil || r.ID > newest.ID {
@@ -123,6 +123,12 @@ func WaitWorkflow(ctx context.Context, api API, p Poll, s Subject, file string) 
 		}
 		return false, fatal{fmt.Errorf("workflow %s ended with %s", file, conclusionName(newest.Conclusion))}
 	})
+}
+
+// workflowFile reports whether a run's path names the workflow file. GitHub may add the ref the run used, as in
+// ".github/workflows/build.yml@main" or "...@refs/pull/7/merge".
+func workflowFile(path, file string) bool {
+	return strings.HasSuffix(path, "/"+file) || strings.Contains(path, "/"+file+"@")
 }
 
 // conclusionName passes only GitHub's known conclusions into a message.
