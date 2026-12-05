@@ -518,7 +518,7 @@ the target's `env` for a push (a push deploys the pushed commit), but not for a 
 merge ref, whose sha idem can't know. Such a repo uses `match: health` instead, or none. `{pr}` under `on: push` is a
 config error.
 
-**Remote.** Targets use `origin` only: the GitHub repo is `origin`'s, for the API, the fetches and the status. If `gh` resolves the current branch to another repo (a fork clone), the target refuses with that message.
+**Remote.** Targets use `origin` only: the GitHub repo is `origin`'s, for the API, the fetches and the status. The pull request is found through the GitHub API (`commits/{sha}/pulls` on `origin`'s repo). A clone whose `origin` is a fork finds no open pull request there, and the target refuses with "no open pull request … origin is a fork".
 
 **Guards**, checked before the first step, each failing with a message that says what to do:
 
