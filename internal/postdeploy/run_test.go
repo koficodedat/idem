@@ -523,6 +523,38 @@ func TestRunMatchHealthURLIsConcatenated(t *testing.T) {
 	}
 }
 
+// A target URL with a query: the entry page and the health path go into its path, and the query stays.
+func TestRunMatchURLKeepsTheQueryAfterThePath(t *testing.T) {
+	tg := productionTarget()
+	tg.URL = "https://example.dev/preview?slot=blue"
+	tg.Steps[2].Match.Health = &config.Health{Path: "/api/health", Field: "sha"}
+	r := newRig(tg)
+	r.site.pages["https://example.dev/preview/?slot=blue"] = assetPage
+	r.site.pages["https://example.dev/preview/api/health?slot=blue"] = `{"sha":"` + shaA + `"}`
+	r.realSleeps(50 * time.Millisecond)
+	o := Run(context.Background(), r.in)
+	if o.Exit != 0 {
+		t.Fatalf("outcome %+v (gets %v)", o, r.site.gets)
+	}
+}
+
+func TestHostedURL(t *testing.T) {
+	for _, c := range []struct{ target, path, want string }{
+		{"https://example.dev", "/", "https://example.dev/"},
+		{"https://example.dev/", "/api/health", "https://example.dev/api/health"},
+		{"https://example.dev/preview?slot=blue", "/api/health", "https://example.dev/preview/api/health?slot=blue"},
+		{"https://example.dev/preview/?slot=blue", "/", "https://example.dev/preview/?slot=blue"},
+		{"https://example.dev/preview#top", "/", "https://example.dev/preview/"},
+		{"https://example.dev?slot=blue", "/api/health?v=2", "https://example.dev/api/health?v=2&slot=blue"},
+		{"https://example.dev?slot=blue", "/h#part", "https://example.dev/h?slot=blue#part"},
+		{"https://example.dev", "//other.example/x", "https://example.dev//other.example/x"},
+	} {
+		if got := hostedURL(c.target, c.path); got != c.want {
+			t.Errorf("hostedURL(%q, %q) = %q, want %q", c.target, c.path, got, c.want)
+		}
+	}
+}
+
 func TestRunMatchRunRetries(t *testing.T) {
 	tg := productionTarget()
 	tg.Steps[2].Match = &config.Match{Run: "./check.sh"}

@@ -186,8 +186,7 @@ type matchState struct {
 // matchOnce checks each kind of m in turn. It returns what the first that does not hold saw, "" when all hold, and
 // an error only when polling cannot help.
 func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *matchState) (string, error) {
-	ms.try = nil                           // a run attempt from an earlier poll must not outlive this one
-	base := strings.TrimSuffix(a.url, "/") // never URL resolution: health.path may start with "//"
+	ms.try = nil // a run attempt from an earlier poll must not outlive this one
 	if m.Entry != nil {
 		if !ms.read {
 			b, err := a.in.Jobs.ReadFile(ctx, m.Entry.File)
@@ -203,7 +202,7 @@ func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *mat
 			}
 			ms.local, ms.read = b, true
 		}
-		body, msg := a.fetch(ctx, base+"/", "/")
+		body, msg := a.fetch(ctx, hostedURL(a.url, "/"), "/")
 		if msg != "" {
 			return msg, nil
 		}
@@ -212,7 +211,7 @@ func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *mat
 		}
 	}
 	if m.Health != nil {
-		body, msg := a.fetch(ctx, base+m.Health.Path, m.Health.Path)
+		body, msg := a.fetch(ctx, hostedURL(a.url, m.Health.Path), m.Health.Path)
 		if msg != "" {
 			return msg, nil
 		}
@@ -235,6 +234,27 @@ func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *mat
 		}
 	}
 	return "", nil
+}
+
+// hostedURL puts path (which starts with "/") at the end of the target URL's path, before its query; the target's
+// fragment is dropped. It is plain string work, never URL resolution, so the host stays the target's even when
+// path starts with "//".
+func hostedURL(target, path string) string {
+	u, _, _ := strings.Cut(target, "#")
+	u, query, _ := strings.Cut(u, "?")
+	p, frag, hasFrag := strings.Cut(path, "#")
+	out := strings.TrimSuffix(u, "/") + p
+	if query != "" {
+		sep := "?"
+		if strings.Contains(p, "?") {
+			sep = "&"
+		}
+		out += sep + query
+	}
+	if hasFrag {
+		out += "#" + frag
+	}
+	return out
 }
 
 // fetch GETs u. A message says why there is no body to check.
