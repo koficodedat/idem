@@ -220,9 +220,17 @@ func (a *attempt) finish(v verdict, took time.Duration) Outcome {
 	}
 	if a.post {
 		if err := a.in.Post(v.state, o.Desc); err != nil {
+			// The status stays pending, as when the pending post fails: a pass that could not be posted is not
+			// an exit 0, or a trigger would not try again.
 			o.State = "pending"
-			o.Reason = strings.TrimPrefix(o.Reason+"; ", "; ") +
-				fmt.Sprintf("posting %s failed, so the status stays pending: %v", v.state, err)
+			msg := clip(err.Error(), maxPostError)
+			if v.exit == 0 {
+				o.Exit = 2
+				o.Reason = "all steps passed but the success status could not be posted, so it stays pending: " + msg
+			} else {
+				o.Reason = fmt.Sprintf("%s; the %s status could not be posted, so it stays pending: %s",
+					reasonOr(o.Reason), v.state, msg)
+			}
 		} else {
 			o.State = v.state
 		}
@@ -241,6 +249,18 @@ func (a *attempt) end(o Outcome) Outcome {
 		_, _ = fmt.Fprintf(a.out, "post-deploy %s: %s\n", a.in.Name, o.Reason)
 	}
 	return o
+}
+
+// maxPostError bounds a failed post's error in Outcome.Reason.
+const maxPostError = 200
+
+// clip cuts s to n characters, with "…" when cut.
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 // reasonOr never lets an empty reason through: a description cannot carry one (design §7.1 grammar).

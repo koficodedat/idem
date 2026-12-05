@@ -655,12 +655,46 @@ func TestRunPendingPostFailureAborts(t *testing.T) {
 	}
 }
 
-func TestRunFinalPostFailureIsReported(t *testing.T) {
-	r := newRig(previewTarget())
-	r.log.fail["success"] = errors.New("502 bad gateway")
-	o := Run(context.Background(), r.in)
-	if o.Exit != 0 || o.State != "pending" || !strings.Contains(o.Reason, "502") {
-		t.Fatalf("outcome %+v", o)
+// A final post that fails leaves idem/<target> pending: a passing attempt must not exit 0, so a trigger retries.
+func TestRunFinalPostFailure(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*rig)
+		state string
+		exit  int
+		says  []string
+	}{
+		{"success post", func(*rig) {}, "success", 2,
+			[]string{"all steps passed", "success status could not be posted", "502"}},
+		{"failure post", func(r *rig) { r.jobs.failing["e2e-hosted"] = true }, "failure", 1,
+			[]string{"e2e-hosted failed", "502"}},
+		{"error post", func(r *rig) { r.jobs.failing["build"] = true }, "error", 2,
+			[]string{"build failed", "502"}},
+		{"busy error post", func(r *rig) {
+			r.jobs.result = func([]string) (*runner.Result, error) { return nil, &load.BusyError{} }
+		}, "error", 3, []string{"machine busy", "502"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(previewTarget())
+			c.setup(r)
+			r.log.fail[c.state] = errors.New("502 bad gateway " + strings.Repeat("x", 500))
+			o := Run(context.Background(), r.in)
+			if o.Exit != c.exit || o.State != "pending" {
+				t.Fatalf("outcome %+v", o)
+			}
+			for _, s := range c.says {
+				if !strings.Contains(o.Reason, s) {
+					t.Errorf("reason %q lacks %q", o.Reason, s)
+				}
+			}
+			if strings.Count(o.Reason, "x") > 300 {
+				t.Errorf("the post error is not bounded: %d characters", len(o.Reason))
+			}
+			if !strings.Contains(r.out.String(), "see the runbook") {
+				t.Error("hint not printed")
+			}
+		})
 	}
 }
 
