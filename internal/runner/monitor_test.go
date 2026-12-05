@@ -981,3 +981,79 @@ func TestViewJobMarksStoppedJobs(t *testing.T) {
 		t.Errorf("a failed job: %+v", j)
 	}
 }
+
+// finishFailExec passes every step. Its finish (outputs that cannot be hashed, say) first calls end, when set, and
+// then fails.
+type finishFailExec struct{ end func() }
+
+func (finishFailExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	return 0, nil
+}
+
+func (f finishFailExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	if f.end != nil {
+		f.end()
+	}
+	return nil, errors.New("hashing outputs failed")
+}
+
+// Design §4.8.5: a job whose steps passed but whose outputs could not be hashed failed, and counts for a queue limit
+// from then, as a failed step does. A job the run's end stopped while idem finished with it does not count: after the
+// queue limit ended a run in which a job had failed it is cancelled; a refusal marks its line; the run deadline keeps
+// it a failure, as it does a working job.
+func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
+	cases := []struct {
+		name                         string
+		cause                        error // ends the run during finish; nil: the run goes on
+		wantMarked, wantCancelled    bool
+		wantLineCancelled, wantError bool
+	}{
+		{name: "run goes on", wantMarked: true, wantError: true},
+		{name: "queue limit after a failure", cause: &queueAfterFailure{failed: 1, job: "b", busy: &load.BusyError{}},
+			wantCancelled: true, wantLineCancelled: true},
+		{name: "machine busy", cause: &load.BusyError{}, wantLineCancelled: true, wantError: true},
+		{name: "run deadline", cause: runDeadline{time.Minute}, wantError: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+			mon, _ := enforceMon(t, take, 5*time.Second)
+			cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			var mu sync.Mutex
+			var marked []string
+			o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+				View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {},
+				failing: func(job string) { mu.Lock(); marked = append(marked, job); mu.Unlock() }}
+			ex := finishFailExec{}
+			if c.cause != nil {
+				ex.end = func() { cancel(c.cause) }
+			}
+			r := runJob(ctx, o, ex, cfg.Jobs["a"])
+			mon.Finish(load.RunEnd{})
+			mu.Lock()
+			got := slices.Equal(marked, []string{"a"})
+			mu.Unlock()
+			if got != c.wantMarked {
+				t.Errorf("marked failing %v, want %v", marked, c.wantMarked)
+			}
+			if r.OK || r.Cancelled != c.wantCancelled || r.failed() != c.wantError {
+				t.Errorf("%+v: want cancelled %v, failed %v", r, c.wantCancelled, c.wantError)
+			}
+			ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+			n := 0
+			for _, l := range ls {
+				if l.Kind == metrics.KindJob {
+					n++
+					if l.Cancelled != c.wantLineCancelled {
+						t.Errorf("line cancelled %v, want %v", l.Cancelled, c.wantLineCancelled)
+					}
+				}
+			}
+			if n != 1 {
+				t.Errorf("%d job lines", n)
+			}
+		})
+	}
+}

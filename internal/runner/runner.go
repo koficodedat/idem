@@ -322,12 +322,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				r.Reason = fmt.Sprintf("timed out after %s", timeout)
 			case ctx.Err() != nil:
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
-				// Another job's queue limit ended the run after a job had failed: this job is cancelled, not failed
-				// (design §4.8.5). The run deadline is a real timeout of the working job, and a failure as before.
-				r.Cancelled = o.Monitor.Enabled() && errors.Is(context.Cause(ctx), ErrQueueAfterFailure)
-				// A refusal stops the working jobs too. They stay failed in the result (the run exits 3 and nothing
-				// is posted), but their metrics lines carry the cancelled mark: a cut-short run is not a sample.
-				stopped = r.Cancelled || (o.Monitor.Enabled() && load.IsRefusal(context.Cause(ctx)))
+				r.Cancelled, stopped = o.stoppedBy(ctx)
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case err != nil: // idem or Docker failed, not the command
@@ -354,6 +349,15 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			fmt.Fprintf(logf, "[idem] after the job: %v\n", err)
 			if r.OK {
 				r.OK, r.Reason, r.NotTested = false, err.Error(), true
+				if ctx.Err() != nil {
+					// The run ended while idem finished with the job: the end stops it, as it stops a working step.
+					if r.Cancelled, stopped = o.stoppedBy(ctx); r.Cancelled {
+						r.Reason = "run stopped: " + context.Cause(ctx).Error()
+					}
+				} else if o.failing != nil {
+					// A failure of the job's own, final: it counts from now, before the lease is released (§4.8.5).
+					o.failing(job.Name)
+				}
 			}
 		} else {
 			r.Outputs = outs
@@ -454,6 +458,17 @@ func (o Options) failedJobs() int {
 		return 0
 	}
 	return o.failures()
+}
+
+// stoppedBy says how the run's end, which has come, stops a job that was working. cancelled: another job's queue
+// limit ended the run after a job had failed, so this job is cancelled, not failed (design §4.8.5); the run deadline
+// is a real timeout of the working job, and a failure as before. stopped: the job's metrics line carries the
+// cancelled mark, for that or a refusal. A job a refusal stops stays failed in the result (the run exits 3 and
+// nothing is posted), but a cut-short run is not a sample.
+func (o Options) stoppedBy(ctx context.Context) (cancelled, stopped bool) {
+	cause := context.Cause(ctx)
+	cancelled = o.Monitor.Enabled() && errors.Is(cause, ErrQueueAfterFailure)
+	return cancelled, cancelled || (o.Monitor.Enabled() && load.IsRefusal(cause))
 }
 
 // hasEnded reports whether the run ended: ctx is done, or the session's run is (its clock ends the run before ctx
