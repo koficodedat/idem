@@ -27,7 +27,7 @@ type Store struct {
 	// Alive says whether a holder still protects anything (its pid, or a running container of its run). Nil
 	// means pid-only.
 	Alive lock.Alive
-	// Sample reads the machine. Nil means no reading, which Decide refuses on.
+	// Sample reads the machine. Nil means no reading, which Admission refuses on.
 	Sample func(context.Context) (Sample, error)
 	// Decorate, when set, rewrites a waiting reason before it is written to the ticket and passed to note, so
 	// `idem status` and the waiter say the same. It runs under the admit lock: it must be quick and must not take it.

@@ -113,7 +113,7 @@ func TestAdmission(t *testing.T) {
 		{"2-CPU VM: the floor is its ceiling",
 			func(s *Sample) { s.VMCap = Pool{2, 8 * gib}; s.VM = Pool{} }, nil, Pool{9, gib}, InVM, true, 1.7, 1.7, "", "", false},
 
-		// Blocks that do not depend on the ask, as in Decide.
+		// Blocks that do not depend on the ask, as in Admission.
 		{"pressure level 2 does not block", func(s *Sample) { s.MemPressure = 2 }, nil, Pool{1, gib}, InVM, true, 1, 1, "", "", false},
 		{"pressure level 4 blocks", func(s *Sample) { s.MemPressure = 4 }, nil, Pool{1, gib}, InVM, false, 0, 0,
 			KindPressure, "host memory pressure", false},

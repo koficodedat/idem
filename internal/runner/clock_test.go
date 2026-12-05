@@ -48,6 +48,21 @@ func (r *cancelRecorder) count() int {
 	return r.n
 }
 
+// left is the working time that remains. Once the clock has expired (the limit is used up, or it was stopped) nothing
+// remains: zero.
+func left(c *workClock) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.expired {
+		return 0
+	}
+	used := c.used
+	if c.working > 0 {
+		used += c.now().Sub(c.since)
+	}
+	return c.limit - used
+}
+
 func TestWorkClockRunsOnlyWhileWorking(t *testing.T) {
 	f := newFake()
 	var rec cancelRecorder
@@ -57,13 +72,13 @@ func TestWorkClockRunsOnlyWhileWorking(t *testing.T) {
 	f.at(2 * time.Second)
 	end()
 	f.at(10 * time.Second) // eight seconds with nothing working: not counted
-	if got := c.left(); got != limit-2*time.Second {
+	if got := left(c); got != limit-2*time.Second {
 		t.Errorf("left after a pause = %s, want %s", got, limit-2*time.Second)
 	}
 	end2 := c.Begin()
 	defer end2()
 	f.at(11 * time.Second)
-	if got := c.left(); got != limit-3*time.Second {
+	if got := left(c); got != limit-3*time.Second {
 		t.Errorf("left = %s, want %s", got, limit-3*time.Second)
 	}
 	if rec.count() != 0 {
@@ -83,12 +98,12 @@ func TestOverlappingWorkCountsOnce(t *testing.T) {
 	endA()
 	endA() // a second end counts once
 	f.at(5 * time.Second)
-	if got := c.left(); got != limit-5*time.Second {
+	if got := left(c); got != limit-5*time.Second {
 		t.Errorf("b still works: left = %s, want %s", got, limit-5*time.Second)
 	}
 	endB()
 	f.at(9 * time.Second)
-	if got := c.left(); got != limit-5*time.Second {
+	if got := left(c); got != limit-5*time.Second {
 		t.Errorf("two jobs working for 0-3 s and 1-5 s use 5 s, not 7: left = %s", got)
 	}
 }

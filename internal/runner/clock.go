@@ -74,17 +74,6 @@ func (c *workClock) end() {
 	}
 }
 
-// left is the working time that remains. It is negative once the limit is passed.
-func (c *workClock) left() time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	used := c.used
-	if c.working > 0 && !c.expired {
-		used += c.now().Sub(c.since)
-	}
-	return c.limit - used
-}
-
 // stop stops the timer for good: the session is closing.
 func (c *workClock) stop() {
 	if c == nil {

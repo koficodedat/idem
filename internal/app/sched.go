@@ -21,7 +21,7 @@ func (a *App) MetricsDir() string   { return filepath.Join(a.StateDir, "metrics"
 // a note, never a failed run. Mode off returns a monitor that does nothing.
 func (a *App) Monitor(runID string) *load.Monitor {
 	return NewMonitor(MonitorSpec{StateDir: a.StateDir, Repo: filepath.Base(a.Repo.Dir), RunID: runID, Version: a.Version,
-		DockerBin: a.Docker.Bin, Alive: holderAlive(a.Docker), Now: a.Now, Note: a.View.Note})
+		DockerBin: a.Docker.Bin, Alive: holderAlive(a.Docker), Now: a.Now, Note: a.View.Note, Sample: a.sample})
 }
 
 // MonitorSpec is what NewMonitor needs; `idem lock` has no App, so the pieces are explicit.
@@ -30,6 +30,7 @@ type MonitorSpec struct {
 	Alive                                     lock.Alive
 	Now                                       func() time.Time
 	Note                                      func(string)
+	Sample                                    func(context.Context) (sched.Sample, error) // nil reads the machine
 }
 
 // NewMonitor builds a monitor over the state directory's scheduler files and the user config.
@@ -51,6 +52,9 @@ func NewMonitor(sp MonitorSpec) *load.Monitor {
 		}
 	}
 	take := func(ctx context.Context) (sched.Sample, error) { return sample.TakeWith(ctx, opts) }
+	if sp.Sample != nil {
+		take = sp.Sample
+	}
 	return &load.Monitor{
 		Mode:       uc.Scheduler,
 		Store:      sched.Store{Dir: filepath.Join(sp.StateDir, "sched"), Alive: sp.Alive, Sample: take},

@@ -28,6 +28,7 @@ import (
 	"github.com/koficodedat/idem/internal/postdeploy"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/secrets"
 	"github.com/koficodedat/idem/internal/status"
 	"github.com/koficodedat/idem/internal/ui"
@@ -54,6 +55,8 @@ type App struct {
 	repoGit postdeploy.Git
 	// hosted fetches the hosted site for a post-deploy target; nil means the real fetcher. Tests replace it.
 	hosted postdeploy.Hosted
+	// sample reads the machine for the scheduler; nil means the real reading. Tests replace it.
+	sample func(context.Context) (sched.Sample, error)
 }
 
 // Open finds the repository at dir and sets up the shared state.
