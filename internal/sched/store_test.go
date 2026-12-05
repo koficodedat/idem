@@ -643,7 +643,10 @@ func TestQueuedNoteRepeatsOnlyWhenKindOrHoldersChange(t *testing.T) {
 	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 1})
 	var notes []string
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }() // the waiter writes its ticket until it returns: wait, before TempDir's cleanup
 	go func() {
+		defer close(done)
 		_, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 1}, decide, func(m string) { mu.Lock(); notes = append(notes, m); mu.Unlock() })
 	}()
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return polls >= 6 })
@@ -681,8 +684,9 @@ func TestWaitingCarriesAskFloorAndWhy(t *testing.T) {
 		return Decision{Kind: KindCPU, Why: "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)", Floor: 2.25}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil) }()
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }() // the waiter writes its ticket until it returns: wait, before TempDir's cleanup
+	go func() { defer close(done); _, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil) }()
 	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Why != "" })
 	w := s.Waiting()[0]
 	if w.AskCPU != 9 || w.Floor != 2.25 || w.Job != "unit" || w.Why != "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)" {
@@ -776,8 +780,9 @@ func TestFloorChangeIsWrittenWithTheSameReason(t *testing.T) {
 		return Decision{Kind: KindMem, Why: "host mem: 30.0 GiB in use + 4.0 GiB wanted is over the 85% ceiling (27.2 GiB)", Floor: floor}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _, _ = s.AdmitAs(ctx, tk, InVM, ask, decide, nil) }()
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }() // the waiter writes its ticket until it returns: wait, before TempDir's cleanup
+	go func() { defer close(done); _, _ = s.AdmitAs(ctx, tk, InVM, ask, decide, nil) }()
 	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Floor == 1.7 })
 	mu.Lock()
 	floor = 2.25

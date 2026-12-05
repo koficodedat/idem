@@ -184,7 +184,9 @@ func TestWaitingForRoomIsNotPartOfTheRunLimit(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
 	h, _ := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
-	go func() { time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
+	released := make(chan struct{})
+	t.Cleanup(func() { <-released })                                                       // the lease's heartbeat writes until Release returns: wait, before TempDir's cleanup
+	go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
 	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 500ms}\njobs: {a: {steps: [{run: 'sleep 0.1'}]}}\n"
 	res, err := runNative(t, yaml, mon, 2)
 	if err != nil || !res.OK {
@@ -332,7 +334,9 @@ func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
 				t.Error(err)
 				return 1
 			}
-			go func() { time.Sleep(700 * time.Millisecond); h.Release() }()
+			released := make(chan struct{})
+			t.Cleanup(func() { <-released }) // the heartbeat writes until Release returns: wait, before TempDir's cleanup
+			go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }()
 			return 0
 		},
 		"b": func() int { time.Sleep(50 * time.Millisecond); return 0 },
@@ -380,7 +384,9 @@ func runHeldLock(t *testing.T, mon *load.Monitor, hold time.Duration) (*Result, 
 		t.Fatal(err)
 	}
 	if hold > 0 {
-		go func() { time.Sleep(hold); rel() }()
+		released := make(chan struct{})
+		t.Cleanup(func() { <-released }) // the lock file goes when rel returns: wait, before TempDir's cleanup
+		go func() { defer close(released); time.Sleep(hold); rel() }()
 	} else {
 		t.Cleanup(rel)
 	}
