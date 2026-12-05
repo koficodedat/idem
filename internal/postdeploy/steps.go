@@ -339,9 +339,16 @@ func couldNotRun(res *runner.Result) []string {
 	return out
 }
 
-// firstReason is why the first job idem could not run did not run.
+// firstReason is why the first job idem could not run did not run. A job that never started (the run ended while it
+// waited) gives no reason for the failure: its reason is used only when no other job has one.
 func firstReason(res *runner.Result) string {
-	for _, j := range slices.Concat(res.Jobs, res.Live) {
+	jobs := slices.Concat(res.Jobs, res.Live)
+	for _, j := range jobs {
+		if j.NotTested && !j.OK && !j.NotStarted {
+			return reasonOr(j.Reason)
+		}
+	}
+	for _, j := range jobs {
 		if j.NotTested && !j.OK {
 			return reasonOr(j.Reason)
 		}

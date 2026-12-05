@@ -1050,3 +1050,24 @@ func TestRunClockPausesDuringJobs(t *testing.T) {
 		t.Fatalf("a paused wait counted against the target timeout: %+v", o)
 	}
 }
+
+// A job a queue limit kept waiting never ran, so it gives no reason for the failure: the detail names why the job idem
+// could not run failed, also when the waiting job comes first.
+func TestRunNotStartedJobDoesNotGiveTheReason(t *testing.T) {
+	tg := productionTarget()
+	tg.Steps[3].Jobs = []string{"smoke", "e2e-hosted"}
+	r := newRig(tg)
+	r.jobs.result = func(names []string) (*runner.Result, error) {
+		if !slices.Contains(names, "smoke") {
+			return &runner.Result{OK: true, Jobs: []runner.JobResult{{Name: names[0], OK: true}}}, nil
+		}
+		return &runner.Result{Jobs: []runner.JobResult{
+			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "1 job(s) failed; smoke never started: machine busy"},
+			{Name: "e2e-hosted", Reason: "docker run failed (exit 125)", NotTested: true},
+		}}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
+	}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 2 || !strings.Contains(o.Reason, "docker run failed (exit 125)") || strings.Contains(o.Reason, "machine busy") {
+		t.Fatalf("outcome %+v", o)
+	}
+}
