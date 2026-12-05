@@ -91,11 +91,11 @@ func TestClockContextEndsWithTargetTimeout(t *testing.T) {
 }
 
 func TestClockDoesNotRunWhilePaused(t *testing.T) {
-	c := NewClock(30*time.Millisecond, time.Now)
+	c := NewClock(200*time.Millisecond, time.Now)
 	ctx, cancel := c.Context(context.Background())
 	defer cancel()
 	resume := c.Pause()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 	if ctx.Err() != nil {
 		t.Fatal("the clock ran out while paused")
 	}

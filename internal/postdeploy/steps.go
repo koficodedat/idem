@@ -1,0 +1,315 @@
+package postdeploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/load"
+	"github.com/koficodedat/idem/internal/runner"
+)
+
+// step runs step i. nil means it passed.
+func (a *attempt) step(ctx context.Context, i int, s config.TargetStep) *verdict {
+	switch s.Kind {
+	case config.KindWait:
+		return a.wait(ctx, i, s.Wait)
+	case config.KindMatch:
+		return a.match(ctx, i, s.Match)
+	case config.KindJobs:
+		return a.jobs(ctx, i, s.Jobs)
+	case config.KindRun:
+		return a.run(ctx, i, s.Run)
+	}
+	v := notTested(fmt.Sprintf("unknown step %q", s.Kind))
+	return &v
+}
+
+// stepName is a short name for a step in the log and the run record.
+func stepName(s config.TargetStep) string {
+	switch s.Kind {
+	case config.KindWait:
+		switch w := s.Wait; {
+		case w.Workflow != "":
+			return "workflow " + w.Workflow
+		case w.Comment != "":
+			return "comment"
+		case w.URL != "":
+			return "url"
+		}
+	case config.KindMatch:
+		var kinds []string
+		if s.Match.Entry != nil {
+			kinds = append(kinds, "entry")
+		}
+		if s.Match.Health != nil {
+			kinds = append(kinds, "health")
+		}
+		if s.Match.Run != "" {
+			kinds = append(kinds, "run")
+		}
+		return strings.Join(kinds, "+")
+	case config.KindJobs:
+		return strings.Join(s.Jobs, ",")
+	}
+	return "run"
+}
+
+// scriptName is the name a run line of step i passes to RunScript: one per step, so a retried check reuses it
+// (the session adds a suffix to each repeat) and a step's containers are easy to tell apart.
+func scriptName(prefix string, i int) string { return fmt.Sprintf("%s-%d", prefix, i+1) }
+
+// stopped turns an error that ended a step into a verdict: the scheduler refused (exit 3), the target timed out
+// (with what the step last saw), the caller cancelled, or what failed.
+func (a *attempt) stopped(ctx context.Context, err error, what, last string) *verdict {
+	var v verdict
+	switch {
+	case load.IsRefusal(err):
+		v = busy(err)
+	case ctx.Err() != nil && errors.Is(context.Cause(ctx), ErrTargetTimeout):
+		v = notTested(fmt.Sprintf("target timeout (%s)", a.timeout))
+		if last != "" {
+			v.reason += ", " + last
+		}
+	case ctx.Err() != nil:
+		v = notTested("cancelled")
+		v.detail = fmt.Sprintf("cancelled: %v", context.Cause(ctx))
+	case what != "":
+		v = notTested(what + ": " + err.Error())
+	default:
+		v = notTested(err.Error())
+	}
+	return &v
+}
+
+func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
+	p := a.in.Poll
+	p.Every = pollEvery
+	var err error
+	last := ""
+	switch {
+	case w.Workflow != "":
+		p.Every = workflowEvery
+		err = WaitWorkflow(ctx, a.in.API, p, a.in.Subject, w.Workflow)
+	case w.Comment != "":
+		err = WaitComment(ctx, a.in.API, p, a.in.Subject, w.Comment)
+	case w.URL != "":
+		h := &lastAnswer{Hosted: a.in.Hosted}
+		err = WaitURL(ctx, h, p, w.URL)
+		if h.seen != "" {
+			last = "last answer " + h.seen
+		}
+	default:
+		name := scriptName("wait", i)
+		err = until(ctx, p, func(ctx context.Context) (bool, error) {
+			r := a.in.Jobs.RunScript(ctx, name, w.Run)
+			if r.Fatal != nil {
+				return false, fatal{r.Fatal}
+			}
+			if !r.OK {
+				last = "last try " + reasonOr(r.Reason)
+			}
+			return r.OK, nil
+		})
+	}
+	if err == nil {
+		return nil
+	}
+	return a.stopped(ctx, err, "", last)
+}
+
+// lastAnswer keeps what the last GET answered; WaitURL itself keeps polling past errors.
+type lastAnswer struct {
+	Hosted
+	seen string
+}
+
+func (h *lastAnswer) Get(ctx context.Context, u string) (int, []byte, error) {
+	code, body, err := h.Hosted.Get(ctx, u)
+	switch {
+	case err == nil:
+		h.seen = fmt.Sprintf("HTTP %d", code)
+	case ctx.Err() == nil:
+		h.seen = quote(err.Error())
+	}
+	return code, body, err
+}
+
+// match polls until every kind of m holds. Its reason is what it last saw.
+func (a *attempt) match(ctx context.Context, i int, m *config.Match) *verdict {
+	p := a.in.Poll
+	p.Every = pollEvery
+	ms := &matchState{}
+	last := ""
+	err := until(ctx, p, func(ctx context.Context) (bool, error) {
+		msg, err := a.matchOnce(ctx, i, m, ms)
+		if err != nil {
+			return false, err
+		}
+		last = msg
+		return msg == "", nil
+	})
+	if err == nil {
+		return nil
+	}
+	if last != "" && !load.IsRefusal(err) && errors.Is(context.Cause(ctx), ErrTargetTimeout) {
+		v := notTested(fmt.Sprintf("%s; target timeout (%s)", last, a.timeout))
+		if a.in.Subject.On == "push" {
+			v.detail = v.reason + ". Under on: push this can mean a newer commit deployed meanwhile"
+		}
+		return &v
+	}
+	return a.stopped(ctx, err, "match", "")
+}
+
+// matchState holds the workspace file, read once per match step.
+type matchState struct {
+	local []byte
+	read  bool
+}
+
+// matchOnce checks each kind of m in turn. It returns what the first that does not hold saw, "" when all hold, and
+// an error only when polling cannot help.
+func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *matchState) (string, error) {
+	base := strings.TrimSuffix(a.url, "/") // never URL resolution: health.path may start with "//"
+	if m.Entry != nil {
+		if !ms.read {
+			b, err := a.in.Jobs.ReadFile(ctx, m.Entry.File)
+			if err != nil {
+				if ctx.Err() != nil {
+					return "", err
+				}
+				return "", fatal{fmt.Errorf("entry: %w", err)}
+			}
+			// This commit's file never changes: a pattern that finds nothing in it never will.
+			if ok, msg := CheckEntry(b, b, m.Entry.Pattern); !ok {
+				return "", fatal{fmt.Errorf("entry: %s: %s", m.Entry.File, msg)}
+			}
+			ms.local, ms.read = b, true
+		}
+		body, msg := a.fetch(ctx, base+"/", "/")
+		if msg != "" {
+			return msg, nil
+		}
+		if ok, msg := CheckEntry(ms.local, body, m.Entry.Pattern); !ok {
+			return msg, nil
+		}
+	}
+	if m.Health != nil {
+		body, msg := a.fetch(ctx, base+m.Health.Path, m.Health.Path)
+		if msg != "" {
+			return msg, nil
+		}
+		field := m.Health.Field
+		if field == "" {
+			field = config.DefaultHealthField
+		}
+		if ok, msg := CheckHealth(body, field, a.in.Subject.Sha); !ok {
+			return msg, nil
+		}
+	}
+	if m.Run != "" {
+		r := a.in.Jobs.RunScript(ctx, scriptName("match", i), m.Run)
+		if r.Fatal != nil {
+			return "", fatal{r.Fatal}
+		}
+		if !r.OK {
+			return "match run: " + reasonOr(r.Reason), nil
+		}
+	}
+	return "", nil
+}
+
+// fetch GETs u. A message says why there is no body to check.
+func (a *attempt) fetch(ctx context.Context, u, path string) ([]byte, string) {
+	code, body, err := a.in.Hosted.Get(ctx, u)
+	switch {
+	case err != nil:
+		return nil, fmt.Sprintf("hosted %s: %s", path, quote(err.Error()))
+	case code < 200 || code > 299:
+		return nil, fmt.Sprintf("hosted %s answered HTTP %d", path, code)
+	}
+	return body, ""
+}
+
+// jobs runs a jobs step. A failure before the gate point says nothing about the site: error, not failure.
+func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
+	res, err := a.in.Jobs.RunJobs(ctx, names) // res may be nil when err is set
+	what := "jobs " + strings.Join(names, ",")
+	if f := fatalOf(res); f != nil {
+		return a.stopped(ctx, f, what, "")
+	}
+	switch {
+	case err != nil:
+		return a.stopped(ctx, err, what, "")
+	case ctx.Err() != nil:
+		return a.stopped(ctx, ctx.Err(), what, "")
+	case res == nil:
+		v := notTested(what + ": no result")
+		return &v
+	case res.OK:
+		return nil
+	}
+	failed := failedJobs(res, names)
+	if i < a.gate {
+		v := notTested(strings.Join(failed, ", ") + " failed")
+		return &v
+	}
+	return &verdict{exit: 1, state: "failure", failed: failed}
+}
+
+// run runs a run step; it fails as "run".
+func (a *attempt) run(ctx context.Context, i int, script string) *verdict {
+	r := a.in.Jobs.RunScript(ctx, scriptName("run", i), script)
+	switch {
+	case r.Fatal != nil:
+		return a.stopped(ctx, r.Fatal, "run", "")
+	case ctx.Err() != nil:
+		return a.stopped(ctx, ctx.Err(), "run", "")
+	case r.OK:
+		return nil
+	}
+	reason := fmt.Sprintf("run step %d failed: %s", i+1, reasonOr(r.Reason))
+	if i < a.gate {
+		v := notTested(reason)
+		return &v
+	}
+	return &verdict{exit: 1, state: "failure", failed: []string{"run"}, detail: reason}
+}
+
+// fatalOf returns the first job's Fatal error: the scheduler's refusal or a repeated memory kill.
+func fatalOf(res *runner.Result) error {
+	if res == nil {
+		return nil
+	}
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		if j.Fatal != nil {
+			return j.Fatal
+		}
+	}
+	return nil
+}
+
+// failedJobs names the jobs that failed; when none did (all were skipped), the skipped ones; else names.
+func failedJobs(res *runner.Result, names []string) []string {
+	var failed, skipped []string
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		switch {
+		case j.OK:
+		case j.Skipped:
+			skipped = append(skipped, j.Name)
+		default:
+			failed = append(failed, j.Name)
+		}
+	}
+	if len(failed) == 0 {
+		failed = skipped
+	}
+	if len(failed) == 0 {
+		failed = slices.Clone(names)
+	}
+	return failed
+}
