@@ -726,3 +726,38 @@ func TestOlderTicketFileReadsWithZeroValues(t *testing.T) {
 		t.Errorf("%+v", w)
 	}
 }
+
+// Design §4.8.3: a young lease counts at its grant while the sample may not show its load. A measurement written
+// while the machine is read must not stand for load the sample shows: decide sees each lease as measured before the
+// sample began. Here lease a starts using its 7 cores just after the sample read the machine; counted as measured,
+// a 9-core ask would get 9 cores while a uses 7, over the 10.2-core ceiling.
+func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
+	s := fastStore(t.TempDir())
+	a, err := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0", Repo: "gamma"}, InVM, Pool{CPU: 7, Mem: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	sm := Sample{HostCap: Pool{CPU: 12, Mem: 64 << 30}, VMCap: Pool{CPU: 12, Mem: 32 << 30}, Host: Pool{CPU: 1, Mem: 8 << 30}, VM: Pool{Mem: 1 << 30}}
+	s.Sample = func(context.Context) (Sample, error) {
+		a.SetMeasured(Pool{CPU: 7, Mem: 1 << 30})
+		return sm, nil
+	}
+	ask := Pool{CPU: 9, Mem: 1 << 30}
+	tk, err := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta"}, InVM, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saw []Lease
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, ask, func(_ Sample, l []Lease) Decision { saw = l; return Decision{OK: true} }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	if len(saw) != 1 || saw[0].Measured != (Pool{}) {
+		t.Fatalf("decide saw %+v, want lease a as measured before the sample", saw)
+	}
+	if d := Admission(sm, saw, ask, InVM, 85, time.Now()); d.OK {
+		t.Errorf("admitted with %v cores while a young lease's 7 are not in the sample", d.Grant.CPU)
+	}
+}

@@ -457,6 +457,9 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		why := "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart"
 		return note(waiting{why, "spacing"}, 0)
 	}
+	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
+	// young lease that starts using its cores while the sample is taken so still counts at its grant (design §4.8.3).
+	before := s.Leases()
 	var sm Sample
 	if s.Sample != nil {
 		// A partial sample (host read, Docker down) is still passed: Admission refuses on missing capacity and says so.
@@ -468,7 +471,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 			return nil, waiting{}, err // a sample that ended after the queue deadline must not admit
 		}
 	}
-	leases := s.Leases()
+	leases := measuredBefore(s.Leases(), before)
 	if err := ctx.Err(); err != nil {
 		return nil, waiting{}, err // a lease check that ended after the queue deadline must not admit
 	}
@@ -492,6 +495,19 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	_ = writeAtomic(s.lastAdmitPath(), []byte(h.rec.Lease.ID))
 	_ = os.Remove(t.path)
 	return h, waiting{}, nil
+}
+
+// measuredBefore gives each lease in now the use it had measured in before, read ahead of the sample. A lease that
+// was not there yet has measured nothing the sample can be sure to show.
+func measuredBefore(now, before []Lease) []Lease {
+	was := make(map[string]Pool, len(before))
+	for _, l := range before {
+		was[l.ID] = l.Measured
+	}
+	for i := range now {
+		now[i].Measured = was[now[i].ID]
+	}
+	return now
 }
 
 func orStr(s, def string) string {
