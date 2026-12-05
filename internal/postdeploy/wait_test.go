@@ -152,6 +152,27 @@ func TestWaitWorkflowMatchesARefQualifiedPath(t *testing.T) {
 	}
 }
 
+// The run's path, without any ref, must be the workflow file in .github/workflows, exactly.
+func TestWorkflowFile(t *testing.T) {
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{".github/workflows/ci.yml", true},
+		{".github/workflows/ci.yml@refs/pull/7/merge", true},
+		{".github/workflows/ci.yml@main", true},
+		{".github/workflows/other-ci.yml", false},
+		{".github/workflows/sub/ci.yml", false},
+		{"docs/ci.yml@refs/heads/x", false},
+		{".github/workflows/ci.yml.bak", false},
+		{"alpha/beta/.github/workflows/ci.yml@main", false},
+	} {
+		if got := workflowFile(c.path, "ci.yml"); got != c.want {
+			t.Errorf("workflowFile(%q, ci.yml) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
 func TestWaitWorkflowRetriesTransientErrors(t *testing.T) {
 	boom := errors.New("boom")
 	api := &fakeAPI{runs: func(n int) ([]github.Run, error) {

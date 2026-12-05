@@ -125,10 +125,11 @@ func WaitWorkflow(ctx context.Context, api API, p Poll, s Subject, file string) 
 	})
 }
 
-// workflowFile reports whether a run's path names the workflow file. GitHub may add the ref the run used, as in
-// ".github/workflows/build.yml@main" or "...@refs/pull/7/merge".
+// workflowFile reports whether a run's path is the workflow file, exactly. GitHub may add the ref the run used, as
+// in ".github/workflows/build.yml@main" or "...@refs/pull/7/merge"; that part is cut off first.
 func workflowFile(path, file string) bool {
-	return strings.HasSuffix(path, "/"+file) || strings.Contains(path, "/"+file+"@")
+	before, _, _ := strings.Cut(path, "@")
+	return before == ".github/workflows/"+file
 }
 
 // conclusionName passes only GitHub's known conclusions into a message.
