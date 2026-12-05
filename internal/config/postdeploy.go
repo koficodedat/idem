@@ -174,17 +174,19 @@ func validateTargets(c *Config) error {
 		return errors.New("jobs: at least one job must not be post-deploy: an ordinary run would have nothing to run")
 	}
 	named := map[string]bool{}
-	legacy := map[string]string{} // legacy context: the target that posts it
+	// Legacy context, in lower case (two spellings of one name must not pass as two): the target that posts it.
+	legacy := map[string]string{}
 	for _, name := range c.TargetOrder {
 		t := c.Targets[name]
 		if err := validateTarget(c, t); err != nil {
 			return err
 		}
 		if l := t.LegacyContext; l != "" {
-			if other, ok := legacy[l]; ok {
+			key := strings.ToLower(l)
+			if other, ok := legacy[key]; ok {
 				return fmt.Errorf("post-deploy.%s.legacy-context: %q is also post-deploy.%s's", name, l, other)
 			}
-			legacy[l] = name
+			legacy[key] = name
 		}
 		for _, s := range t.Steps {
 			for _, j := range s.Jobs {

@@ -140,6 +140,8 @@ func TestPostDeployErrors(t *testing.T) {
 		{"legacy too long", pdTarget(pdJobs, ok+"    legacy-context: "+strings.Repeat("a", 101)+"\n"), "post-deploy.alpha.legacy-context: "},
 		{"legacy shared", head + pdJobs + "post-deploy:\n  alpha:\n" + ok + "    legacy-context: old-e2e\n  beta:\n" + ok + "    legacy-context: old-e2e\n",
 			`post-deploy.beta.legacy-context: "old-e2e" is also post-deploy.alpha's`},
+		{"legacy shared in another case", head + pdJobs + "post-deploy:\n  alpha:\n" + ok + "    legacy-context: Old-E2E\n  beta:\n" + ok + "    legacy-context: old-e2e\n",
+			`post-deploy.beta.legacy-context: "old-e2e" is also post-deploy.alpha's`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))
