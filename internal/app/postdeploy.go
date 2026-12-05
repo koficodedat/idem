@@ -204,7 +204,7 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 // trustedLegacy is the legacy context t may post (design §4.9), "" for none, and why t's own was dropped, if it was.
 // A push target runs on origin/<branch>, so its config is the default branch's. A pull_request target's config is
 // its author's: its legacy-context counts only when the config at origin/<branch>, as the guards fetched it,
-// declares the same one for the same target, compared without regard to case. The default branch's spelling is
+// declares the same one for the same target and trigger, compared without regard to case. The default branch's spelling is
 // the one posted.
 func (a *App) trustedLegacy(g postdeploy.Git, t *config.Target, branch string) (string, string) {
 	if t.LegacyContext == "" || t.On == "push" {
@@ -221,7 +221,7 @@ func (a *App) trustedLegacy(g postdeploy.Git, t *config.Target, branch string) (
 	if err != nil {
 		return "", why(" (" + firstLine(err) + ")")
 	}
-	if bt, ok := c.Targets[t.Name]; ok && strings.EqualFold(bt.LegacyContext, t.LegacyContext) {
+	if bt, ok := c.Targets[t.Name]; ok && bt.On == t.On && strings.EqualFold(bt.LegacyContext, t.LegacyContext) {
 		return bt.LegacyContext, ""
 	}
 	return "", why("")
