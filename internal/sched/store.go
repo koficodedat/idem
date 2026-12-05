@@ -424,17 +424,20 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	if !mine {
 		return nil, waiting{}, fmt.Errorf("ticket %s is gone from the queue", t.ID)
 	}
-	// note records why the job waits in its ticket, so `idem status` can say it; it rewrites the file only when
-	// the text changes.
+	// note records why the job waits, and its floor, in its ticket, so `idem status` and `idem load` can say them; it
+	// rewrites the file only when either changes.
 	note := func(w waiting, floor float64) (*Handle, waiting, error) {
-		if floor > 0 {
-			t.floor = floor
+		changed := false
+		if floor > 0 && floor != t.floor {
+			t.floor, changed = floor, true
 		}
 		if s.Decorate != nil {
 			w.why = s.Decorate(w.why)
 		}
 		if w.why != t.why {
-			t.why = w.why
+			t.why, changed = w.why, true
+		}
+		if changed {
 			_ = writeAtomic(t.path, t.file())
 		}
 		return nil, w, nil
@@ -534,6 +537,7 @@ func writeAtomic(path string, raw []byte) error {
 type Waiter struct {
 	Seq                        int
 	Repo, Sha, RunID, Job, Why string
+	Place                      Place
 	Since                      time.Time
 	// AskCPU is the CPU the job asks for and Floor the least it may start with, as last known.
 	AskCPU, Floor float64
@@ -551,7 +555,7 @@ func (s Store) Waiting() []Waiter {
 			continue
 		}
 		out = append(out, Waiter{Seq: t.seq, Repo: t.who.Repo, Sha: t.who.Sha, RunID: t.who.RunID, Job: t.who.Job, Why: t.f.Why,
-			Since: t.who.Since, AskCPU: t.f.Ask.CPU, Floor: t.f.Floor})
+			Place: t.f.Place, Since: t.who.Since, AskCPU: t.f.Ask.CPU, Floor: t.f.Floor})
 	}
 	return out
 }

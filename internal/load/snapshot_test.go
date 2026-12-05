@@ -2,6 +2,7 @@ package load
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +77,30 @@ func TestSnapshotShowsAReducedGrantAndTheQueueFloor(t *testing.T) {
 	}
 	if strings.Contains(txt, "weight 4.2") {
 		t.Errorf("a reduced lease must say so:\n%s", txt)
+	}
+}
+
+// A container waiter's floor is capped by the smaller pool's ceiling, as admission caps it (design §4.8.3), also
+// when its ticket still has the uncapped floor it was taken with (it is behind another waiter). A native waiter
+// needs its whole ask.
+func TestQueueFloorIsCappedByTheSmallerPool(t *testing.T) {
+	sm := idle()
+	sm.VMCap.CPU = 2 // ceiling 1.7
+	waiting := []sched.Waiter{
+		{Seq: 1, Repo: "delta", Place: sched.InVM, Since: t0, AskCPU: 9, Floor: 2.25},
+		{Seq: 2, Repo: "beta", Place: sched.OnHost, Since: t0, AskCPU: 9, Floor: 9},
+	}
+	s := NewSnapshot("enforce", 85, sm, nil, waiting, nil, t0)
+	if f := s.Queue[0].FloorCPU; math.Abs(f-1.7) > 1e-9 {
+		t.Errorf("container waiter's floor %v, want 1.7", f)
+	}
+	if f := s.Queue[1].FloorCPU; f != 9 {
+		t.Errorf("native waiter's floor %v, want its ask", f)
+	}
+	txt := s.Text()
+	for _, want := range []string{"needs at least 1.7 (asks 9.0)", "needs 9.0"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("text lacks %q:\n%s", want, txt)
+		}
 	}
 }

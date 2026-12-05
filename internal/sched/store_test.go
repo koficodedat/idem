@@ -761,3 +761,37 @@ func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
 		t.Errorf("admitted with %v cores while a young lease's 7 are not in the sample", d.Grant.CPU)
 	}
 }
+
+// A new floor is written to the ticket even when the reason reads the same: the Docker VM grew, say, and the floor
+// it capped rose with it while a memory refusal kept its text.
+func TestFloorChangeIsWrittenWithTheSameReason(t *testing.T) {
+	s := fastStore(t.TempDir())
+	ask := Pool{CPU: 9, Mem: 4}
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, ask)
+	var mu sync.Mutex
+	floor := 1.7
+	decide := func(Sample, []Lease) Decision {
+		mu.Lock()
+		defer mu.Unlock()
+		return Decision{Kind: KindMem, Why: "host mem: 30.0 GiB in use + 4.0 GiB wanted is over the 85% ceiling (27.2 GiB)", Floor: floor}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = s.AdmitAs(ctx, tk, InVM, ask, decide, nil) }()
+	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Floor == 1.7 })
+	mu.Lock()
+	floor = 2.25
+	mu.Unlock()
+	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Floor == 2.25 })
+}
+
+// A waiter says where it runs, so a view can cap a container job's floor by the pools it loads.
+func TestWaitingCarriesThePlace(t *testing.T) {
+	s := fastStore(t.TempDir())
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9})
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Pool{CPU: 9})
+	w := s.Waiting()
+	if len(w) != 2 || w[0].Place != InVM || w[1].Place != OnHost {
+		t.Errorf("%+v", w)
+	}
+}

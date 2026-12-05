@@ -2,6 +2,7 @@ package load
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -91,9 +92,23 @@ func NewSnapshot(mode string, ceiling float64, sm sched.Sample, leases []sched.L
 	}
 	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].Seq < waiting[j].Seq })
 	for i, w := range waiting {
-		s.Queue = append(s.Queue, WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, AskCPU: w.AskCPU, FloorCPU: w.Floor, Why: w.Why})
+		s.Queue = append(s.Queue, WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, AskCPU: w.AskCPU, FloorCPU: cappedFloor(w, sm, ceiling), Why: w.Why})
 	}
 	return s
+}
+
+// cappedFloor is a waiter's floor, never above the ceiling of the smaller pool a container job loads (design
+// §4.8.3). A ticket behind another waiter still has the floor it was taken with, before any capacity was read. A
+// native run or `idem lock` needs its whole ask.
+func cappedFloor(w sched.Waiter, sm sched.Sample, ceiling float64) float64 {
+	if w.Place != sched.InVM || sm.HostCap.CPU <= 0 {
+		return w.Floor
+	}
+	limit := sm.HostCap.CPU
+	if sm.VMCap.CPU > 0 {
+		limit = math.Min(limit, sm.VMCap.CPU)
+	}
+	return math.Min(w.Floor, limit*ceiling/100)
 }
 
 func nonneg(v float64) float64 {
