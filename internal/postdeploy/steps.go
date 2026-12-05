@@ -276,7 +276,10 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 	if f := fatalOf(res); f != nil {
 		return a.stopped(ctx, f, what, "")
 	}
+	// The queue limit ended the step after a job had failed (design §4.8.5): that job's failure, not machine busy.
+	afterFailure := res != nil && errors.Is(err, runner.ErrQueueAfterFailure)
 	switch {
+	case afterFailure:
 	case err != nil:
 		return a.stopped(ctx, err, what, "")
 	case ctx.Err() != nil:
@@ -310,12 +313,16 @@ const maxFailedNames = 80
 func failedTests(res *runner.Result, names []string) []string {
 	var out []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
-		if !j.OK && !j.Skipped && !j.NotTested && slices.Contains(names, j.Name) {
+		if failed(j) && !j.NotTested && slices.Contains(names, j.Name) {
 			out = append(out, j.Name)
 		}
 	}
 	return out
 }
+
+// failed reports whether j finished and failed: a job the run's end stopped (never started, or cancelled while it
+// worked) did not.
+func failed(j runner.JobResult) bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
 
 // couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself.
 func couldNotRun(res *runner.Result) []string {
@@ -377,23 +384,23 @@ func fatalOf(res *runner.Result) error {
 	return nil
 }
 
-// failedJobs names the jobs that failed; when none did (all were skipped), the skipped ones; else names.
+// failedJobs names the jobs that finished and failed; when none did (all were skipped), the skipped ones; else names.
 func failedJobs(res *runner.Result, names []string) []string {
-	var failed, skipped []string
+	var bad, skipped []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
 		switch {
 		case j.OK:
 		case j.Skipped:
 			skipped = append(skipped, j.Name)
-		default:
-			failed = append(failed, j.Name)
+		case failed(j):
+			bad = append(bad, j.Name)
 		}
 	}
-	if len(failed) == 0 {
-		failed = skipped
+	if len(bad) == 0 {
+		bad = skipped
 	}
-	if len(failed) == 0 {
-		failed = slices.Clone(names)
+	if len(bad) == 0 {
+		bad = slices.Clone(names)
 	}
-	return failed
+	return bad
 }

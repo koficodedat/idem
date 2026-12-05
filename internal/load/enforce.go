@@ -33,6 +33,13 @@ type BusyError struct {
 	Holders []BusyHolder
 	// Estimate is when the soonest holder should finish, from its typical duration; 0 when unknown.
 	Estimate time.Duration
+	// What admission last saw for the job: its ask and floor, the other load in each pool, and whether other load
+	// alone leaves less than the floor. Zero when unknown (a wait for a lock).
+	Ask                sched.Pool
+	Floor              float64
+	OtherHost, OtherVM sched.Pool
+	OtherBelowFloor    bool
+	inVM               bool // a container job: the VM's other load is named too
 }
 
 func (e *BusyError) Error() string {
@@ -40,6 +47,16 @@ func (e *BusyError) Error() string {
 	fmt.Fprintf(&b, "machine busy: waited %s and the machine never had room", e.Waited.Round(time.Second))
 	if e.Why != "" {
 		fmt.Fprintf(&b, " (%s)", e.Why)
+	}
+	if e.Ask.CPU > 0 {
+		fmt.Fprintf(&b, "; other load: host %.1f cores %.1f GiB", e.OtherHost.CPU, gibs(e.OtherHost.Mem))
+		if e.inVM {
+			fmt.Fprintf(&b, ", vm %.1f cores %.1f GiB", e.OtherVM.CPU, gibs(e.OtherVM.Mem))
+		}
+		fmt.Fprintf(&b, "; this job needs at least %s cores (asks %.1f)", sched.ShowFloor(e.Floor, 0), e.Ask.CPU)
+		if e.OtherBelowFloor {
+			b.WriteString(", and other load alone leaves less than that, so no idem job ending lets it in")
+		}
 	}
 	if len(e.Holders) > 0 {
 		var hs []string
@@ -102,11 +119,13 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 	var last string
 	var vm sched.Pool
 	var dec sched.Decision
+	var seen *seenAdmission // what the last decision saw, for a refusal's message
 	decide := func(sm sched.Sample, leases []sched.Lease) sched.Decision {
 		d := sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())
 		if d.OK {
 			vm, dec = sm.VMCap, d
 		}
+		seen = &seenAdmission{sm, leases, d}
 		return d
 	}
 	// The free figure goes through the store so the ticket, and so `idem status`, carries it too. freeNote takes
@@ -120,10 +139,42 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 		}
 	})
 	if err != nil {
-		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, last)
+		err = m.busyOrErr(ctx, qctx, err, started, last)
+		var busy *BusyError
+		if errors.As(err, &busy) {
+			m.addFigures(busy, ask, place, seen)
+		}
+		return nil, 0, sched.Pool{}, sched.Decision{}, err
 	}
 	return h, m.now().Sub(started), vm, dec, nil
 }
+
+// seenAdmission is a sample, the leases and the decision admission made from them.
+type seenAdmission struct {
+	sm     sched.Sample
+	leases []sched.Lease
+	d      sched.Decision
+}
+
+// addFigures puts what admission last saw for the job into its refusal: the ask, the floor and the other load
+// (design §4.8.5). A job that never reached the head of the queue had no decision of its own: the monitor's last
+// cached sample stands in. With neither, the refusal says only what it said before.
+func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place, seen *seenAdmission) {
+	if seen == nil {
+		m.mu.Lock()
+		sm, have := m.last, m.haveLast
+		m.mu.Unlock()
+		if !have {
+			return
+		}
+		leases := m.Store.Leases()
+		seen = &seenAdmission{sm, leases, sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())}
+	}
+	busy.Ask, busy.Floor, busy.OtherBelowFloor, busy.inVM = ask, seen.d.Floor, seen.d.OtherBelowFloor, place == sched.InVM
+	busy.OtherHost, busy.OtherVM = sched.Other(seen.sm, seen.leases)
+}
+
+func gibs(b int64) float64 { return float64(b) / (1 << 30) }
 
 // freeNote is what a queued job adds to "queued behind ...": the CPU free under the ceiling now and what the job
 // needs. It reads the monitor's last cached sample and never takes a new one. Empty for any other reason, or

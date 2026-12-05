@@ -485,7 +485,9 @@ is unchanged.
 `machine-busy` applies only when **no job of the run has failed**. If a job already failed when the queue limit
 ends the wait, the run is an ordinary failed run: it writes its run record (so the failure blocks `idem attest`
 for the sha, §6.4), posts the failure status §7.1 requires (superseding an earlier success, so verify and
-`idem status` see it), and exits 1. The queued job is recorded as **not started** and is not named in `failed:`.
+`idem status` see it), and exits 1. The queued job is recorded as **not started** and is not named in `failed:`;
+working jobs it stopped are recorded as **cancelled**, not failed. Only a job that finished and failed counts here:
+a job stopped by the run ending never does (owner, 2026-12-05).
 
 **The run clock.** In `enforce`, `limits.run` counts only time in which at least one job of the run is **working**: from the
 start of its first step's container (a native job's first step process) to the release of its lease. Time in
@@ -493,8 +495,9 @@ which every unfinished job of the run is queued, for the machine or for an exclu
 clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
 while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. Now the run
 deadline can fall only while a job is working. It stops the working jobs, which are cancelled at the deadline (a
-failure, as before, 4.8.9); a job still queued at that moment is recorded as **not started** and is never named
-in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
+failed run, as before, 4.8.9; the jobs are recorded as **cancelled** and not named in `failed:`, owner 2026-12-05); a
+job still queued at that moment, or admitted once the time is used up, is recorded as **not started** and is never
+named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
 per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
 counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
 only, and a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05). The image pull
@@ -859,7 +862,8 @@ failure: idem/1 tree=<40 hex> failed: e2e,audit
 the pass record. Success is posted by the hook or `idem attest`. Failure is posted by any full container run (pre-push
 or `idem run`) on a sha that already exists on the GitHub remote, so a later failure — a newer advisory, or
 another machine on the other platform — supersedes an earlier success as the newest status, and verify sees it.
-A job that never started because its run ended while it queued (§4.8.5) is not named in `failed:`.
+A job that never started because its run ended while it queued, or that the run's end cancelled while it worked
+(§4.8.5), is not named in `failed:`; when no job finished and failed, the list is `aborted`.
 A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`). Post-deploy targets post their own contexts, `idem/<target>` (§4.9); this section's `idem` is unchanged.
 
 ### 7.2 After posting

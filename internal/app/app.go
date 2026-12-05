@@ -194,15 +194,20 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		return nil, runErr
 	}
 	out.Result = res
+	notStarted := res.NotStarted(c.JobOrder)
 	if load.IsRefusal(runErr) {
 		// The machine, not the code, ended this run: nothing is recorded or posted (design §4.8.5), so a later
-		// pass or another machine's status stands. Only the measurement log hears of it.
+		// pass or another machine's status stands. Only the measurement log hears of it. A queue limit reached
+		// after a job had failed is not a refusal: that run is recorded and posted as the failure it is.
 		var resErr *load.ResourceError
-		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live),
+			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
+	// Failed names only jobs that finished and failed: a job the run's end stopped is listed as not started or
+	// cancelled, and never as failed (design §4.8.5, §7.1).
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
-		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder)}
+		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder), NotStarted: notStarted, Cancelled: res.Cancelled(c.JobOrder)}
 	if o.Native {
 		rec.Mode = record.ModeNative
 	}
@@ -224,7 +229,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 			resource = resource || j.Resource
 		}
 		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
-			Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+			Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		rec.HostBusy = mon.HostBusy()
 	}
 	if !o.Native {
@@ -275,7 +280,19 @@ func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 }
 
 func jobRec(j runner.JobResult) record.JobRec {
-	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs}
+	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled}
+}
+
+// Stopped says which jobs the run's end stopped, for the last line: "not started: b; cancelled: c", or "".
+func Stopped(res *runner.Result, order []string) string {
+	var parts []string
+	if ns := res.NotStarted(order); len(ns) > 0 {
+		parts = append(parts, "not started: "+strings.Join(ns, ", "))
+	}
+	if c := res.Cancelled(order); len(c) > 0 {
+		parts = append(parts, "cancelled: "+strings.Join(c, ", "))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func holderAlive(d *docker.CLI) lock.Alive {

@@ -167,3 +167,25 @@ func TestNilClockIsANoOp(t *testing.T) {
 		t.Errorf("a nil clock cancelled the run")
 	}
 }
+
+// A job that starts working after the time is used up ends the run before Begin returns, so the job can see the
+// run is over before its first step (design §4.8.5: it is not started).
+func TestBeginAfterTheTimeIsUsedUpEndsTheRunAtOnce(t *testing.T) {
+	f := newFake()
+	var rec cancelRecorder
+	c := newWorkClock(time.Hour, f.now, rec.cancel)
+	end := c.Begin()
+	f.at(time.Hour)
+	end()
+	end2 := c.Begin()
+	defer end2()
+	if rec.count() != 1 || !errors.Is(rec.cause, ErrRunDeadline) {
+		t.Errorf("cancels %d, cause %v: want the run ended before Begin returned", rec.count(), rec.cause)
+	}
+	end3 := c.Begin()
+	defer end3()
+	time.Sleep(20 * time.Millisecond)
+	if rec.count() != 1 {
+		t.Errorf("ended %d times", rec.count())
+	}
+}

@@ -44,8 +44,11 @@ func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	done := make(chan struct{})
+	// The waiter writes its ticket files until it returns: wait for it, or TempDir's cleanup can race those writes.
+	defer func() { cancel(); <-done }()
 	go func() {
+		defer close(done)
 		_, _ = st.AdmitAs(ctx, tk, sched.InVM, sched.Pool{CPU: 9, Mem: 1 << 30}, func(sched.Sample, []sched.Lease) sched.Decision {
 			return sched.Decision{Kind: sched.KindCPU, Floor: 2.25, Why: "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)"}
 		}, nil)

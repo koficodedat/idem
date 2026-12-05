@@ -95,6 +95,11 @@ type Options struct {
 	// and observe, where the clock runs from Open as before.
 	work  func() (end func())
 	abort func(error) // ends the run with a cause
+	// ended reports whether the run has ended (its clock, a fatal job, Close); failures counts the jobs of the
+	// session that finished and failed. nil means never and none.
+	ended    func() bool
+	cause    func() error // why the run ended, once ended reports true
+	failures func() int
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -122,7 +127,16 @@ type JobResult struct {
 	// NotTested says idem could not run or follow the job's command: no log file, a lock or queue error, Docker
 	// failing to start a container, outputs it could not hash. Such a job failed without testing anything.
 	NotTested bool
+	// NotStarted: the run ended while the job waited for a lock or the machine, or before its first step (design
+	// §4.8.5). It implies NotTested. Cancelled: the run ended (limits.run, or the queue limit for another job) while
+	// the job worked. Neither is a failure of the job: Failed leaves both out. Enforce and observe only; off is as
+	// before.
+	NotStarted bool
+	Cancelled  bool
 }
+
+// failed reports whether the job finished and failed: not passed, not skipped, and not stopped by the run's end.
+func (j JobResult) failed() bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
 
 // Result is a run's outcome.
 type Result struct {
@@ -138,22 +152,40 @@ type Result struct {
 	Index    string
 }
 
-// Failed lists failed (not skipped) jobs in config order.
+// Failed lists the jobs that finished and failed, in config order: not skipped, not stopped by the run's end.
 func (r *Result) Failed(order []string) []string {
-	bad := map[string]bool{}
+	return r.pick(order, JobResult.failed)
+}
+
+// NotStarted lists the jobs that never started because the run ended first, in config order.
+func (r *Result) NotStarted(order []string) []string {
+	return r.pick(order, func(j JobResult) bool { return j.NotStarted })
+}
+
+// Cancelled lists the jobs the run's end stopped while they worked, in config order.
+func (r *Result) Cancelled(order []string) []string {
+	return r.pick(order, func(j JobResult) bool { return j.Cancelled })
+}
+
+func (r *Result) pick(order []string, keep func(JobResult) bool) []string {
+	in := map[string]bool{}
 	for _, j := range append(append([]JobResult{}, r.Jobs...), r.Live...) {
-		if !j.OK && !j.Skipped {
-			bad[j.Name] = true
+		if keep(j) {
+			in[j.Name] = true
 		}
 	}
 	var out []string
 	for _, n := range order {
-		if bad[n] {
+		if in[n] {
 			out = append(out, n)
 		}
 	}
 	return out
 }
+
+// ErrQueueAfterFailure is what errors.Is matches when the queue limit ended a wait after a job of the run had
+// already failed (design §4.8.5). The run is an ordinary failed run, not machine-busy.
+var ErrQueueAfterFailure = errors.New("queue limit reached after a job failed")
 
 // Run executes the plan. It returns an error only when the run could not start or was cut short; job failures
 // are in the Result.
@@ -203,15 +235,17 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		lcancel()
 		if err != nil {
 			var busy *load.BusyError
-			if errors.As(err, &busy) {
-				r.Reason, r.Fatal = busy.Error(), busy
-				if o.abort != nil {
-					o.abort(busy)
-				}
-			} else {
+			switch {
+			case errors.As(err, &busy):
+				o.refuse(&r, busy)
+			case ctx.Err() != nil && o.Monitor.Enabled():
+				// The run ended while the job waited for the lock.
+				r.Reason, r.NotStarted = "run stopped: "+context.Cause(ctx).Error(), true
+			default:
 				r.Reason = "while waiting for the " + job.Exclusive + " lock: " + err.Error()
 			}
 			r.NotTested = true
+			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
@@ -232,14 +266,25 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if err != nil {
 			var busy *load.BusyError
 			if errors.As(err, &busy) {
-				r.Reason, r.Fatal = busy.Error(), busy
-				if o.abort != nil {
-					o.abort(busy)
-				}
+				o.refuse(&r, busy)
 			} else {
-				r.Reason = "run stopped: " + err.Error()
+				// Enter fails only when the run ended while the job waited for the machine.
+				r.Reason, r.NotStarted = "run stopped: "+context.Cause(ctx).Error(), true
 			}
 			r.NotTested = true
+			r.Duration = time.Since(start)
+			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
+			o.View.Done(viewJob(r, nil))
+			return r
+		}
+		// In enforce, on the run clock from here to the release of the lease (design §4.8.5); waits for the lock or
+		// the machine are not. A run that ended meanwhile, or whose time was already used up, never starts the job:
+		// it is not started, not cancelled after it started.
+		endWork := o.beginWork()
+		if attempt == 0 && o.Monitor.Enabled() && o.hasEnded(ctx) {
+			endWork()
+			slot.Done(load.JobEnd{})
+			r.Reason, r.NotStarted, r.NotTested = "run stopped: "+o.endCause(ctx).Error(), true, true
 			r.Duration = time.Since(start)
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
@@ -252,12 +297,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
 			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
 		}
-		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested = false, "", false, nil, false
+		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
-		// In enforce, on the run clock from the first step to the release of the lease (design §4.8.5): waits for
-		// the lock or the machine are not.
-		endWork := o.beginWork()
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))
 			code, err := ex.step(jctx, job, attempt*1000+i, step, logf)
@@ -267,6 +309,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				r.Reason = fmt.Sprintf("timed out after %s", timeout)
 			case ctx.Err() != nil:
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
+				// The run ended while the job worked: limits.run, or another job's queue limit. That is not the job's
+				// own failure (owner ruling 2026-12-05). A cancel by the caller (Ctrl-C) is a failure, as before.
+				r.Cancelled = o.Monitor.Enabled() && runEnded(context.Cause(ctx))
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case err != nil: // idem or Docker failed, not the command
@@ -367,6 +412,69 @@ type executor interface {
 	step(ctx context.Context, job *config.Job, i int, s config.Step, log io.Writer) (int, error)
 	finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error)
 }
+
+// refuse ends the run for a job that waited limits.queue (design §4.8.5). With no failed job yet it is machine-busy:
+// the run is refused (exit 3) and the job carries the *load.BusyError as Fatal. When a job of the session already
+// finished and failed, the run is an ordinary failed run instead: the cause is ErrQueueAfterFailure, which is not a
+// refusal. Either way this job never started.
+func (o Options) refuse(r *JobResult, busy *load.BusyError) {
+	var cause error = busy
+	if n := o.failedJobs(); n > 0 {
+		cause = &queueAfterFailure{failed: n, job: r.Name, busy: busy}
+	} else {
+		r.Fatal = busy
+	}
+	r.Reason, r.NotStarted = cause.Error(), true
+	if o.abort != nil {
+		o.abort(cause)
+	}
+}
+
+func (o Options) failedJobs() int {
+	if o.failures == nil {
+		return 0
+	}
+	return o.failures()
+}
+
+// hasEnded reports whether the run ended: ctx is done, or the session's run is (its clock ends the run before ctx
+// hears of it).
+func (o Options) hasEnded(ctx context.Context) bool {
+	return ctx.Err() != nil || (o.ended != nil && o.ended())
+}
+
+// endCause is why the run ended, for a job that never started.
+func (o Options) endCause(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if o.cause != nil {
+		if err := o.cause(); err != nil {
+			return err
+		}
+	}
+	return context.Canceled
+}
+
+// runEnded reports whether cause is the run itself ending: limits.run, or a job's queue limit or repeated memory
+// kill. A plain cancel (the caller's Ctrl-C, a target's own timeout) is not.
+func runEnded(cause error) bool {
+	return errors.Is(cause, ErrRunDeadline) || errors.Is(cause, ErrQueueAfterFailure) || load.IsRefusal(cause)
+}
+
+// queueAfterFailure is the cause of a run whose queue limit ran out after a job had failed. It does not unwrap to
+// the *load.BusyError, so load.IsRefusal is false and the run exits 1, not 3.
+type queueAfterFailure struct {
+	failed int
+	job    string
+	busy   *load.BusyError
+}
+
+func (e *queueAfterFailure) Error() string {
+	return fmt.Sprintf("%d job(s) failed; %s never started: %s", e.failed, e.job, e.busy.Error())
+}
+
+func (e *queueAfterFailure) Is(target error) bool { return target == ErrQueueAfterFailure }
 
 // beginWork puts a job on the run clock; the func it returns takes it off.
 func (o Options) beginWork() func() {

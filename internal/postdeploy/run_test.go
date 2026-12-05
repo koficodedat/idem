@@ -804,6 +804,27 @@ func TestRunSchedulerRefusal(t *testing.T) {
 	}
 }
 
+// Design §4.8.5: the queue limit ended a jobs step after one of its jobs had failed. That is the failure of the job
+// that failed (exit 1), not machine busy, and the job that never started is not named.
+func TestRunQueueLimitAfterAFailedJobIsAFailure(t *testing.T) {
+	tg := productionTarget()
+	tg.Steps[3].Jobs = []string{"e2e-hosted", "smoke"}
+	r := newRig(tg)
+	r.jobs.result = func(names []string) (*runner.Result, error) {
+		if !slices.Contains(names, "smoke") {
+			return &runner.Result{OK: true, Jobs: []runner.JobResult{{Name: names[0], OK: true}}}, nil
+		}
+		return &runner.Result{Jobs: []runner.JobResult{
+			{Name: "e2e-hosted", Reason: "exit code 1"},
+			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "machine busy"},
+		}}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
+	}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 1 || o.State != "failure" || !slices.Equal(o.Failed, []string{"e2e-hosted"}) {
+		t.Fatalf("outcome %+v", o)
+	}
+}
+
 func TestRunScriptRefusal(t *testing.T) {
 	tg := productionTarget()
 	tg.Steps[3] = config.TargetStep{Kind: config.KindRun, Run: "./e2e.sh"}

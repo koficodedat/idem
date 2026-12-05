@@ -50,6 +50,7 @@ type Monitor struct {
 	boost    map[string]float64    // memory multipliers after a memory kill
 	admitted map[string]Admitted   // finished jobs' admissions
 	busy     bool                  // the host was over the ceiling at some sample during this run
+	reduced  bool                  // a job that ran with a reduced grant failed
 	last     sched.Sample
 	haveLast bool
 	pollCtx  context.Context
@@ -168,6 +169,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 			if errors.As(err, &busy) {
 				l := s.entry
 				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
+				l.FloorCPU, l.OtherBelowFloor = busy.Floor, busy.OtherBelowFloor
 				_ = metrics.Append(m.MetricsDir, l, l.At)
 				return nil, err
 			}
@@ -473,7 +475,14 @@ func (s *Slot) Done(e JobEnd) {
 	l.DurMs = l.At.Sub(s.start).Milliseconds()
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
 	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
-	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy})
+	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
+	reduced := adm.Reduced()
+	if reduced && !e.OK {
+		s.m.mu.Lock()
+		s.m.reduced = true
+		s.m.mu.Unlock()
+	}
+	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }
 
@@ -495,7 +504,9 @@ type RunEnd struct {
 	Resource    bool
 	Passed      int
 	Total       int
-	Duration    time.Duration
+	// NotStarted counts jobs that never started because the run ended first.
+	NotStarted int
+	Duration   time.Duration
 }
 
 // Stop ends sampling without writing anything (a run that never started). Idempotent; safe on a nil Monitor.
@@ -525,11 +536,11 @@ func (m *Monitor) Finish(e RunEnd) string {
 	}
 	m.Stop()
 	m.mu.Lock()
-	busy := m.busy
+	busy, reduced := m.busy, m.reduced
 	m.mu.Unlock()
-	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy})
+	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
-		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, At: m.now()}
+		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)
 	return out
 }

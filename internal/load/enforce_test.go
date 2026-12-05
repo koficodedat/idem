@@ -426,3 +426,68 @@ func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
 		t.Errorf("%q", why)
 	}
 }
+
+// Design §4.8.5: the refusal names the other load in each pool, the job's floor and its ask.
+func TestBusyErrorNamesOtherLoadFloorAndAsk(t *testing.T) {
+	m := enforcing(t, hostLoad(9)) // ceiling 10.2 cores: other load alone leaves 1.2, under e2e's floor of 2.25
+	m.Queue = 100 * time.Millisecond
+	_, err := m.Enter(context.Background(), e2e, false, nil)
+	var busy *BusyError
+	if !errors.As(err, &busy) {
+		t.Fatalf("err = %v", err)
+	}
+	if busy.Ask.CPU != 9 || busy.Floor != 2.25 || busy.OtherHost.CPU != 9 || busy.OtherHost.Mem != 10*gib || !busy.OtherBelowFloor {
+		t.Errorf("%+v", busy)
+	}
+	for _, want := range []string{
+		"other load: host 9.0 cores 10.0 GiB, vm 0.0 cores 0.0 GiB",
+		"this job needs at least 2.3 cores (asks 9.0)",
+		"other load alone leaves less than that",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q\nlacks %q", err.Error(), want)
+		}
+	}
+	// The job's metrics line says so too, for the report (design §4.8.9).
+	var l metrics.Line
+	for _, x := range lines(t, m) {
+		if x.Job == "e2e" {
+			l = x
+		}
+	}
+	if l.Outcome != sched.OutcomeBusy || l.FloorCPU != 2.25 || !l.OtherBelowFloor {
+		t.Errorf("line %+v", l)
+	}
+
+	// Without the figures (a lock wait) the message is as before.
+	plain := (&BusyError{Waited: time.Second}).Error()
+	if strings.Contains(plain, "other load") || strings.Contains(plain, "needs at least") {
+		t.Errorf("%q", plain)
+	}
+}
+
+// Design §4.8.6: a job that fails with a reduced grant is load-affected whatever the host load; one that passes is
+// a pass. The run's line says so too, and counts the jobs that never started.
+func TestReducedGrantFailureIsLoadAffected(t *testing.T) {
+	m := enforcing(t, hostLoad(3.2)) // ceiling 10.2 cores: e2e asks 9 and gets 7.0
+	slot, err := m.Enter(context.Background(), e2e, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	if a, _ := m.Admission("e2e"); !a.Reduced() {
+		t.Fatalf("fixture: %+v is not reduced", a)
+	}
+	slot.Done(JobEnd{OK: false})
+	m.Finish(RunEnd{OK: false, Total: 2, NotStarted: 1})
+	var job, run metrics.Line
+	for _, l := range lines(t, m) {
+		if l.Kind == metrics.KindRun {
+			run = l
+		} else if l.Job == "e2e" {
+			job = l
+		}
+	}
+	if job.Outcome != sched.OutcomeLoadAffected || run.Outcome != sched.OutcomeLoadAffected || run.JobsNotStarted != 1 {
+		t.Errorf("job %q, run %q with %d not started", job.Outcome, run.Outcome, run.JobsNotStarted)
+	}
+}

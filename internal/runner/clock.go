@@ -38,17 +38,28 @@ func newWorkClock(limit time.Duration, now func() time.Time, cancel context.Canc
 
 // Begin marks one job as working until the returned end is called. Jobs work in parallel, so the clock counts the
 // working jobs and runs while any is: overlapping work counts once. Calling an end more than once counts once.
+// When the time is already used up (the last working job ended just as its timer fired), Begin ends the run before
+// it returns, so the job sees the run is over before its first step.
 func (c *workClock) Begin() (end func()) {
 	if c == nil {
 		return func() {}
 	}
 	c.mu.Lock()
 	c.working++
+	usedUp := false
 	if c.working == 1 && !c.expired {
-		c.since = c.now()
-		c.arm()
+		if c.used >= c.limit {
+			c.expired, usedUp = true, true
+			c.stopTimer()
+		} else {
+			c.since = c.now()
+			c.arm()
+		}
 	}
 	c.mu.Unlock()
+	if usedUp {
+		c.cancel(runDeadline{c.limit})
+	}
 	var once sync.Once
 	return func() { once.Do(c.end) }
 }
@@ -85,8 +96,7 @@ func (c *workClock) stop() {
 	c.stopTimer()
 }
 
-// arm sets the timer to the time that remains. The caller holds mu and the clock is running. Time already used up
-// (a job ended just as its timer fired) makes the timer fire at once.
+// arm sets the timer to the time that remains. The caller holds mu, the clock is running and time remains.
 func (c *workClock) arm() {
 	c.stopTimer()
 	g := c.gen

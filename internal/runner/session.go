@@ -43,6 +43,20 @@ type Session struct {
 // `docker run` on the removed volume, which Docker would recreate without labels, and nothing would remove either.
 var errSessionClosed = errors.New("session closed")
 
+// failures counts the jobs of the session that finished and failed. A job the run's end stopped (not started, or
+// cancelled) never counts: only a real failure turns a queue limit into a failed run (design §4.8.5).
+func (s *Session) failures() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.state {
+		if r.failed() {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Session) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,6 +81,9 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
 	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
 	o.abort = s.cancelRun
+	o.ended = func() bool { return s.runCtx.Err() != nil }
+	o.cause = func() error { return context.Cause(s.runCtx) }
+	o.failures = s.failures
 	s.clock = runClock(o, s.cancelRun)
 	if o.Monitor.Enforcing() {
 		o.work = s.clock.Begin // each job's working time, from its first step to the release of its lease
@@ -133,6 +150,17 @@ func (c *call) end() {
 	c.cancel(nil)
 }
 
+// ended is why the batch's run ended (the session's run first: the batch hears of it a moment later), or nil.
+func (s *Session) ended(c *call) error {
+	if s.runCtx.Err() != nil {
+		return context.Cause(s.runCtx)
+	}
+	if c.ctx.Err() != nil {
+		return context.Cause(c.ctx)
+	}
+	return nil
+}
+
 func (s *Session) sync(c *call) {
 	if s.runCtx.Err() != nil {
 		c.cancel(context.Cause(s.runCtx))
@@ -178,6 +206,15 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 			}
 			s.mu.Unlock()
 			ran[name] = true
+			if cause := s.ended(c); cause != nil && o.Monitor.Enabled() {
+				// The run already ended: the job never starts, and never enters the queue (design §4.8.5).
+				r := &JobResult{Name: name, Live: job.Live, NotStarted: true, NotTested: true, Reason: "run stopped: " + cause.Error()}
+				s.mu.Lock()
+				s.state[name] = r
+				s.mu.Unlock()
+				o.View.Done(viewJob(*r, nil))
+				continue
+			}
 			if blocked != "" {
 				r := &JobResult{Name: name, Live: job.Live, Skipped: true, Reason: "needs " + blocked}
 				s.mu.Lock()
