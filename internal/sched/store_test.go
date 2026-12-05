@@ -126,7 +126,6 @@ func TestAdmitOneAndRelease(t *testing.T) {
 		t.Fatalf("leases = %+v", ls)
 	}
 	h.SetMeasured(Pool{CPU: 1.5, Mem: 2})
-	time.Sleep(80 * time.Millisecond) // a heartbeat or two writes it out
 	if got := s.Leases()[0].Measured; got != (Pool{CPU: 1.5, Mem: 2}) {
 		t.Errorf("measured = %+v", got)
 	}
@@ -137,6 +136,54 @@ func TestAdmitOneAndRelease(t *testing.T) {
 	}
 	if es, _ := os.ReadDir(s.Dir + "/tickets"); len(es) != 0 {
 		t.Errorf("ticket left behind: %v", es)
+	}
+}
+
+// admitOne admits one lease in a store whose heartbeat is d.
+func admitOne(t *testing.T, d time.Duration) (Store, *Handle) {
+	t.Helper()
+	s := fastStore(t.TempDir())
+	s.Heartbeat = d
+	tk, err := s.Ticket(ctxT(t, 5*time.Second), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{}, atMost(1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Release)
+	return s, h
+}
+
+func TestSetMeasuredIsPublishedAtOnce(t *testing.T) {
+	s, h := admitOne(t, time.Hour)
+	h.SetMeasured(Pool{CPU: 1.5, Mem: 2})
+	if got := s.Leases()[0].Measured; got != (Pool{CPU: 1.5, Mem: 2}) {
+		t.Errorf("measured = %+v", got)
+	}
+}
+
+func TestABeatNeverOverwritesANewerMeasurement(t *testing.T) {
+	s, h := admitOne(t, time.Millisecond)
+	for i := 1; i <= 300; i++ {
+		h.SetMeasured(Pool{CPU: float64(i)})
+	}
+	time.Sleep(20 * time.Millisecond) // several more beats
+	if got := s.Leases()[0].Measured.CPU; got != 300 {
+		t.Errorf("measured CPU = %v, want 300", got)
+	}
+}
+
+func TestSetMeasuredAfterReleaseLeavesNoLease(t *testing.T) {
+	s, h := admitOne(t, time.Hour)
+	h.Release()
+	h.SetMeasured(Pool{CPU: 1})
+	if n := len(s.Leases()); n != 0 {
+		t.Errorf("%d leases after release", n)
+	}
+	if es, _ := os.ReadDir(s.Dir + "/leases"); len(es) != 0 {
+		t.Errorf("files left in leases/: %v", es)
 	}
 }
 

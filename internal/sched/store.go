@@ -182,11 +182,15 @@ type Handle struct {
 	s    Store
 	path string
 
-	mu   sync.Mutex
-	rec  record
-	stop chan struct{}
-	done chan struct{}
-	once sync.Once
+	mu  sync.Mutex // guards rec
+	rec record
+	// wmu orders the writes: a snapshot is taken and written under it, so the last one taken is the last one
+	// written. released is guarded by wmu.
+	wmu      sync.Mutex
+	released bool
+	stop     chan struct{}
+	done     chan struct{}
+	once     sync.Once
 }
 
 // Lease is a copy of the lease as last written.
@@ -196,11 +200,13 @@ func (h *Handle) Lease() Lease {
 	return h.rec.Lease
 }
 
-// SetMeasured records what the lease uses now; the next heartbeat writes it out.
+// SetMeasured records what the lease uses now and writes it out before it returns. After Release it does
+// nothing to the file.
 func (h *Handle) SetMeasured(p Pool) {
 	h.mu.Lock()
 	h.rec.Lease.Measured = p
 	h.mu.Unlock()
+	h.write()
 }
 
 // Release gives the lease up. Safe to call twice.
@@ -208,11 +214,20 @@ func (h *Handle) Release() {
 	h.once.Do(func() {
 		close(h.stop)
 		<-h.done
+		h.wmu.Lock()
+		h.released = true
 		_ = os.Remove(h.path)
+		h.wmu.Unlock()
 	})
 }
 
-func (h *Handle) beat() {
+// write stamps the heartbeat and writes the lease file, unless the lease was released.
+func (h *Handle) write() {
+	h.wmu.Lock()
+	defer h.wmu.Unlock()
+	if h.released {
+		return
+	}
 	h.mu.Lock()
 	h.rec.Beat = time.Now().UTC()
 	raw, _ := json.Marshal(h.rec)
@@ -238,7 +253,7 @@ func (s Store) start(who lock.Holder, place Place, want Pool) (*Handle, error) {
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
 	}
-	h.beat()
+	h.write()
 	if _, err := os.Stat(h.path); err != nil {
 		return nil, fmt.Errorf("writing lease: %w", err)
 	}
@@ -251,7 +266,7 @@ func (s Store) start(who lock.Holder, place Place, want Pool) (*Handle, error) {
 			case <-h.stop:
 				return
 			case <-t.C:
-				h.beat()
+				h.write()
 			}
 		}
 	}()
