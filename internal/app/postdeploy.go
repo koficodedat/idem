@@ -148,7 +148,16 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 	}
 	a.View.Header(header)
 	if !override {
-		// A legacy context is the config's to name (design §4.9): say which contexts this run will post.
+		// A legacy context is the config's to name, and a pull request's only with the default branch's consent
+		// (design §4.9): say which contexts this run will post.
+		if legacy, why := a.trustedLegacy(g, t, gin.DefaultBranch); legacy != t.LegacyContext {
+			cp := *t
+			cp.LegacyContext = legacy
+			t = &cp
+			if why != "" {
+				a.View.Note(why)
+			}
+		}
 		posts := status.TargetContext(t.Name)
 		if t.LegacyContext != "" {
 			posts += " and " + t.LegacyContext
@@ -192,6 +201,38 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 	return out, nil
 }
 
+// trustedLegacy is the legacy context t may post (design §4.9), "" for none, and why t's own was dropped, if it was.
+// A push target runs on origin/<branch>, so its config is the default branch's. A pull_request target's config is
+// its author's: its legacy-context counts only when the config at origin/<branch>, as the guards fetched it,
+// declares the same one for the same target, compared without regard to case. The default branch's spelling is
+// the one posted.
+func (a *App) trustedLegacy(g postdeploy.Git, t *config.Target, branch string) (string, string) {
+	if t.LegacyContext == "" || t.On == "push" {
+		return t.LegacyContext, ""
+	}
+	why := func(detail string) string {
+		return fmt.Sprintf("legacy-context %s is not declared for target %s on origin/%s%s, so it is not posted", t.LegacyContext, t.Name, branch, detail)
+	}
+	base, err := g.RevParse("origin/" + branch)
+	if err != nil {
+		return "", why(" (" + firstLine(err) + ")")
+	}
+	c, err := a.Config(base)
+	if err != nil {
+		return "", why(" (" + firstLine(err) + ")")
+	}
+	if bt, ok := c.Targets[t.Name]; ok && strings.EqualFold(bt.LegacyContext, t.LegacyContext) {
+		return bt.LegacyContext, ""
+	}
+	return "", why("")
+}
+
+// firstLine is err's message up to its first newline, for a one-line note.
+func firstLine(err error) string {
+	s, _, _ := strings.Cut(err.Error(), "\n")
+	return s
+}
+
 // refused ends an attempt whose guards failed: nothing is posted or recorded, exit 2, with the target's hint.
 func (a *App) refused(t *config.Target, err error) *PostDeployOutcome {
 	fmt.Fprintf(a.Out, "post-deploy %s: %v\n", t.Name, err)
@@ -231,7 +272,8 @@ type statusPoster interface {
 	Statuses(ctx context.Context, owner, repo, sha string) ([]github.Status, error)
 }
 
-// targetPost posts the target's status, linking to targetURL, and the same under its legacy context when set.
+// targetPost posts the target's status, linking to targetURL, and the same under its legacy context when set. t's
+// legacy context is the one trustedLegacy allowed, not the unchecked one from HEAD's config.
 // Each post holds the sha's post lock for that post only, and outlives a cancelled ctx (bounded by postTimeout) so
 // Ctrl-C still posts the final error. It posts under no other context: a legacy context that the config check
 // would refuse (idem's own, say) makes every post fail.

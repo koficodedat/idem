@@ -396,14 +396,18 @@ func TestPostDeployOrganizationWithoutTrustedLoginsRefuses(t *testing.T) {
 	}
 }
 
-// A push target posts under its own context and its legacy one, and expands {sha7} in its env.
+// A push target posts under its own context and its legacy one, and expands {sha7} in its env. Its HEAD is
+// origin/main, so its own config is the default branch's.
 func TestPostDeployPushTargetEnv(t *testing.T) {
 	work, sha := targetRepo(t, targetConfig)
 	hub, fake := newTargetHub(t, sha), &fakeTarget{}
-	a, _ := targetApp(t, work, hub, fake)
+	a, out := targetApp(t, work, hub, fake)
 	res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "production"})
 	if err != nil || res.Outcome.Exit != 0 {
 		t.Fatalf("%+v %v", res, err)
+	}
+	if !strings.Contains(out.String(), "will post idem/production and e2e-production") || strings.Contains(out.String(), "not declared") {
+		t.Errorf("contexts note:\n%s", out)
 	}
 	o := fake.options(t)
 	if o.Env["BASE"] != "https://example.dev" || o.Env["SHORT"] != sha[:7] {
@@ -412,6 +416,70 @@ func TestPostDeployPushTargetEnv(t *testing.T) {
 	want := []string{"idem/production pending", "e2e-production pending", "idem/production success", "e2e-production success"}
 	if got := hub.sent(); !slices.Equal(got, want) {
 		t.Errorf("posts %v, want %v", got, want)
+	}
+}
+
+// pullRepo is targetRepo with base on origin/main and a branch on top of it whose .idem.yml is head. An empty base
+// leaves no .idem.yml on origin/main. It returns the work tree and the branch's HEAD.
+func pullRepo(t *testing.T, base, head string) (string, string) {
+	t.Helper()
+	work, _ := targetRepo(t, targetConfig)
+	if base == "" {
+		gitIn(t, work, "rm", "-q", ".idem.yml")
+	} else if err := os.WriteFile(filepath.Join(work, ".idem.yml"), []byte(strings.ReplaceAll(base, "DIGEST", fakeDigest)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, work, "commit", "-q", "-a", "--allow-empty", "-m", "base")
+	gitIn(t, work, "push", "-q", "origin", "main")
+	gitIn(t, work, "switch", "-q", "-c", "feature")
+	if err := os.WriteFile(filepath.Join(work, ".idem.yml"), []byte(strings.ReplaceAll(head, "DIGEST", fakeDigest)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, work, "add", ".idem.yml")
+	gitIn(t, work, "commit", "-q", "--allow-empty", "-m", "head")
+	return work, gitIn(t, work, "rev-parse", "HEAD")
+}
+
+// A pull request's .idem.yml is its author's, so a pull_request target posts its legacy context only when
+// origin/main's config declares the same one for the same target, in any case. Otherwise it posts only
+// idem/<target>, says why, and still passes.
+func TestPostDeployPullRequestLegacyContextNeedsTheDefaultBranch(t *testing.T) {
+	declares := func(legacy string) string {
+		return strings.Replace(targetConfig, "legacy-context: e2e-preview", legacy, 1)
+	}
+	both := []string{"idem/preview pending", "e2e-preview pending", "idem/preview success", "e2e-preview success"}
+	mainOnly := []string{"idem/preview pending", "idem/preview success"}
+	ignored := "legacy-context e2e-preview is not declared for target preview on origin/main"
+	for _, tc := range []struct {
+		name, base string
+		posts      []string
+		note       string
+	}{
+		{"same", targetConfig, both, "will post idem/preview and e2e-preview"},
+		{"none", declares(""), mainOnly, ignored},
+		{"different", declares("legacy-context: e2e-other"), mainOnly, ignored},
+		{"other case", declares("legacy-context: E2E-Preview"), []string{"idem/preview pending", "E2E-Preview pending", "idem/preview success", "E2E-Preview success"}, "will post idem/preview and E2E-Preview"},
+		{"unparsable", "version: [\n", mainOnly, ignored},
+		{"missing", "", mainOnly, ignored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work, sha := pullRepo(t, tc.base, targetConfig)
+			hub, fake := newTargetHub(t, sha), &fakeTarget{}
+			a, out := targetApp(t, work, hub, fake)
+			res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "preview"})
+			if err != nil || res.Outcome.Exit != 0 {
+				t.Fatalf("%+v %v\n%s", res, err, out)
+			}
+			if got := hub.sent(); !slices.Equal(got, tc.posts) {
+				t.Errorf("posts %v, want %v", got, tc.posts)
+			}
+			if !strings.Contains(out.String(), tc.note) {
+				t.Errorf("output lacks %q:\n%s", tc.note, out)
+			}
+			if len(tc.posts) == 2 && !strings.Contains(out.String(), "will post idem/preview\n") {
+				t.Errorf("the contexts note does not say only idem/preview:\n%s", out)
+			}
+		})
 	}
 }
 

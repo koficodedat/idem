@@ -87,8 +87,9 @@ URL, still checks the guards and posts nothing.
   default branch, the branch to contain `origin/<default>`, and a trusted `idem` success on HEAD. A `push` target needs
   HEAD to be `origin/<default>`. The `idem` status on HEAD must be posted by a trusted login; for an
   organization-owned repo, set `IDEM_TRUSTED` in the environment.
-- **Legacy context:** a target's `legacy-context` may name any context except idem's own. Read it before you run
-  someone else's pull request target; idem prints the contexts it will post at the start of the run.
+- **Legacy context:** a target's `legacy-context` may name any context except idem's own. A `pull_request` target
+  posts it only when `origin/<default>`'s `.idem.yml` declares the same one for that target, so merge the key to
+  the default branch first. idem prints the contexts it will post at the start of the run.
 - **Exit codes:** 0 passed, 1 a job failed after the site was checked, 2 not tested (a guard, a wait, a match, a
   timeout, a status that could not be posted, or a newer attempt on the same commit), 3 the machine was busy.
 
