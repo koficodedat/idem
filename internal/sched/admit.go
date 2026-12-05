@@ -33,15 +33,19 @@ func Other(s Sample, leases []Lease) (host, vm Pool) {
 	return host, vm
 }
 
+// held is what a lease was admitted for and counts at during its ramp.
+func held(l Lease) Pool { return l.Weight }
+
 // inUse is what each pool carries for the admission decision: what is measured, plus, for leases still inside the
-// ramp window, the part of their weight that has not shown up yet.
+// ramp window, the part of what they hold that has not shown up yet. A young lease so counts at
+// max(measured, held).
 func inUse(s Sample, leases []Lease, now time.Time) (host, vm Pool) {
 	host, vm = s.Host, s.VM
 	for _, l := range leases {
 		if now.Sub(l.Admitted) >= RampWindow {
 			continue
 		}
-		unseen := l.Weight.sub(l.Measured)
+		unseen := held(l).sub(l.Measured)
 		host = host.add(unseen)
 		if l.Place == InVM {
 			vm = vm.add(unseen)
