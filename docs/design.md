@@ -567,7 +567,7 @@ pending: idem/1 tree=<40 hex> post-deploy=<target> running
 Posted only by a container run (D-19), with the same token as §7.1. If the final status cannot be posted, the status stays `pending` and the command exits 2, even when every step passed, so a trigger tries again. Verify (§7.3) reads only the context `idem`
 and ignores these. Whether a repo requires `idem/production` in its ruleset is the repo's choice and not part of
 this release. An optional `legacy-context: <name>` on a target makes idem post the same status under that old
-name too, for the one release a repo needs to move its ruleset; it is then removed. The name must not be `idem` or start with `idem/` (any case), may use only letters, digits and `._/-`, is at most 100 characters, and no two targets may share one.
+name too, for the one release a repo needs to move its ruleset; it is then removed. The name must not be `idem` or start with `idem/` (any case), may use only letters, digits and `._/-`, is at most 100 characters, and no two targets may share one. Beyond that idem's own context, a legacy context may name any context, so the owner who runs someone else's pull request target should read its `legacy-context` first; idem prints the contexts it will post at the start of the run.
 
 **Records.** A run record (§6.4) with `kind: post-deploy`, the target, the steps with their times, and the logs
 under `logs/<sha>/<run>/`; "the latest full run" of §6.1 and §6.4 considers ordinary runs only. A target **never writes a pass record, is never reused and never satisfies `attest`**:

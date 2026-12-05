@@ -297,13 +297,16 @@ func TestPostDeployFailedGuardPostsNothing(t *testing.T) {
 func TestPostDeployGreenPostsPendingThenSuccessUnderBothContexts(t *testing.T) {
 	work, sha := targetRepo(t, targetConfig)
 	hub, fake := newTargetHub(t, sha), &fakeTarget{}
-	a, _ := targetApp(t, work, hub, fake)
+	a, out := targetApp(t, work, hub, fake)
 	res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "preview"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Outcome.Exit != 0 {
 		t.Fatalf("outcome %+v, want exit 0", res.Outcome)
+	}
+	if !strings.Contains(out.String(), "will post idem/preview and e2e-preview") {
+		t.Errorf("the contexts it posts are not listed:\n%s", out)
 	}
 	want := []string{"idem/preview pending", "e2e-preview pending", "idem/preview success", "e2e-preview success"}
 	if got := hub.sent(); !slices.Equal(got, want) {

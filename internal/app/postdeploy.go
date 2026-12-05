@@ -147,6 +147,14 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 		header += " (--url: no status is posted)"
 	}
 	a.View.Header(header)
+	if !override {
+		// A legacy context is the config's to name (design §4.9): say which contexts this run will post.
+		posts := status.TargetContext(t.Name)
+		if t.LegacyContext != "" {
+			posts += " and " + t.LegacyContext
+		}
+		a.View.Note("will post " + posts)
+	}
 	open := a.openSession
 	if open == nil {
 		open = a.openTargetSession
