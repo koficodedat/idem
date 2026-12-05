@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
@@ -411,5 +412,43 @@ func TestRunScriptPollIsQuietAndTidy(t *testing.T) {
 	}
 	if r := s.RunScript(ctx, "check", "true"); r.Name == "check" {
 		t.Errorf("a plain script reused the poll's name %q", r.Name)
+	}
+}
+
+// stallingDocker is a docker stand-in whose `rm` never returns and whose `run` prints "hello".
+func stallingDocker(t *testing.T) *docker.CLI {
+	bin := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\ncase \"$1\" in\n  rm) exec sleep 20 ;;\n  run) echo hello ;;\nesac\nexit 0\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &docker.CLI{Bin: bin, Host: "test"}
+}
+
+// The containers a poll or a read leaves are removed at once, past a cancel, but a `docker rm` that stalls must
+// not hold the attempt: it stops at removeTimeout, and Close removes what is left.
+func TestImmediateRemoveIsBounded(t *testing.T) {
+	defer func(d time.Duration) { removeTimeout = d }(removeTimeout)
+	removeTimeout = 300 * time.Millisecond
+	c := &containerExec{o: Options{Docker: stallingDocker(t), RunID: "r1"}, image: "img", volume: "vol", holder: "h",
+		byJob: map[string][]string{"wait-1": {"idem-r1-wait-1"}}}
+	for _, step := range []struct {
+		name string
+		run  func(ctx context.Context)
+	}{
+		{"discard", func(ctx context.Context) { c.discard(ctx, "wait-1") }},
+		{"readFile", func(ctx context.Context) {
+			if b, err := c.readFile(ctx, "dist/index.html"); err != nil || strings.TrimSpace(string(b)) != "hello" {
+				t.Errorf("readFile = %q, %v", b, err)
+			}
+		}},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			start := time.Now()
+			step.run(context.Background())
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("%s took %s", step.name, took)
+			}
+		})
 	}
 }

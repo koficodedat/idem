@@ -298,7 +298,7 @@ func (s *Session) RunScriptPoll(ctx context.Context, name, script string) JobRes
 	o.View = quietView{o.View}
 	r := runJob(c.ctx, o, s.ex, job)
 	if d, ok := s.ex.(discarder); ok {
-		d.discard(context.WithoutCancel(ctx), used)
+		d.discard(ctx, used)
 	}
 	return r
 }
@@ -359,14 +359,25 @@ func workspacePath(rel string) (string, error) {
 	return c, nil
 }
 
-// discard removes the containers job ran, as readFile does for its own.
+// removeTimeout bounds removing a poll's or a read's containers at once. That removal outlives a cancel, so a
+// `docker rm` that stalls would otherwise hold the attempt and its final status; Close removes what is left.
+var removeTimeout = 30 * time.Second
+
+// removeNow removes containers past a cancel of ctx, within removeTimeout.
+func (c *containerExec) removeNow(ctx context.Context, cs []string) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+	defer cancel()
+	_ = c.o.Docker.Remove(rctx, cs, nil)
+}
+
+// discard removes the containers job ran, as readFile does for its own. It outlives a cancel of ctx.
 func (c *containerExec) discard(ctx context.Context, job string) {
 	c.mu.Lock()
 	cs := c.byJob[job]
 	delete(c.byJob, job)
 	c.mu.Unlock()
 	if len(cs) > 0 {
-		_ = c.o.Docker.Remove(ctx, cs, nil)
+		c.removeNow(ctx, cs)
 	}
 }
 
@@ -383,7 +394,7 @@ func (c *containerExec) readFile(ctx context.Context, rel string) ([]byte, error
 	c.track(spec.Name)
 	code, err := c.o.Docker.Run(ctx, spec, out)
 	// Removed at once: a target may read many times, and Close removes it anyway if this fails.
-	_ = c.o.Docker.Remove(context.WithoutCancel(ctx), []string{spec.Name}, nil)
+	c.removeNow(ctx, []string{spec.Name})
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("reading %s: %w", rel, err)
