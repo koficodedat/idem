@@ -677,6 +677,10 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 	if !strings.HasPrefix(err.Error(), "1 job(s) failed; "+queued+" never started: machine busy") {
 		t.Errorf("message %q", err.Error())
 	}
+	// A run that failed on its code gets no advice to push again, and the footer's own "; ..." joins cleanly.
+	if strings.Contains(err.Error(), "Push again") || strings.HasSuffix(err.Error(), ".") {
+		t.Errorf("message %q: no advice, no trailing period", err.Error())
+	}
 	order := o.Config.JobOrder
 	if f, ns, c := res.Failed(order), res.NotStarted(order), res.Cancelled(order); !reflect.DeepEqual(f, started[:1]) ||
 		!reflect.DeepEqual(ns, []string{queued}) || !reflect.DeepEqual(c, started[1:]) {
@@ -725,8 +729,24 @@ func TestBusyWhileAnotherJobStillWorksIsMachineBusy(t *testing.T) {
 	order := o.Config.JobOrder
 	// Nothing is recorded for a refused run; the stopped job is not "cancelled", which is only for the queue limit
 	// after a failure.
-	if f, ns := res.Failed(order), res.NotStarted(order); len(f) != 1 || len(ns) != 1 || len(res.Cancelled(order)) != 0 {
-		t.Errorf("failed %v, not started %v, cancelled %v", f, ns, res.Cancelled(order))
+	f, ns := res.Failed(order), res.NotStarted(order)
+	if len(f) != 1 || len(ns) != 1 || len(res.Cancelled(order)) != 0 {
+		t.Fatalf("failed %v, not started %v, cancelled %v", f, ns, res.Cancelled(order))
+	}
+	// The stopped job's metrics line is marked, so it is not a short run of the job (it is no gate or load-affected
+	// run either). The result still lists it as failed.
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	n := 0
+	for _, l := range ls {
+		if l.Kind == metrics.KindJob && l.Job == f[0] {
+			n++
+			if !l.Cancelled || l.NotStarted {
+				t.Errorf("job %s line: cancelled %v, notStarted %v, want a cancelled mark", l.Job, l.Cancelled, l.NotStarted)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d lines for the stopped job %s: %+v", n, f[0], ls)
 	}
 }
 

@@ -310,6 +310,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
 		}
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
+		stopped := false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
 		for i, step := range job.Steps {
@@ -324,6 +325,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				// Another job's queue limit ended the run after a job had failed: this job is cancelled, not failed
 				// (design §4.8.5). The run deadline is a real timeout of the working job, and a failure as before.
 				r.Cancelled = o.Monitor.Enabled() && errors.Is(context.Cause(ctx), ErrQueueAfterFailure)
+				// A refusal stops the working jobs too. They stay failed in the result (the run exits 3 and nothing
+				// is posted), but their metrics lines carry the cancelled mark: a cut-short run is not a sample.
+				stopped = r.Cancelled || (o.Monitor.Enabled() && load.IsRefusal(context.Cause(ctx)))
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case err != nil: // idem or Docker failed, not the command
@@ -354,7 +358,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		} else {
 			r.Outputs = outs
 		}
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: r.Cancelled})
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped})
 		endWork()
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
@@ -480,7 +484,7 @@ type queueAfterFailure struct {
 }
 
 func (e *queueAfterFailure) Error() string {
-	return fmt.Sprintf("%d job(s) failed; %s never started: %s", e.failed, e.job, e.busy.Error())
+	return fmt.Sprintf("%d job(s) failed; %s never started: %s", e.failed, e.job, e.busy.Facts())
 }
 
 func (e *queueAfterFailure) Is(target error) bool { return target == ErrQueueAfterFailure }

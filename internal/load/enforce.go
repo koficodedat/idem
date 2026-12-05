@@ -42,7 +42,11 @@ type BusyError struct {
 	inVM               bool // a container job: the VM's other load is named too
 }
 
-func (e *BusyError) Error() string {
+func (e *BusyError) Error() string { return e.Facts() + ". Push again in a few minutes." }
+
+// Facts is the message without its advice: for a run that ended for another reason, where a push again would not
+// help.
+func (e *BusyError) Facts() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "machine busy: waited %s and the machine never had room", e.Waited.Round(time.Second))
 	if e.Why != "" {
@@ -75,7 +79,6 @@ func (e *BusyError) Error() string {
 	if e.Estimate > 0 {
 		fmt.Fprintf(&b, "; room may free in about %s", e.Estimate.Round(time.Minute))
 	}
-	b.WriteString(". Push again in a few minutes.")
 	return b.String()
 }
 
