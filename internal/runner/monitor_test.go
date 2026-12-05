@@ -1041,6 +1041,11 @@ func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 			if r.OK || r.Cancelled != c.wantCancelled || r.failed() != c.wantError {
 				t.Errorf("%+v: want cancelled %v, failed %v", r, c.wantCancelled, c.wantError)
 			}
+			// A cancelled job is not one idem could not run, as for a step the run's end stopped: a post-deploy step
+			// takes its reason from the first job that could not run.
+			if r.NotTested == c.wantCancelled {
+				t.Errorf("%+v: not tested %v, want %v", r, r.NotTested, !c.wantCancelled)
+			}
 			ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
 			n := 0
 			for _, l := range ls {

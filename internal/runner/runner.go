@@ -353,7 +353,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				if ctx.Err() != nil {
 					// The run ended while idem finished with the job: the end stops it, as it stops a working step.
 					if r.Cancelled, stopped = o.stoppedBy(ctx); r.Cancelled {
-						r.Reason = "run stopped: " + context.Cause(ctx).Error()
+						r.Reason, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), false
 					}
 				} else if o.failing != nil {
 					// A failure of the job's own, final: it counts from now, before the lease is released (§4.8.5).
