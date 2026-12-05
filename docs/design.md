@@ -549,7 +549,8 @@ one line per job per run, kept 90 days with a size cap. **Proposed.** A line hol
 queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
 of samples above 90% of the grant (4.8.4), host load (1 minute) at start and end, other load, pool
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
-failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started), in `observe` the delay
+failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
+class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
 and the grant `enforce` would have applied, and the names of tests that failed in load-affected runs. No source,
 logs or paths.
 

@@ -63,8 +63,13 @@ func (s *Session) failures() int {
 	return n
 }
 
-// markFailing counts job as failed from now, before runJob has finished with it and stored its result.
+// markFailing counts job as failed from now, before runJob has finished with it and stored its result. Only a job of
+// the config counts: a RunScript or RunScriptPoll attempt (a wait or match check failing until the site is ready, a
+// run step) is not a job of the run, and its name never is a config job's (scriptName).
 func (s *Session) markFailing(job string) {
+	if s.o.Config.Jobs[job] == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failing[job] = true

@@ -866,3 +866,45 @@ func TestMemoryRetryCutShortIsNotNotStarted(t *testing.T) {
 		t.Errorf("%+v: want the first attempt's memory kill, not a job that never started", r)
 	}
 }
+
+// pollFailExec fails every attempt of a polled script named wait-*, as a check does until the site is ready; jobs pass.
+type pollFailExec struct{}
+
+func (pollFailExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	if strings.HasPrefix(job.Name, "wait") {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (pollFailExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// A failed poll or run-step attempt is not a job of the run: it never turns a later machine-busy refusal (exit 3)
+// into a failed run (design §4.8.5).
+func TestFailedPollAttemptIsNotAFailedJob(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 150*time.Millisecond)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	s := fakeSession(t, o, pollFailExec{})
+	if r := s.RunScriptPoll(context.Background(), "wait", "check"); r.OK {
+		t.Fatalf("fixture: the poll attempt passed: %+v", r)
+	}
+	if r := s.RunScript(context.Background(), "wait-run", "check"); r.OK {
+		t.Fatalf("fixture: the run step passed: %+v", r)
+	}
+	if n := s.failures(); n != 0 {
+		t.Errorf("failures() = %d after failed script attempts, want 0", n)
+	}
+	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	if _, err := s.RunJobs(context.Background(), nil); !load.IsRefusal(err) || errors.Is(err, ErrQueueAfterFailure) {
+		t.Errorf("err = %v: a failed poll attempt turned machine-busy into a failed run", err)
+	}
+}
