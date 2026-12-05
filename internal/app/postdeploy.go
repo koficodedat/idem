@@ -1,0 +1,270 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/docker"
+	"github.com/koficodedat/idem/internal/git"
+	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/postdeploy"
+	"github.com/koficodedat/idem/internal/record"
+	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/status"
+	"github.com/koficodedat/idem/internal/verify"
+)
+
+// PostDeployOptions select a post-deploy attempt (design §4.9).
+type PostDeployOptions struct {
+	Target string
+	// URL is --url: it replaces the target's url, may be http, and makes the attempt post nothing. The guards
+	// still apply. "" means the target's own url.
+	URL      string
+	Parallel int
+}
+
+// PostDeployOutcome is how the attempt ended and the run record written for it. Run is empty when no attempt
+// began (a guard failed).
+type PostDeployOutcome struct {
+	Outcome postdeploy.Outcome
+	Run     record.Run
+}
+
+// jobSession is a target's one workspace: a *runner.Session outside tests.
+type jobSession interface {
+	postdeploy.Jobber
+	Close()
+}
+
+// postTimeout bounds one status post. Posts run past a cancel (Ctrl-C) so the final status still goes out.
+const postTimeout = 15 * time.Second
+
+// PostDeployTargets names the targets of sha's .idem.yml in file order.
+func (a *App) PostDeployTargets(sha string) ([]string, error) {
+	c, err := a.Config(sha)
+	if err != nil {
+		return nil, err
+	}
+	return c.TargetOrder, nil
+}
+
+// PostDeploy runs one target on HEAD (design §4.9): it checks the guards, opens the target's workspace, runs the
+// steps through postdeploy.Run and writes a post-deploy run record. A failed guard posts nothing and returns exit
+// 2 with no record. An error means nothing was attempted: a bad target, config or origin, or no workspace.
+func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployOutcome, error) {
+	sha, err := a.Repo.Head()
+	if err != nil {
+		return nil, err
+	}
+	c, err := a.Config(sha)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.CheckVersion(c); err != nil {
+		return nil, err
+	}
+	t, ok := c.Targets[o.Target]
+	if !ok {
+		if len(c.TargetOrder) == 0 {
+			return nil, fmt.Errorf("unknown post-deploy target %q: %s at %s defines none", o.Target, config.FileName, short(sha))
+		}
+		return nil, fmt.Errorf("unknown post-deploy target %q (known: %s)", o.Target, strings.Join(c.TargetOrder, ", "))
+	}
+	owner, name, ok := a.Repo.RemoteRepo("origin")
+	if !ok {
+		return nil, errors.New("origin is not a github.com repository: post-deploy targets use origin only")
+	}
+	tree, err := a.Repo.Tree(sha)
+	if err != nil {
+		return nil, err
+	}
+	gh, err := a.github(ctx)
+	if err != nil {
+		return nil, err
+	}
+	gin := postdeploy.GuardInput{Git: targetGit{a.Repo}, API: gh, Target: t, Owner: owner, Repo: name,
+		DefaultBranch: a.DefaultBranch("origin")}
+	if t.On == "pull_request" { // only this guard reads the trusted logins
+		if gin.Trusted, err = trustedLogins(ctx, gh, owner, name); err != nil {
+			return a.refused(t, err), nil
+		}
+	}
+	subject, err := postdeploy.CheckGuards(ctx, gin)
+	if err != nil {
+		return a.refused(t, err), nil
+	}
+
+	override := o.URL != ""
+	if override {
+		cp := *t
+		cp.URL = o.URL
+		t = &cp
+	}
+	url, err := postdeploy.Expand(t.URL, postdeploy.Vars{Sha: sha, PR: subject.PR})
+	if err != nil {
+		return nil, fmt.Errorf("post-deploy.%s.url: %w", t.Name, err)
+	}
+	env, err := postdeploy.ExpandEnv(t.Env, postdeploy.Vars{URL: url, Sha: sha, PR: subject.PR})
+	if err != nil {
+		return nil, fmt.Errorf("post-deploy.%s: %w", t.Name, err)
+	}
+
+	runID := record.NewRunID(a.Now())
+	timeout := t.Timeout
+	if timeout <= 0 {
+		timeout = config.DefaultTargetTimeout
+	}
+	clock := postdeploy.NewClock(timeout, nil) // starts at the first step, so opening the workspace is not counted
+	mon := a.Monitor(runID)
+	mon.Sha = sha
+	if c.Limits.Queue > 0 {
+		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
+	}
+	mon.Start()
+	defer mon.Stop()
+	header := fmt.Sprintf("idem %s · %s @ %s · post-deploy %s · %s", a.Version, filepath.Base(a.Repo.Dir), short(sha), t.Name, url)
+	if override {
+		header += " (--url: no status is posted)"
+	}
+	a.View.Header(header)
+	open := a.openSession
+	if open == nil {
+		open = a.openTargetSession
+	}
+	sess, err := open(ctx, runner.Options{
+		Monitor: mon,
+		Repo:    a.Repo, Config: c, Sha: sha, Tree: tree, Mode: plan.Full, Parallel: o.Parallel, Docker: a.Docker,
+		View: a.View, RunID: runID, LockDir: a.LockDir, LogDir: a.Store.LogsDir(sha, runID),
+		Alive: holderAlive(a.Docker), CAFile: os.Getenv("IDEM_CA"), Env: env, Pause: clock.Pause, RunLimit: -1,
+		Builtins: map[string]runner.Builtin{"idem/secrets": a.secretsBuiltin(sha, []string{a.ScanRange(sha, "origin", "")}, runID)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer sess.Close()
+
+	in := postdeploy.Input{Target: t, Name: t.Name, Subject: subject, Tree: tree, Version: a.Version, API: gh,
+		Hosted: postdeploy.NewHosted(), Jobs: sess, Clock: clock, Guards: gin, Override: override, Out: a.Out}
+	if override {
+		in.Hosted = postdeploy.NewHostedInsecure()
+	} else {
+		in.Post = a.targetPost(ctx, gh, subject, t)
+	}
+	out := &PostDeployOutcome{Outcome: postdeploy.Run(ctx, in)}
+	out.Run = record.Run{ID: runID, Sha: sha, Kind: record.KindPostDeploy, Target: t.Name, Mode: record.ModeContainer,
+		OK: out.Outcome.Exit == 0, At: a.Now().UTC(), Failed: out.Outcome.Failed, Steps: stepRecs(out.Outcome.Steps),
+		Tree: tree, Idem: a.Version}
+	if err := a.Store.WriteRun(out.Run); err != nil {
+		return out, fmt.Errorf("writing the run record: %w", err)
+	}
+	_ = a.Store.Prune(a.Now(), c.Retention)
+	return out, nil
+}
+
+// refused ends an attempt whose guards failed: nothing is posted or recorded, exit 2, with the target's hint.
+func (a *App) refused(t *config.Target, err error) *PostDeployOutcome {
+	fmt.Fprintf(a.Out, "post-deploy %s: %v\n", t.Name, err)
+	if t.Hint != "" {
+		fmt.Fprintf(a.Out, "hint: %s\n", t.Hint)
+	}
+	return &PostDeployOutcome{Outcome: postdeploy.Outcome{Exit: 2, Reason: err.Error()}}
+}
+
+// trustedLogins are the logins whose idem status a pull_request target accepts, resolved as verify resolves them
+// (design §7.3): IDEM_TRUSTED when set, else the repo's owner when that is a user.
+func trustedLogins(ctx context.Context, gh *github.Client, owner, repo string) ([]string, error) {
+	listed := verify.ParseTrusted(os.Getenv("IDEM_TRUSTED"))
+	ownerType := ""
+	if len(listed) == 0 {
+		var err error
+		if ownerType, err = gh.OwnerType(ctx, owner, repo); err != nil {
+			return nil, fmt.Errorf("could not read who owns %s/%s, to know whose idem status to trust: %w", owner, repo, err)
+		}
+	}
+	return verify.Trusted(listed, owner, ownerType)
+}
+
+// targetPost posts the target's status, and the same under its legacy context when set. Each post holds the sha's
+// post lock for that post only, and outlives a cancelled ctx (bounded by postTimeout) so Ctrl-C still posts the
+// final error.
+func (a *App) targetPost(ctx context.Context, api postdeploy.API, s postdeploy.Subject, t *config.Target) func(state, desc string) error {
+	contexts := []string{status.TargetContext(t.Name)}
+	if t.LegacyContext != "" {
+		contexts = append(contexts, t.LegacyContext)
+	}
+	return func(state, desc string) error {
+		return a.Store.WithPostLock(s.Sha, func() error {
+			for _, sc := range contexts {
+				pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postTimeout)
+				err := api.PostStatus(pctx, s.Owner, s.Repo, s.Sha, state, desc, sc)
+				cancel()
+				if err != nil {
+					return fmt.Errorf("%s: %w", sc, err)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// openTargetSession opens a container session for a target, after checking Docker answers.
+func (a *App) openTargetSession(ctx context.Context, o runner.Options) (jobSession, error) {
+	platform, err := a.Docker.ServerPlatform(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("Docker isn't answering (%v). Start Docker Desktop, OrbStack or Colima, or run `idem doctor`", err)
+	}
+	_, _ = a.Docker.Reap(ctx, docker.PIDAlive)
+	o.Platform = platform
+	s, err := runner.Open(ctx, o)
+	if err != nil {
+		return nil, err // never a typed nil in the interface
+	}
+	return s, nil
+}
+
+func stepRecs(steps []postdeploy.StepRec) []record.StepRec {
+	var out []record.StepRec
+	for _, s := range steps {
+		out = append(out, record.StepRec{Kind: s.Kind, Name: s.Name, Ms: s.Ms, OK: s.OK})
+	}
+	return out
+}
+
+// targetGit is the guards' view of the local repository.
+type targetGit struct{ r *git.Repo }
+
+func (g targetGit) Dirty() (int, error)     { return g.r.Dirty() }
+func (g targetGit) Head() (string, error)   { return g.r.Head() }
+func (g targetGit) Branch() (string, error) { return g.r.Run("branch", "--show-current") }
+
+// Fetch updates <remote>/<branch> with an explicit refspec, so it works whatever the remote's fetch config says.
+func (g targetGit) Fetch(remote, branch string) error {
+	_, err := g.r.Run("fetch", "--quiet", "--no-tags", "--end-of-options", remote,
+		"+refs/heads/"+branch+":refs/remotes/"+remote+"/"+branch)
+	return err
+}
+
+func (g targetGit) RevParse(ref string) (string, error) {
+	return g.r.Run("rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}")
+}
+
+// IsAncestor reports whether ancestor is an ancestor of descendant (or the same commit).
+func (g targetGit) IsAncestor(ancestor, descendant string) (bool, error) {
+	err := g.r.Command("merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant).Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		return false, nil
+	}
+	return false, fmt.Errorf("git merge-base --is-ancestor %s %s: %w", ancestor, descendant, err)
+}

@@ -46,6 +46,8 @@ type App struct {
 	GitHub  *github.Client
 	Version string
 	Now     func() time.Time
+	// openSession opens a post-deploy target's workspace; nil means a container session. Tests replace it.
+	openSession func(context.Context, runner.Options) (jobSession, error)
 }
 
 // Open finds the repository at dir and sets up the shared state.
