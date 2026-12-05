@@ -173,7 +173,7 @@ Rules:
   `install`'s `node_modules` is there for `check`. Jobs that run in parallel can see each other's writes; the
   config author orders jobs that write the same paths. The docs say this in the first paragraph.
 
-An optional top-level `post-deploy:` block declares targets that run against a deployed copy (§4.9).
+An optional top-level `post-deploy:` block declares targets that run against a deployed copy (§4.9). A job may carry `post-deploy: true`, which keeps it out of ordinary runs.
 
 `idem init` drafts this file from the repo (package manager, `.nvmrc`, `package.json` scripts) and, if present,
 from `.github/workflows/ci.yml`'s plain `run:` steps — a starting point, not a promise of identical behaviour.
@@ -462,7 +462,7 @@ post-deploy:
     on: pull_request            # which ref it tests: pull_request = a PR head, push = the default branch's head
     url: https://pr-{pr}.example.dev
     env:
-      E2E_BASE_URL: "{url}"     # placeholders: {url} {sha} {sha7} {pr}; the only way a job learns the URL
+      E2E_BASE_URL: "{url}"     # added to every job the target runs; placeholders {url} {sha} {sha7} {pr}
     timeout: 8m                 # the whole target, see below; default 8m
     hint: See "Preview failures" in docs/runbook.md     # printed when the target fails
     steps:
@@ -470,7 +470,7 @@ post-deploy:
       - wait: { comment: "Preview (commit {sha7})" }     # a PR comment containing this text
       - jobs: [build]                                    # runs build and what it needs, in the target's workspace
       - match: { entry: { file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)' }, health: { path: /api/health } }
-      - jobs: [e2e-hosted]
+      - jobs: [e2e-hosted]        # a job marked `post-deploy: true` (below)
   production:
     on: push
     url: https://example.dev
@@ -483,14 +483,14 @@ post-deploy:
 ```
 
 `idem post-deploy <target>` runs one target on HEAD. `idem post-deploy` alone lists the targets. `--url <url>`
-replaces `url`, runs everything and posts nothing, for trying a target against a copy that isn't the PR's.
+replaces `url`, still applies the guards, runs everything and posts nothing, for trying a target against a copy that isn't the PR's.
 
 **Steps** run in the order written; none run in parallel (a later release may overlap a wait with a build).
 
 | Step | Runs | What it does |
 |---|---|---|
 | `wait` | in idem, on the host | Waits until a condition holds, within the timeout. Kinds in this release: `workflow: <file>` (a GitHub Actions run of that workflow on this sha, with the target's `on` event, watched to success; any other end is a failure), `comment: <text>` (the PR has a comment containing the text; `on: pull_request` only), `url: <url>` (a GET answers 2xx). More kinds (a GitHub deployment, a check run) are additive. |
-| `match` | in idem, on the host | Proves the hosted site serves this commit. Kinds: `entry` (a regex over `file`, taken from the workspace, and over the hosted `/`; the first capture group of each must be equal and non-empty) and `health` (GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters). Every kind listed must match. A mismatch fails the target without posting. |
+| `match` | in idem, on the host | Proves the hosted site serves this commit. Kinds: `entry` (a regex over `file`, taken from the workspace, and over the hosted `/`; the first capture group of each must be equal and non-empty) and `health` (GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters). Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js") and nothing is posted. |
 | `jobs` | the job engine, in containers | Names top-level jobs. Each runs with its `needs` first, exactly as in a normal run: the same image, workspace volume, queue, exclusive locks, limits and logs. One workspace serves the whole target, so a later step sees an earlier job's output (`match` reads `dist/` from it). |
 | `run` | in the gate image | `run: <shell line>`, a step of a synthetic job with `network: true`. The escape hatch for a repo whose deploy or check isn't one of the kinds above: the exit code decides. |
 
@@ -501,26 +501,42 @@ runs in the container like every other step, with no token. The same reasoning b
 (except under `--url`), idem sends no credentials to it, follows no redirect to another host, and only compares what
 comes back. The GitHub token goes only to `api.github.com`.
 
-**Jobs for a target.** A job named in a `jobs` step is a *post-deploy job*: the ordinary run (pre-push, `idem
-run`) leaves it out, and no ordinary job may `need` it (a config error, as with live jobs in §3). Its `needs`
-(install, build) stay ordinary jobs, which run again in the target's workspace. A target's jobs set `network: true`
-when they reach the hosted site, and `exclusive:` when they need a lock (`e2e`). With the scheduler on (§4.8), each
-`jobs` step is admitted like a run; **`wait` steps hold no lease**, so waiting for a deploy never blocks a push.
+**Jobs for a target.** A `jobs` step may name any top-level job. Each runs with its `needs` first, in the target's
+workspace; within one target a job runs **at most once**, so `e2e-hosted` needing `build` after a `jobs: [build]`
+step sees that step's `dist/` and does not rebuild. A job marked `post-deploy: true` (like `live: true`) is a
+*post-deploy job*: the ordinary run (pre-push, `idem run`) leaves it out, and no ordinary job may `need` it (a
+config error, as for live jobs in §3), nor may it be marked and left unnamed by every target. Unmarked jobs, such as
+`install` and `build`, stay ordinary, so existing configs and pre-push are unchanged. The jobs a target runs get the
+target's `env` on top of the top-level `env` and under their own (narrower wins: top level, target, job, step);
+a target's `env` never reaches ordinary runs. A target's jobs set `network: true` when they reach the hosted site,
+and `exclusive:` when they need a lock (`e2e`). With the scheduler on (§4.8), each `jobs` step is admitted like a
+run; **`wait` steps hold no lease**, so waiting for a deploy never blocks a push.
+
+**Stamped builds.** `match: entry` compares the entry name the target's own build produced with the hosted one, so
+the two agree only if the build is a function of the tree. A repo whose build embeds the commit can put `{sha}` in
+the target's `env` for a push (a push deploys the pushed commit), but not for a PR: a preview is built from GitHub's
+merge ref, whose sha idem can't know. Such a repo uses `match: health` instead, or none. `{pr}` under `on: push` is a
+config error.
+
+**Remote.** Targets use `origin` only: the GitHub repo is `origin`'s, for the API, the fetches and the status. If `gh` resolves the current branch to another repo (a fork clone), the target refuses with that message.
 
 **Guards**, checked before the first step, each failing with a message that says what to do:
 
 | `on:` | Required |
 |---|---|
-| `pull_request` | the working tree is clean; HEAD equals the PR head (found with `gh`, on the current branch); the branch contains `origin/main`, because a preview is built from the merge ref and agrees with this commit's build only then; and the `idem` status on HEAD is `success`. |
+| `pull_request` | the working tree is clean; HEAD equals the PR head (found with `gh`, on the current branch); the branch contains `origin/main`, because a preview is built from the merge ref and agrees with this commit's build only then; and the `idem` status on HEAD is `success`, posted by a login verify trusts (§7.3). |
 | `push` | the working tree is clean; HEAD is the default branch and equals `origin/<default>` after a fetch. |
 
 After the last step and before posting, idem re-reads the ref (the PR head, or `origin/<default>` after a fetch). If it
 moved, **nothing is posted** and the exit code is 2. A hosted-site mismatch under `on: push` can mean a newer commit
 deployed meanwhile, and the message says so.
 
-**Outcome and exit codes.** A job failure posts `failure` and exits 1. A guard, `wait`, `match` or timeout failure,
-or a moved ref, posts nothing (the status would describe a site that isn't this commit) and exits 2; the target's
-`hint:` is printed. 0 is a posted `success`. 3 is a refusal by the scheduler (§4.8.5), as for a run.
+**Outcome and exit codes.** The target's *gate point* is its last `wait` or `match` step (the start, if it has
+none). What fails before the gate point (a guard, a `wait`, an `install` or `build` job, a `match`) says nothing about
+the site, so nothing is posted and the exit code is 2; the target's `hint:` is printed. What fails after it (a job
+or `run` step, including a job's own `timeout`) posts `failure` and exits 1, the description listing the failed jobs
+(`run` steps as `run`). The target's `timeout`, a moved ref and the scheduler's resource failures (§4.8.6) post
+nothing: 2, 2 and 3. 0 is a posted `success`.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits (the rule
 `limits.run` follows in §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
@@ -539,7 +555,7 @@ this release. An optional `legacy-context: <name>` on a target makes idem post t
 name too, for the one release a repo needs to move its ruleset; it is then removed.
 
 **Records.** A run record (§6.4) with `kind: post-deploy`, the target, the steps with their times, and the logs
-under `logs/<sha>/<run>/`. A target **never writes a pass record, is never reused and never satisfies `attest`**:
+under `logs/<sha>/<run>/`; "the latest full run" of §6.1 and §6.4 considers ordinary runs only. A target **never writes a pass record, is never reused and never satisfies `attest`**:
 it depends on a live site, so it sits outside the reproducibility claim like a live job (§4.6).
 
 **Not in this release:** a trigger (a git hook, a watcher or a schedule that starts a target after a push; today a
