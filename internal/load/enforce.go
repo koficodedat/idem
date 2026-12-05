@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -87,35 +88,63 @@ func (m *Monitor) queueLimit() time.Duration {
 	return DefaultQueue
 }
 
-// admit waits for room for a job, up to the queue limit. wait receives why the job is waiting.
-func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, weight sched.Pool, wait func(string)) (*sched.Handle, time.Duration, sched.Pool, error) {
+// admit waits for room for a job, up to the queue limit. wait receives why the job is waiting. It returns the
+// lease, how long the job queued, the Docker VM's size and the decision that admitted it.
+func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask sched.Pool, wait func(string)) (*sched.Handle, time.Duration, sched.Pool, sched.Decision, error) {
 	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job}
 	started := m.now()
 	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
 	defer cancel()
-	tk, err := m.Store.Ticket(qctx, who)
+	tk, err := m.Store.TicketFor(qctx, who, place, ask)
 	if err != nil {
-		return nil, 0, sched.Pool{}, m.busyOrErr(ctx, qctx, err, started, "")
+		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, "")
 	}
 	var last string
 	var vm sched.Pool
-	decide := func(sm sched.Sample, leases []sched.Lease) (bool, string) {
-		ok, why := sched.Decide(sm, leases, weight, place, m.ceiling()*100, m.now())
-		if ok {
-			vm = sm.VMCap
+	var dec sched.Decision
+	decide := func(sm sched.Sample, leases []sched.Lease) sched.Decision {
+		d := sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())
+		if d.OK {
+			vm, dec = sm.VMCap, d
 		}
-		return ok, why
+		return d
 	}
-	h, err := m.Store.AdmitAs(qctx, tk, place, weight, decide, func(why string) {
+	h, err := m.Store.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
+		why += m.freeNote(why, place, ask)
 		last = why
 		if wait != nil {
 			wait(why)
 		}
 	})
 	if err != nil {
-		return nil, 0, sched.Pool{}, m.busyOrErr(ctx, qctx, err, started, last)
+		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, last)
 	}
-	return h, m.now().Sub(started), vm, nil
+	return h, m.now().Sub(started), vm, dec, nil
+}
+
+// freeNote is what a queued job adds to "queued behind ...": the CPU free under the ceiling now and what the job
+// needs. It reads the monitor's last cached sample and never takes a new one. Empty for any other reason, or
+// before the first sample.
+func (m *Monitor) freeNote(why string, place sched.Place, ask sched.Pool) string {
+	if !strings.HasPrefix(why, sched.QueuedPrefix) {
+		return ""
+	}
+	m.mu.Lock()
+	sm, have := m.last, m.haveLast
+	m.mu.Unlock()
+	if !have || sm.HostCap.CPU <= 0 {
+		return ""
+	}
+	free := sched.FreeCPU(sm, m.Store.Leases(), place, m.ceiling()*100, m.now())
+	free = math.Floor(free*10+1e-6) / 10
+	if place == sched.OnHost {
+		return fmt.Sprintf("; %.1f cores free, needs %.1f", free, ask.CPU)
+	}
+	limit := sm.HostCap.CPU
+	if sm.VMCap.CPU > 0 {
+		limit = math.Min(limit, sm.VMCap.CPU)
+	}
+	return fmt.Sprintf("; %.1f cores free, needs at least %s", free, sched.ShowFloor(sched.Floor(ask.CPU, limit*m.ceiling()), 0))
 }
 
 // BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. Observe and off
@@ -170,7 +199,7 @@ func (m *Monitor) newBusy(waited time.Duration, why string) *BusyError {
 	return e
 }
 
-// Boost raises a job's weight by factor for its next Enter: the retry after a memory kill (design §4.8.6).
+// Boost raises a job's memory ask by factor for its next Enter: the retry after a memory kill (design §4.8.6).
 func (m *Monitor) Boost(job string, factor float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -183,8 +212,8 @@ func (m *Monitor) Boost(job string, factor float64) {
 	m.boost[job] *= factor
 }
 
-// Limits are the container limits for a job: cpus from its weight and memory at 125% of the memory weight, each
-// clamped to what the Docker VM has. Zero (no limit) unless enforcing.
+// Limits are the container limits for a job: cpus from its grant and memory at 125% of the memory ask, each
+// clamped to what the Docker VM has. Zero (no limit) unless enforcing, and for a guessed weight.
 func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
 	if !m.Enforcing() {
 		return 0, 0
@@ -195,7 +224,7 @@ func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
 	if s == nil || s.guessed {
 		return 0, 0
 	}
-	cpus, mem = s.weight.CPU, s.weight.Mem+s.weight.Mem/4
+	cpus, mem = s.grant.CPU, s.ask.Mem+s.ask.Mem/4
 	if c := s.vmCap.CPU; c > 0 && cpus > c {
 		cpus = c
 	}
@@ -210,15 +239,15 @@ func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
 
 const minContainerMem = 6 << 20
 
-// Weight is what a job was admitted for (zero when it has no slot).
-func (m *Monitor) Weight(job string) sched.Pool {
+// Grant is what a job was admitted for (zero when it has no slot). In observe it is the ask: nothing is reduced.
+func (m *Monitor) Grant(job string) sched.Pool {
 	if m == nil {
 		return sched.Pool{}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s := m.slots[job]; s != nil {
-		return s.weight
+		return s.grant
 	}
 	return sched.Pool{}
 }

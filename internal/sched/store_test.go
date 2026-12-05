@@ -3,6 +3,7 @@ package sched
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -37,12 +38,12 @@ func fastStore(dir string) Store {
 }
 
 // atMost admits while fewer than n leases are held.
-func atMost(n int) func(Sample, []Lease) (bool, string) {
-	return func(_ Sample, l []Lease) (bool, string) {
+func atMost(n int) func(Sample, []Lease) Decision {
+	return func(_ Sample, l []Lease) Decision {
 		if len(l) >= n {
-			return false, fmt.Sprintf("%d leases held", len(l))
+			return Decision{Kind: KindCPU, Why: fmt.Sprintf("%d leases held", len(l))}
 		}
-		return true, ""
+		return Decision{OK: true}
 	}
 }
 
@@ -317,7 +318,7 @@ func TestDecideSeesSampleAndLeases(t *testing.T) {
 	s.Sample = func(context.Context) (Sample, error) { return Sample{MemPressure: 4}, nil }
 	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"})
 	var saw Sample
-	_, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{}, func(sm Sample, _ []Lease) (bool, string) { saw = sm; return true, "" }, nil)
+	_, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{}, func(sm Sample, _ []Lease) Decision { saw = sm; return Decision{OK: true} }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +489,7 @@ func TestQueuedMessageNamesWhoIsAheadAndThePosition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 	_, _ = s.Admit(ctx, tk, Pool{}, atMost(9), func(m string) { got = m })
-	if got != "queued behind gamma @ 3f1c2ab, position 2" {
+	if !strings.HasPrefix(got, "queued behind gamma @ 3f1c2ab (") || !strings.HasSuffix(got, "), position 2") {
 		t.Errorf("%q", got)
 	}
 }
@@ -551,5 +552,162 @@ func TestLeaseCheckFinishedAfterTheDeadlineDoesNotAdmit(t *testing.T) {
 	}
 	if n := len(s.Leases()); n != 1 {
 		t.Errorf("%d leases, want only the first run's", n)
+	}
+}
+
+func TestLeaseRecordsAskAndGrant(t *testing.T) {
+	s := fastStore(t.TempDir())
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
+	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Grant: Pool{CPU: 4.2, Mem: 4}} }
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	ls := s.Leases()
+	if len(ls) != 1 || ls[0].Ask.CPU != 9 || ls[0].Grant.CPU != 4.2 || ls[0].Grant.Mem != 4 {
+		t.Fatalf("%+v", ls)
+	}
+}
+
+func TestAZeroGrantMeansTheWholeAsk(t *testing.T) {
+	s := fastStore(t.TempDir())
+	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"})
+	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{CPU: 3, Mem: 5}, atMost(1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	if l := s.Leases()[0]; l.Ask != (Pool{3, 5}) || l.Grant != (Pool{3, 5}) {
+		t.Errorf("%+v", l)
+	}
+	r, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Pool{CPU: 2, Mem: 1})
+	defer r.Release()
+	if l := r.Lease(); l.Ask != (Pool{2, 1}) || l.Grant != (Pool{2, 1}) {
+		t.Errorf("Register: %+v", l)
+	}
+}
+
+// writeLease writes a lease file as an idem of another version wrote it.
+func writeLease(t *testing.T, s Store, body string) {
+	t.Helper()
+	if err := os.MkdirAll(s.leaseDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.leaseDir()+"/old.json", []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOldLeaseFileReadsWeightAsAskAndGrant(t *testing.T) {
+	s := fastStore(t.TempDir())
+	now := time.Now().UTC().Format(time.RFC3339)
+	writeLease(t, s, fmt.Sprintf(`{"Lease":{"ID":"old","Repo":"a","Weight":{"CPU":3,"Mem":1},"Admitted":"%s"},"Holder":{"PID":%d,"Since":"%s"},"Beat":"%s"}`,
+		now, os.Getpid(), now, now))
+	ls := s.Leases()
+	if len(ls) != 1 || ls[0].Ask != (Pool{3, 1}) || ls[0].Grant != (Pool{3, 1}) {
+		t.Fatalf("%+v", ls)
+	}
+}
+
+func TestNewLeaseKeepsWeightForOlderReaders(t *testing.T) {
+	s := fastStore(t.TempDir())
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
+	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Grant: Pool{CPU: 4.2, Mem: 4}} }
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	es, _ := os.ReadDir(s.leaseDir())
+	raw, _ := os.ReadFile(s.leaseDir() + "/" + es[0].Name())
+	var old struct{ Lease struct{ Weight Pool } }
+	if err := json.Unmarshal(raw, &old); err != nil || old.Lease.Weight != (Pool{CPU: 4.2, Mem: 4}) {
+		t.Errorf("%s: %+v %v", raw, old, err)
+	}
+}
+
+func TestQueuedNoteRepeatsOnlyWhenKindOrHoldersChange(t *testing.T) {
+	s := fastStore(t.TempDir())
+	hold, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0"}, OnHost, Pool{CPU: 1})
+	defer hold.Release()
+	var mu sync.Mutex
+	polls := 0
+	kind := KindCPU
+	decide := func(Sample, []Lease) Decision {
+		mu.Lock()
+		defer mu.Unlock()
+		polls++
+		return Decision{Kind: kind, Why: fmt.Sprintf("%d.0 cores free", polls)} // the numbers change on every poll
+	}
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 1})
+	var notes []string
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		_, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 1}, decide, func(m string) { mu.Lock(); notes = append(notes, m); mu.Unlock() })
+	}()
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return polls >= 6 })
+	mu.Lock()
+	n1 := len(notes)
+	kind = KindMem
+	p := polls
+	mu.Unlock()
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return polls >= p+4 })
+	cancel()
+	mu.Lock()
+	defer mu.Unlock()
+	if n1 != 1 || len(notes) != 2 {
+		t.Errorf("notes %d then %d, want 1 then 2: %q", n1, len(notes), notes)
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for i := 0; i < 400; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out")
+}
+
+func TestWaitingCarriesAskFloorAndWhy(t *testing.T) {
+	s := fastStore(t.TempDir())
+	hold, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0"}, OnHost, Pool{CPU: 1})
+	defer hold.Release()
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, Pool{CPU: 9, Mem: 4})
+	decide := func(Sample, []Lease) Decision {
+		return Decision{Kind: KindCPU, Why: "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)", Floor: 2.25}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil) }()
+	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Why != "" })
+	w := s.Waiting()[0]
+	if w.AskCPU != 9 || w.Floor != 2.25 || w.Job != "unit" || w.Why != "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)" {
+		t.Errorf("%+v", w)
+	}
+}
+
+func TestNonHeadWaiterSaysWhoIsAheadWithJobAndAge(t *testing.T) {
+	s := fastStore(t.TempDir())
+	_, _ = s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r0", Repo: "gamma", Job: "e2e", Sha: "3f1c2abdeadbeef"})
+	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta"})
+	var got string
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	var inFile string
+	_, _ = s.Admit(ctx, tk, Pool{}, atMost(9), func(m string) {
+		got = m
+		if w := s.Waiting(); len(w) == 2 {
+			inFile = w[1].Why
+		}
+	})
+	if !strings.HasPrefix(got, "queued behind gamma e2e @ 3f1c2ab (") || !strings.HasSuffix(got, "), position 2") {
+		t.Errorf("%q", got)
+	}
+	if inFile != got {
+		t.Errorf("the ticket must carry the note: %q", inFile)
 	}
 }

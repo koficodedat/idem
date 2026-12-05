@@ -54,9 +54,21 @@ type Line struct {
 	// What the work used (container stats peak, or the process tree for native).
 	PeakCPU float64 `json:"peakCpu,omitempty"` // cores
 	PeakMem int64   `json:"peakMem,omitempty"` // bytes
-	// What it was admitted for.
+	// What the job asked for. The names are older than grants and kept: an older idem's lines read the same.
 	WeightCPU float64 `json:"weightCpu,omitempty"`
 	WeightMem int64   `json:"weightMem,omitempty"`
+	// GrantCPU is the container's CPU limit (0 = none: observe, native, or a guessed weight). FloorCPU is the least
+	// CPU the job could start with. WouldGrantCPU is, in observe, what enforce would have granted.
+	GrantCPU      float64 `json:"grantCpu,omitempty"`
+	FloorCPU      float64 `json:"floorCpu,omitempty"`
+	WouldGrantCPU float64 `json:"wouldGrantCpu,omitempty"`
+	// The pools' capacities when the job was admitted.
+	HostCapCPU float64 `json:"hostCapCpu,omitempty"`
+	VMCapCPU   float64 `json:"vmCapCpu,omitempty"`
+	HostCapMem int64   `json:"hostCapMem,omitempty"`
+	VMCapMem   int64   `json:"vmCapMem,omitempty"`
+	// OtherBelowFloor says other load alone left less than the floor (or the memory ask) under the ceiling.
+	OtherBelowFloor bool `json:"otherBelowFloor,omitempty"`
 
 	// The machine when the job was admitted (or started, in observe): fractions of capacity, 0..1.
 	HostCPU         float64 `json:"hostCpu,omitempty"`
@@ -73,6 +85,8 @@ type Line struct {
 	// Run lines only.
 	JobsPassed int `json:"jobsPassed,omitempty"`
 	JobsTotal  int `json:"jobsTotal,omitempty"`
+	// JobsNotStarted counts jobs that never started because the run ended first.
+	JobsNotStarted int `json:"jobsNotStarted,omitempty"`
 }
 
 func file(dir string, t time.Time) string {

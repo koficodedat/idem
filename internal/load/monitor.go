@@ -47,7 +47,8 @@ type Monitor struct {
 	mu       sync.Mutex
 	slots    map[string]*Slot
 	peaks    map[string]sched.Pool // finished jobs' peaks
-	boost    map[string]float64    // weight multipliers after a memory kill
+	boost    map[string]float64    // memory multipliers after a memory kill
+	admitted map[string]Admitted   // finished jobs' admissions
 	busy     bool                  // the host was over the ceiling at some sample during this run
 	last     sched.Sample
 	haveLast bool
@@ -75,6 +76,40 @@ func (m *Monitor) ceiling() float64 {
 // Enabled reports whether the monitor does anything.
 func (m *Monitor) Enabled() bool { return m != nil && m.Mode != userconfig.Off }
 
+// Admitted is what a job asked for, what it got and the state of the machine when it started (design §4.8.9).
+type Admitted struct {
+	Ask, Grant sched.Pool
+	// Floor is the least CPU the job could start with, and OtherCPU the host's other load in cores. In observe both
+	// are what enforce would have used.
+	Floor, OtherCPU float64
+	QueueMs         int64
+	// Native is a native run or `idem lock` (no grant). Guessed is a weight from no declaration and no history.
+	Native, Guessed bool
+	// Limited says the container ran under a CPU limit equal to Grant: enforce, a container, a known weight.
+	Limited bool
+}
+
+// Reduced reports whether the job started with less CPU than it asked for.
+func (a Admitted) Reduced() bool { return a.Grant.CPU < a.Ask.CPU-1e-9 }
+
+// Admission is what job was admitted for, also after it is done, for the run's records. False when it never had a
+// slot. Safe on a nil Monitor.
+func (m *Monitor) Admission(job string) (Admitted, bool) {
+	if m == nil {
+		return Admitted{}, false
+	}
+	m.mu.Lock()
+	s := m.slots[job]
+	a, ok := m.admitted[job]
+	m.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.adm, true
+	}
+	return a, ok
+}
+
 // Slot is one job's lease and measurements.
 type Slot struct {
 	m      *Monitor
@@ -82,7 +117,10 @@ type Slot struct {
 	native bool
 	h      *sched.Handle
 	start  time.Time
-	weight sched.Pool
+	ask    sched.Pool // what the job wants
+	grant  sched.Pool // what it was admitted for: the ask in observe, and for a native run
+	dec    sched.Decision
+	adm    Admitted // guarded by mu
 
 	guessed bool
 	entry   metrics.Line // the machine at admission
@@ -109,20 +147,21 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	if !m.Enabled() {
 		return nil, nil
 	}
-	weight, basis := m.weightFor(job)
+	ask, basis := m.weightFor(job)
 	place := sched.InVM
 	if native {
 		place = sched.OnHost
 	}
-	s := &Slot{m: m, job: job.Name, native: native, weight: weight}
+	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask}
 	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), WeightCPU: weight.CPU, WeightMem: weight.Mem}
+		Mode: string(m.Mode), WeightCPU: ask.CPU, WeightMem: ask.Mem}
+	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis}
 	var h *sched.Handle
 	var err error
 	if m.Enforcing() {
 		var queued time.Duration
-		h, queued, s.vmCap, err = m.admit(ctx, job.Name, place, weight, wait)
+		h, queued, s.vmCap, s.dec, err = m.admit(ctx, job.Name, place, ask, wait)
 		if err != nil {
 			var busy *BusyError
 			if errors.As(err, &busy) {
@@ -138,7 +177,16 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 			return nil, nil
 		}
 		s.entry.QueueMs = queued.Milliseconds()
-	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, weight); err != nil {
+		s.grant = s.dec.Grant
+		if s.grant == (sched.Pool{}) {
+			s.grant = ask
+		}
+		s.adm.Grant, s.adm.Floor, s.adm.OtherCPU, s.adm.QueueMs = s.grant, s.dec.Floor, s.dec.OtherCPU, s.entry.QueueMs
+		s.entry.FloorCPU, s.entry.OtherBelowFloor = s.dec.Floor, s.dec.OtherBelowFloor
+		if !native && !s.guessed {
+			s.adm.Limited, s.entry.GrantCPU = true, s.grant.CPU
+		}
+	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, ask); err != nil {
 		return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
 	}
 	s.start = m.now()
@@ -192,10 +240,20 @@ func (s *Slot) fill(sm sched.Sample) {
 		e.OtherMem = float64(hostO.Mem) / float64(sm.HostCap.Mem)
 		s.noteBusy(e.HostCPU, e.HostMem)
 	}
-	if ok, why := sched.Decide(sm, leases, s.weight, place, s.m.ceiling()*100, s.m.now()); !ok {
-		e.WouldDelay = why
+	e.HostCapCPU, e.HostCapMem, e.VMCapCPU, e.VMCapMem = sm.HostCap.CPU, sm.HostCap.Mem, sm.VMCap.CPU, sm.VMCap.Mem
+	d := sched.Admission(sm, leases, s.ask, place, s.m.ceiling()*100, s.m.now())
+	if !d.OK {
+		e.WouldDelay = d.Why
 	}
 	s.mu.Lock()
+	if !s.m.Enforcing() { // in enforce the admission's own decision was recorded at Enter
+		// Observe never limits anything: it records only what enforce would have granted.
+		e.FloorCPU, e.OtherBelowFloor = d.Floor, d.OtherBelowFloor
+		if d.OK {
+			e.WouldGrantCPU = d.Grant.CPU
+		}
+		s.adm.Floor, s.adm.OtherCPU = d.Floor, d.OtherCPU
+	}
 	s.entry, s.filled = e, true // published together
 	s.mu.Unlock()
 }
@@ -359,7 +417,7 @@ func (s *Slot) Done(e JobEnd) {
 	s.fillMu.Unlock() //nolint:staticcheck // barrier only
 	s.mu.Lock()
 	peak, busy := s.peak, s.sawBusy
-	l := s.entry
+	l, adm := s.entry, s.adm
 	s.mu.Unlock()
 	if s.h != nil {
 		s.h.Release()
@@ -370,6 +428,10 @@ func (s *Slot) Done(e JobEnd) {
 		s.m.peaks = map[string]sched.Pool{}
 	}
 	s.m.peaks[s.job] = peak
+	if s.m.admitted == nil {
+		s.m.admitted = map[string]Admitted{}
+	}
+	s.m.admitted[s.job] = adm
 	s.m.mu.Unlock()
 	l.At = s.m.now()
 	l.DurMs = l.At.Sub(s.start).Milliseconds()

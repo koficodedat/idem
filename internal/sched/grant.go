@@ -3,6 +3,7 @@ package sched
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -16,6 +17,9 @@ const (
 	GrantStep = 0.1
 )
 
+// QueuedPrefix starts the note of a job that is not first in the queue.
+const QueuedPrefix = "queued behind "
+
 // Why kinds. A waiter's note repeats only when its kind or the holders change.
 const (
 	KindNoReading = "no-reading"
@@ -25,6 +29,8 @@ const (
 	KindMem       = "mem"
 	KindOtherCPU  = "other-cpu"
 	KindOtherMem  = "other-mem"
+	// KindQueued is a job that is not first in line. The store gives it; Admission never does.
+	KindQueued = "queued"
 	// KindOversized is a memory ask (or, for a native run or `idem lock`, a CPU or memory ask) over the ceiling
 	// while a lease is held.
 	KindOversized = "oversized"
@@ -165,13 +171,13 @@ func Admission(s Sample, leases []Lease, ask Pool, place Place, ceiling float64,
 				if !d.OtherBelowFloor {
 					d.OtherBelowFloor = true
 					kind = KindOtherCPU
-					refusal = fmt.Sprintf("other load on the %s is %.1f cores, the ceiling %.1f; this job needs at least %s (asks %.1f)",
-						p.name, p.other.CPU, p.limCPU, showFloor(d.Floor), ask.CPU)
+					refusal = fmt.Sprintf("other load on the %s is %.1f cores, the ceiling %s; this job needs %s",
+						p.name, p.other.CPU, showCeiling(p.limCPU, d.Floor), needs(whole, d.Floor, ask.CPU, p.limCPU))
 				}
 			} else if kind == "" {
 				kind = KindCPU
-				refusal = fmt.Sprintf("%s cpu: %.1f cores free, needs at least %s (asks %.1f)",
-					p.name, stepDown(math.Max(p.headCPU(), 0)), showFloor(d.Floor), ask.CPU)
+				refusal = fmt.Sprintf("%s cpu: %.1f cores free, needs %s",
+					p.name, stepDown(math.Max(p.headCPU(), 0)), needs(whole, d.Floor, ask.CPU, 0))
 			}
 		}
 		if oversized != "" { // memory over the ceiling, alone: its memory is not checked
@@ -230,9 +236,42 @@ func stepDown(v float64) float64 {
 	return math.Floor(micro/math.Round(1e6/per)) / per
 }
 
-// showFloor prints a floor rounded up to GrantStep, so a message never shows less than the real floor: a 2.25
-// floor shows as "2.3".
-func showFloor(f float64) string {
+// needs says what a job needs: its whole ask when it gets no grant, otherwise "at least" its floor and the ask.
+// ceiling is the pool's CPU ceiling, or 0; a floor printed next to a ceiling never exceeds it.
+func needs(whole bool, floor, ask, ceiling float64) string {
+	if whole {
+		return fmt.Sprintf("%.1f", ask)
+	}
+	return fmt.Sprintf("at least %s (asks %.1f)", ShowFloor(floor, ceiling), ask)
+}
+
+// showCeiling prints a pool's ceiling in cores: one decimal, or two when the floor shown next to it would
+// otherwise round above it.
+func showCeiling(ceiling, floor float64) string {
+	if ceilStep(floor) > printed(ceiling)+tolerance {
+		return fmt.Sprintf("%.2f", ceiling)
+	}
+	return fmt.Sprintf("%.1f", ceiling)
+}
+
+// printed is v as "%.1f" prints it.
+func printed(v float64) float64 {
+	p, _ := strconv.ParseFloat(fmt.Sprintf("%.1f", v), 64)
+	return p
+}
+
+// ceilStep is v rounded up to GrantStep.
+func ceilStep(v float64) float64 {
 	per := math.Round(1 / GrantStep)
-	return fmt.Sprintf("%.1f", math.Ceil(f*per-tolerance)/per)
+	return math.Ceil(v*per-tolerance) / per
+}
+
+// ShowFloor prints a floor rounded up to GrantStep, so a message never shows less than the real floor: a 2.25
+// floor shows as "2.3". When that would exceed the pool's ceiling (a tiny VM: the floor is capped by the
+// ceiling), it prints two decimals, as showCeiling does for the ceiling. ceiling <= 0 means none.
+func ShowFloor(f, ceiling float64) string {
+	if ceiling > 0 && ceilStep(f) > printed(ceiling)+tolerance {
+		return fmt.Sprintf("%.2f", f)
+	}
+	return fmt.Sprintf("%.1f", ceilStep(f))
 }

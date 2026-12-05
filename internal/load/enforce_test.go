@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,12 +48,8 @@ func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 	}
 }
 
-func TestLimitsAreWeightAndAQuarterMoreMemoryClampedToTheVM(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return idle(), nil }
-	m := warm(t, newMon(t, take, nil))
-	m.Mode = userconfig.Enforce
-	m.Now = nil // real time: leases are stamped with it
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+func TestLimitsAreTheGrantAndAQuarterMoreMemoryClampedToTheVM(t *testing.T) {
+	m := enforcing(t, hostLoad(0))
 	slot, err := m.Enter(context.Background(), &config.Job{Name: "a", Weight: &config.Weight{CPU: 4, Mem: 8 * gib}}, false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
@@ -66,8 +63,8 @@ func TestLimitsAreWeightAndAQuarterMoreMemoryClampedToTheVM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cpus, mem := m.Limits("b"); cpus != 12 || mem != 17*gib {
-		t.Errorf("the VM has 12 cores and 17 GiB: limits %v %d", cpus, mem)
+	if cpus, mem := m.Limits("b"); cpus != 10.2 || mem != 17*gib {
+		t.Errorf("a 40-core ask is granted the ceiling (10.2 of the VM's 12 cores); memory clamps to the VM's 17 GiB: limits %v %d", cpus, mem)
 	}
 	big.Done(JobEnd{OK: true})
 	if cpus, mem := m.Limits("b"); cpus != 0 || mem != 0 {
@@ -131,7 +128,7 @@ func TestEnforceWaitsInOrderAndReportsWhy(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(why, "ceiling") {
+	if !strings.Contains(why, "cores free, needs 1.0") {
 		t.Errorf("waiting reason %q", why)
 	}
 }
@@ -178,7 +175,7 @@ func TestLearnedWeightHasAFloor(t *testing.T) {
 }
 
 func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return idle(), nil }
+	take := hostLoad(0)
 	m := newMon(t, take, nil) // not warm: the poll has cached nothing
 	m.Mode = userconfig.Enforce
 	m.Now = nil
@@ -191,8 +188,8 @@ func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
 	m.mu.Lock()
 	m.last, m.haveLast = sched.Sample{}, false
 	m.mu.Unlock()
-	if cpus, mem := m.Limits("b"); cpus != 12 || mem != 17*gib {
-		t.Errorf("limits %v %d, want the VM's 12 cores and 17 GiB", cpus, mem)
+	if cpus, mem := m.Limits("b"); cpus != 10.2 || mem != 17*gib {
+		t.Errorf("limits %v %d, want 10.2 cores and the VM's 17 GiB", cpus, mem)
 	}
 }
 
@@ -247,5 +244,170 @@ func TestDefaultGuessStaysAGuessEvenIfHistoryAppearsMidEnter(t *testing.T) {
 	w, basis := m.weightFor(j)
 	if basis || w != DefaultWeight {
 		t.Fatalf("no history: %+v %v", w, basis)
+	}
+}
+
+// enforcing is a monitor in enforce mode over an in-memory machine, with the store polling fast.
+func enforcing(t *testing.T, take func(context.Context) (sched.Sample, error)) *Monitor {
+	t.Helper()
+	m := warm(t, newMon(t, take, nil))
+	m.Mode = userconfig.Enforce
+	m.Now = nil // real time: leases are stamped with it
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	return m
+}
+
+// hostLoad is an idle machine with cpu cores of other load on the host.
+func hostLoad(cpu float64) func(context.Context) (sched.Sample, error) {
+	return func(context.Context) (sched.Sample, error) {
+		s := idle()
+		s.Host.CPU = cpu
+		return s, nil
+	}
+}
+
+var e2e = &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 9, Mem: 4 * gib}}
+
+func TestLimitsUseTheGrant(t *testing.T) {
+	m := enforcing(t, hostLoad(3.2)) // ceiling 10.2 cores, so 7.0 are free
+	slot, err := m.Enter(context.Background(), e2e, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	done := false
+	finish := func() {
+		if !done {
+			done = true
+			slot.Done(JobEnd{OK: true})
+		}
+	}
+	defer finish()
+	if cpus, mem := m.Limits("e2e"); cpus != 7.0 || mem != 5*gib {
+		t.Errorf("limits %v %d, want 7.0 cores and 5 GiB", cpus, mem)
+	}
+	if g := m.Grant("e2e"); g.CPU != 7.0 || g.Mem != 4*gib {
+		t.Errorf("grant %+v", g)
+	}
+	a, ok := m.Admission("e2e")
+	if !ok || !a.Reduced() || a.Ask.CPU != 9 || a.Grant.CPU != 7.0 || a.Floor != 2.25 || !a.Limited {
+		t.Errorf("%+v %v", a, ok)
+	}
+	if ls := m.Store.Leases(); len(ls) != 1 || ls[0].Ask.CPU != 9 || ls[0].Grant.CPU != 7.0 {
+		t.Errorf("lease %+v", ls)
+	}
+	finish()
+	if l := lines(t, m)[0]; l.GrantCPU != 7.0 || l.WeightCPU != 9 || l.FloorCPU != 2.25 || l.WouldGrantCPU != 0 {
+		t.Errorf("enforce records the grant, not a would-be one: %+v", l)
+	}
+}
+
+func TestObserveRecordsTheGrantEnforceWouldGive(t *testing.T) {
+	m := warm(t, newMon(t, hostLoad(3.2), nil))
+	slot, err := m.Enter(context.Background(), e2e, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	if cpus, mem := m.Limits("e2e"); cpus != 0 || mem != 0 {
+		t.Errorf("observe limited the container: %v %d", cpus, mem)
+	}
+	if a, _ := m.Admission("e2e"); a.Grant != a.Ask || a.Limited {
+		t.Errorf("observe reduced the job: %+v", a)
+	}
+	if ls := m.Store.Leases(); ls[0].Grant.CPU != 9 {
+		t.Errorf("observe counts the lease at its ask: %+v", ls[0])
+	}
+	slot.Done(JobEnd{OK: true})
+	l := lines(t, m)[0]
+	if l.WouldGrantCPU != 7.0 || l.GrantCPU != 0 || l.WeightCPU != 9 || l.FloorCPU != 2.25 {
+		t.Errorf("%+v", l)
+	}
+	if a, ok := m.Admission("e2e"); !ok || a.Ask.CPU != 9 {
+		t.Errorf("Admission after Done: %+v %v", a, ok)
+	}
+	if l.HostCapCPU != 12 || l.VMCapCPU != 12 || l.VMCapMem != 17*gib {
+		t.Errorf("capacities: %+v", l)
+	}
+}
+
+func TestNativeAskIsAllOrNothing(t *testing.T) {
+	m := enforcing(t, hostLoad(3.2))
+	m.Queue = 150 * time.Millisecond
+	_, err := m.Enter(context.Background(), &config.Job{Name: "n", Weight: &config.Weight{CPU: 9, Mem: gib}}, true, nil)
+	var busy *BusyError
+	if !errors.As(err, &busy) || !strings.Contains(busy.Why, "needs 9.0") {
+		t.Fatalf("a native job with 7 cores free must wait for its whole ask: %v", err)
+	}
+	obs := warm(t, newMon(t, hostLoad(3.2), nil))
+	s, _ := obs.Enter(context.Background(), &config.Job{Name: "n", Weight: &config.Weight{CPU: 9, Mem: gib}}, true, nil)
+	defer s.Done(JobEnd{OK: true})
+	if a, _ := obs.Admission("n"); a.Grant != a.Ask || !a.Native {
+		t.Errorf("%+v", a)
+	}
+}
+
+func TestSmallVMGrantNeverExceedsTheVM(t *testing.T) {
+	m := enforcing(t, func(context.Context) (sched.Sample, error) {
+		s := idle()
+		s.VMCap.CPU, s.Host.CPU = 4, 0
+		return s, nil
+	})
+	slot, err := m.Enter(context.Background(), e2e, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	defer slot.Done(JobEnd{OK: true})
+	if cpus, _ := m.Limits("e2e"); cpus <= 0 || cpus > 3.4+1e-9 {
+		t.Errorf("limits cpus %v, want at most 3.4 (85%% of the VM's 4)", cpus)
+	}
+}
+
+func TestMemoryRetryIsGrantedCPUAfresh(t *testing.T) {
+	var cpu atomic.Uint64 // the host's other load in milli-cores
+	cpu.Store(3200)
+	m := enforcing(t, func(context.Context) (sched.Sample, error) {
+		s := idle()
+		s.Host.CPU = float64(cpu.Load()) / 1000
+		return s, nil
+	})
+	first, err := m.Enter(context.Background(), e2e, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, m1 := m.Limits("e2e")
+	first.Done(JobEnd{Resource: true})
+	cpu.Store(1000)
+	m.Boost("e2e", 1.5)
+	second, err := m.Enter(context.Background(), e2e, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Done(JobEnd{OK: true})
+	c2, m2 := m.Limits("e2e")
+	if c1 != 7.0 || c2 != 9 || m1 != 5*gib || m2 != int64(7.5*gib) {
+		t.Errorf("first %v cores %d, retry %v cores %d", c1, m1, c2, m2)
+	}
+}
+
+func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
+	m := enforcing(t, hostLoad(8))
+	m.Queue = 10 * time.Second
+	m.Store.Alive = func(lock.Holder) bool { return true }
+	// A waiter ahead of this job, so its note is the queue note.
+	ahead, _ := m.Store.Ticket(context.Background(), lock.Holder{PID: 1, RunID: "ahead", Repo: "gamma", Job: "unit", Since: time.Now()})
+	defer ahead.Cancel()
+	got := make(chan string, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		_, _ = m.Enter(ctx, e2e, false, func(w string) {
+			select {
+			case got <- w:
+			default:
+			}
+		})
+	}()
+	why := <-got
+	cancel()
+	if !strings.HasPrefix(why, "queued behind gamma unit") || !strings.Contains(why, "; 2.2 cores free, needs at least 2.3") {
+		t.Errorf("%q", why)
 	}
 }

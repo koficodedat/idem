@@ -57,7 +57,11 @@ const (
 type Lease struct {
 	ID, Repo, Sha, Job string
 	Place              Place
-	Weight             Pool      // what it was admitted for
-	Admitted           time.Time // for the ramp window
-	Measured           Pool      // what it uses now, from container stats or the process tree
+	// Ask is what the job wanted and Grant what it was admitted for (design §4.8.3). Weight is kept in the file as
+	// the grant, so an older idem that reads only Weight counts the lease correctly; a lease with only a Weight
+	// is read as both ask and grant.
+	Ask, Grant Pool
+	Weight     Pool
+	Admitted   time.Time // for the ramp window
+	Measured   Pool      // what it uses now, from container stats or the process tree
 }

@@ -79,15 +79,39 @@ type Ticket struct {
 	Seq  int
 	who  lock.Holder
 	path string
+	// place, ask and floor are what the waiter wants; why is the note last written to the file. All four are
+	// only used by the waiter's own process.
+	place Place
+	ask   Pool
+	floor float64
+	why   string
 }
 
 // Cancel gives up the place. Admit does this itself when it fails.
 func (t *Ticket) Cancel() { _ = os.Remove(t.path) }
 
-type ticketFile struct{ Holder lock.Holder }
+// ticketFile is a ticket on disk. Place, Ask, Floor and Why let `idem status` and `idem load` say what a waiter
+// is waiting for; a ticket from an older idem lacks them and reads as zeros.
+type ticketFile struct {
+	Holder lock.Holder
+	Place  Place   `json:",omitempty"`
+	Ask    Pool    `json:",omitempty"`
+	Floor  float64 `json:",omitempty"`
+	Why    string  `json:",omitempty"`
+}
 
-// Ticket takes the next place in the queue.
+func (t *Ticket) file() []byte {
+	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Ask: t.ask, Floor: t.floor, Why: t.why})
+	return raw
+}
+
+// Ticket takes the next place in the queue, for a container job that has not said what it asks.
 func (s Store) Ticket(ctx context.Context, who lock.Holder) (*Ticket, error) {
+	return s.TicketFor(ctx, who, InVM, Pool{})
+}
+
+// TicketFor takes the next place in the queue for a job at place that asks for ask.
+func (s Store) TicketFor(ctx context.Context, who lock.Holder, place Place, ask Pool) (*Ticket, error) {
 	if err := os.MkdirAll(s.ticketDir(), 0o755); err != nil {
 		return nil, err
 	}
@@ -105,12 +129,15 @@ func (s Store) Ticket(ctx context.Context, who lock.Holder) (*Ticket, error) {
 	}
 	id := newID()
 	who.Since = time.Now().UTC()
-	raw, _ := json.Marshal(ticketFile{Holder: who})
-	path := filepath.Join(s.ticketDir(), fmt.Sprintf("%010d-%s", seq, id))
-	if err := writeAtomic(path, raw); err != nil {
+	t := &Ticket{ID: id, Seq: seq, who: who, path: filepath.Join(s.ticketDir(), fmt.Sprintf("%010d-%s", seq, id)),
+		place: place, ask: ask, floor: Floor(ask.CPU, 0)}
+	if place == OnHost {
+		t.floor = ask.CPU
+	}
+	if err := writeAtomic(t.path, t.file()); err != nil {
 		return nil, err
 	}
-	return &Ticket{ID: id, Seq: seq, who: who, path: path}, nil
+	return t, nil
 }
 
 func (s Store) lock(ctx context.Context, who lock.Holder, note func(string)) (func(), error) {
@@ -126,6 +153,7 @@ type ticketEntry struct {
 	who  lock.Holder
 	ok   bool // the file was readable
 	age  time.Duration
+	f    ticketFile
 }
 
 func (s Store) tickets() []ticketEntry {
@@ -148,7 +176,7 @@ func (s Store) tickets() []ticketEntry {
 		if raw, err := os.ReadFile(te.path); err == nil {
 			var f ticketFile
 			if json.Unmarshal(raw, &f) == nil {
-				te.who, te.ok = f.Holder, true
+				te.who, te.ok, te.f = f.Holder, true, f
 			}
 		}
 		out = append(out, te)
@@ -235,7 +263,7 @@ func (h *Handle) write() {
 	_ = writeAtomic(h.path, raw)
 }
 
-func (s Store) start(who lock.Holder, place Place, want Pool) (*Handle, error) {
+func (s Store) start(who lock.Holder, place Place, ask, grant Pool) (*Handle, error) {
 	if err := os.MkdirAll(s.leaseDir(), 0o755); err != nil {
 		return nil, err
 	}
@@ -246,7 +274,7 @@ func (s Store) start(who lock.Holder, place Place, want Pool) (*Handle, error) {
 		s:    s,
 		path: filepath.Join(s.leaseDir(), id+".json"),
 		rec: record{
-			Lease:  Lease{ID: id, Repo: who.Repo, Sha: who.Sha, Job: who.Job, Place: place, Weight: want, Admitted: now},
+			Lease:  Lease{ID: id, Repo: who.Repo, Sha: who.Sha, Job: who.Job, Place: place, Ask: ask, Grant: grant, Weight: grant, Admitted: now},
 			Holder: who,
 			Beat:   now,
 		},
@@ -276,7 +304,7 @@ func (s Store) start(who lock.Holder, place Place, want Pool) (*Handle, error) {
 // Register takes a lease without waiting: for observe mode, native runs and `idem lock`, which are counted but
 // never delayed.
 func (s Store) Register(who lock.Holder, place Place, want Pool) (*Handle, error) {
-	return s.start(who, place, want)
+	return s.start(who, place, want, want)
 }
 
 // Leases lists the live leases, oldest first, and removes those whose holder is gone.
@@ -305,7 +333,11 @@ func (s Store) Leases() []Lease {
 			_ = os.Remove(path)
 			continue
 		}
-		out = append(out, r.Lease)
+		l := r.Lease
+		if l.Ask == (Pool{}) && l.Grant == (Pool{}) {
+			l.Ask, l.Grant = l.Weight, l.Weight // a lease from an idem older than grants has only a weight
+		}
+		out = append(out, l)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Admitted.Before(out[j].Admitted) })
 	return out
@@ -322,22 +354,24 @@ func (s Store) lastAdmit() time.Time {
 }
 
 // Admit waits until t is first in the queue, the spacing since the last admission has passed and decide allows
-// the job, then takes a lease for want. It returns ctx's error if ctx ends first, and then t is gone. note
-// receives why the run is waiting (queue position, or decide's reason) when that changes, and every 30 s.
-func (s Store) Admit(ctx context.Context, t *Ticket, want Pool, decide func(Sample, []Lease) (bool, string), note func(string)) (*Handle, error) {
-	return s.AdmitAs(ctx, t, InVM, want, decide, note)
+// the job, then takes a lease for ask. It returns ctx's error if ctx ends first, and then t is gone. note
+// receives why the run is waiting (queue position, or decide's reason) when its kind or the leases holding it
+// change, and every 30 s.
+func (s Store) Admit(ctx context.Context, t *Ticket, ask Pool, decide func(Sample, []Lease) Decision, note func(string)) (*Handle, error) {
+	return s.AdmitAs(ctx, t, InVM, ask, decide, note)
 }
 
-// AdmitAs is Admit for a lease at place (a native run loads the host only).
-func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, want Pool, decide func(Sample, []Lease) (bool, string), note func(string)) (*Handle, error) {
+// AdmitAs is Admit for a lease at place (a native run loads the host only). A decide that admits with a zero
+// Grant admits for the whole ask.
+func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision, note func(string)) (*Handle, error) {
 	if note == nil {
 		note = func(string) {}
 	}
-	var lastWhy string
+	var lastKey string
 	var lastNote time.Time
 	wait := or(s.PollMin, DefaultPollMin)
 	for {
-		h, why, err := s.try(ctx, t, place, want, decide)
+		h, w, err := s.try(ctx, t, place, ask, decide)
 		if err != nil {
 			t.Cancel()
 			return nil, err
@@ -345,9 +379,9 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, want Pool, d
 		if h != nil {
 			return h, nil
 		}
-		if now := time.Now(); why != lastWhy || now.Sub(lastNote) >= remindEvery {
-			note(why)
-			lastWhy, lastNote = why, now
+		if now := time.Now(); w.key != lastKey || now.Sub(lastNote) >= remindEvery {
+			note(w.why)
+			lastKey, lastNote = w.key, now
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -363,11 +397,15 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, want Pool, d
 	}
 }
 
+// waiting is why a job has no lease yet. key is what makes a new note worth printing: the kind of reason plus who
+// holds the machine, not the numbers in the text.
+type waiting struct{ why, key string }
+
 // try is one pass under the admit lock: a lease, or the reason there is none yet.
-func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decide func(Sample, []Lease) (bool, string)) (*Handle, string, error) {
+func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision) (*Handle, waiting, error) {
 	rel, err := s.lock(ctx, t.who, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, waiting{}, err
 	}
 	defer rel()
 	s.reapTickets()
@@ -381,7 +419,19 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decid
 		ahead = append(ahead, e)
 	}
 	if !mine {
-		return nil, "", fmt.Errorf("ticket %s is gone from the queue", t.ID)
+		return nil, waiting{}, fmt.Errorf("ticket %s is gone from the queue", t.ID)
+	}
+	// note records why the job waits in its ticket, so `idem status` can say it; it rewrites the file only when
+	// the text changes.
+	note := func(w waiting, floor float64) (*Handle, waiting, error) {
+		if floor > 0 {
+			t.floor = floor
+		}
+		if w.why != t.why {
+			t.why = w.why
+			_ = writeAtomic(t.path, t.file())
+		}
+		return nil, w, nil
 	}
 	if len(ahead) > 0 {
 		who := ahead[0].who
@@ -389,36 +439,53 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, want Pool, decid
 		if who.Sha != "" {
 			sha = " @ " + who.Sha[:min(len(who.Sha), 7)]
 		}
-		return nil, fmt.Sprintf("queued behind %s%s, position %d", orStr(who.Repo, "another run"), sha, len(ahead)+1), nil
+		job := ""
+		if who.Job != "" {
+			job = " " + who.Job
+		}
+		why := fmt.Sprintf(QueuedPrefix+"%s%s%s (%s), position %d", orStr(who.Repo, "another run"), job, sha,
+			time.Since(who.Since).Round(10*time.Second), len(ahead)+1)
+		return note(waiting{why, fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead))}, 0)
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
-		return nil, "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart", nil
+		why := "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart"
+		return note(waiting{why, "spacing"}, 0)
 	}
 	var sm Sample
 	if s.Sample != nil {
-		// A partial sample (host read, Docker down) is still passed: Decide refuses on missing capacity and says so.
+		// A partial sample (host read, Docker down) is still passed: Admission refuses on missing capacity and says so.
 		// Bounded: a wedged docker must not hold the admit lock, and with it the whole queue, for limits.queue.
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		sm, _ = s.Sample(sctx)
 		cancel()
 		if err := ctx.Err(); err != nil {
-			return nil, "", err // a sample that ended after the queue deadline must not admit
+			return nil, waiting{}, err // a sample that ended after the queue deadline must not admit
 		}
 	}
 	leases := s.Leases()
 	if err := ctx.Err(); err != nil {
-		return nil, "", err // a lease check that ended after the queue deadline must not admit
+		return nil, waiting{}, err // a lease check that ended after the queue deadline must not admit
 	}
-	if ok, why := decide(sm, leases); !ok {
-		return nil, why, nil
+	d := decide(sm, leases)
+	if !d.OK {
+		ids := make([]string, 0, len(leases))
+		for _, l := range leases {
+			ids = append(ids, l.ID)
+		}
+		sort.Strings(ids)
+		return note(waiting{d.Why, d.Kind + "|" + strings.Join(ids, ",")}, d.Floor)
 	}
-	h, err := s.start(t.who, place, want)
+	grant := d.Grant
+	if grant == (Pool{}) {
+		grant = ask
+	}
+	h, err := s.start(t.who, place, ask, grant)
 	if err != nil {
-		return nil, "", err
+		return nil, waiting{}, err
 	}
 	_ = writeAtomic(s.lastAdmitPath(), []byte(h.rec.Lease.ID))
 	_ = os.Remove(t.path)
-	return h, "", nil
+	return h, waiting{}, nil
 }
 
 func orStr(s, def string) string {
@@ -443,9 +510,11 @@ func writeAtomic(path string, raw []byte) error {
 
 // Waiter is a run in the queue.
 type Waiter struct {
-	Seq              int
-	Repo, Sha, RunID string
-	Since            time.Time
+	Seq                        int
+	Repo, Sha, RunID, Job, Why string
+	Since                      time.Time
+	// AskCPU is the CPU the job asks for and Floor the least it may start with, as last known.
+	AskCPU, Floor float64
 }
 
 // Waiting lists the queued runs, first in line first, skipping tickets whose waiter is gone. It changes nothing.
@@ -459,7 +528,8 @@ func (s Store) Waiting() []Waiter {
 		if lock.StaleReason(h, time.Now(), s.alive, t.age) != "" {
 			continue
 		}
-		out = append(out, Waiter{Seq: t.seq, Repo: t.who.Repo, Sha: t.who.Sha, RunID: t.who.RunID, Since: t.who.Since})
+		out = append(out, Waiter{Seq: t.seq, Repo: t.who.Repo, Sha: t.who.Sha, RunID: t.who.RunID, Job: t.who.Job, Why: t.f.Why,
+			Since: t.who.Since, AskCPU: t.f.Ask.CPU, Floor: t.f.Floor})
 	}
 	return out
 }

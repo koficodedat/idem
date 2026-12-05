@@ -207,10 +207,10 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		rec.Mode = record.ModeNative
 	}
 	for _, j := range res.Jobs {
-		rec.Jobs = append(rec.Jobs, withPeak(jobRec(j), mon))
+		rec.Jobs = append(rec.Jobs, withSched(jobRec(j), mon))
 	}
 	for _, j := range res.Live {
-		rec.Live = append(rec.Live, withPeak(jobRec(j), mon))
+		rec.Live = append(rec.Live, withSched(jobRec(j), mon))
 	}
 	if runner.IsPrecondition(runErr) {
 		return out, runErr // nothing ran: no record, nothing to post
@@ -260,11 +260,17 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	return out, runErr
 }
 
-// withPeak adds what the job's containers peaked at. Only run records carry it: a pass record is the
-// reproducible part of a run (design §6.2).
-func withPeak(j record.JobRec, mon *load.Monitor) record.JobRec {
+// withSched adds what the job's containers peaked at and what the scheduler gave it. Only run records carry it: a
+// pass record is the reproducible part of a run (design §6.2).
+func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 	p := mon.Peak(j.Name)
 	j.PeakCPU, j.PeakMem = p.CPU, p.Mem
+	if a, ok := mon.Admission(j.Name); ok {
+		j.AskCPU, j.OtherCPU, j.QueueMs = a.Ask.CPU, a.OtherCPU, a.QueueMs
+		if a.Limited {
+			j.GrantCPU = a.Grant.CPU
+		}
+	}
 	return j
 }
 

@@ -31,6 +31,12 @@ type JobRec struct {
 	// What the job's containers peaked at (run records only; scheduler §4.8): cores and bytes.
 	PeakCPU float64 `json:"peakCpu,omitempty"`
 	PeakMem int64   `json:"peakMem,omitempty"`
+	// What the job asked for and was granted (cores; the grant only when it ran under a CPU limit), the other load
+	// in cores when it started, and how long it waited for the machine.
+	AskCPU   float64 `json:"askCpu,omitempty"`
+	GrantCPU float64 `json:"grantCpu,omitempty"`
+	OtherCPU float64 `json:"otherCpu,omitempty"`
+	QueueMs  int64   `json:"queueMs,omitempty"`
 }
 
 // Pass is a pass record (design §6.2): the reproducible part of a green full container run.

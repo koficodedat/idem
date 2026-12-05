@@ -397,14 +397,14 @@ func (e *oomError) Error() string {
 	return "killed: out of memory"
 }
 
-// idemCPUs is the whole number of cores a job was admitted for, exposed to its steps as IDEM_CPUS so a test runner's
-// worker count follows the weight (design §4.8.4). Empty unless the scheduler enforces: observe changes nothing a
+// idemCPUs is the whole number of cores in a job's grant, exposed to its steps as IDEM_CPUS so a test runner's
+// worker count follows the grant (design §4.8.4). Empty unless the scheduler enforces: observe changes nothing a
 // job can see.
 func idemCPUs(m *load.Monitor, job string) string {
 	if !m.Enforcing() {
 		return ""
 	}
-	w := m.Weight(job).CPU
+	w := m.Grant(job).CPU
 	if w <= 0 {
 		return ""
 	}

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -120,5 +121,34 @@ func TestOversizedForeignLineDoesNotHideLaterLines(t *testing.T) {
 	got, err := Read(dir, t0.Add(-time.Hour))
 	if err != nil || len(got) != 2 || got[1].Run != "after" {
 		t.Errorf("%v %+v", err, got)
+	}
+}
+
+func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
+	dir := t.TempDir()
+	// A line from an idem older than grants: weights only.
+	old := `{"v":1,"at":"2026-12-03T12:00:00Z","kind":"job","repo":"gamma","run":"r0","job":"e2e","mode":"observe","outcome":"pass","queueMs":0,"durMs":5,"peakCpu":4,"weightCpu":9,"weightMem":4294967296}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12.jsonl"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	full := Line{Kind: KindJob, Repo: "gamma", Run: "r1", Job: "e2e", Mode: "enforce", Outcome: "pass", At: t0, WeightCPU: 9, WeightMem: 4 << 30,
+		GrantCPU: 4.2, FloorCPU: 2.25, WouldGrantCPU: 4.2, HostCapCPU: 12, VMCapCPU: 12, HostCapMem: 32 << 30, VMCapMem: 17 << 30, OtherBelowFloor: true,
+		WouldDelay: strings.Repeat("x", 300)}
+	if err := Append(dir, full, t0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(dir, t0.Add(-24*time.Hour))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if o := got[0]; o.Run != "r0" || o.WeightCPU != 9 || o.GrantCPU != 0 || o.WouldGrantCPU != 0 || o.FloorCPU != 0 {
+		t.Errorf("old line: %+v", o)
+	}
+	if n := got[1]; n.GrantCPU != 4.2 || n.FloorCPU != 2.25 || n.WouldGrantCPU != 4.2 || n.VMCapMem != 17<<30 || !n.OtherBelowFloor {
+		t.Errorf("new line: %+v", n)
+	}
+	b, _ := json.Marshal(Line{Kind: KindJob})
+	if strings.Contains(string(b), "grantCpu") || strings.Contains(string(b), "otherBelowFloor") || strings.Contains(string(b), "jobsNotStarted") {
+		t.Errorf("empty new fields must be omitted: %s", b)
 	}
 }

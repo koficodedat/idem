@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -82,10 +83,10 @@ func TestAdmission(t *testing.T) {
 
 		// Native runs get no grant: all or nothing on the host pool, oversized when alone (§4.8.7).
 		{"native: 9 asked with 7 free waits", hostCPU(3.2), nil, Pool{9, gib}, OnHost, false, 0, 9,
-			KindOtherCPU, "this job needs at least 9.0 (asks 9.0)", true},
+			KindOtherCPU, "this job needs 9.0", true},
 		{"native: a lease's load keeps it out, not other load", hostCPU(3.2),
 			[]Lease{lease(old, Pool{2, gib}, Pool{CPU: 2, Mem: gib}, OnHost)}, Pool{8, gib}, OnHost, false, 0, 8,
-			KindCPU, "host cpu: 7.0 cores free, needs at least 8.0 (asks 8.0)", false},
+			KindCPU, "host cpu: 7.0 cores free, needs 8.0", false},
 		{"native: a whole fit is granted whole", hostCPU(3.2), nil, Pool{7, gib}, OnHost, true, 7, 7, "", "", false},
 		{"native: 11 asked alone is admitted", nil, nil, Pool{11, gib}, OnHost, true, 11, 11, "", "exceeds the ceiling on its own", false},
 		{"native: 11 asked with a lease held waits", nil, held, Pool{11, gib}, OnHost, false, 0, 11,
@@ -220,6 +221,40 @@ func TestGrantNeverAboveHeadroomNorBelowFloor(t *testing.T) {
 					t.Fatalf("vm %v ask %v used %v: grant %v is not the ask, the floor or a plain 0.1 step", vmCPUs, ask, s.Host.CPU, g)
 				}
 			}
+		}
+	}
+}
+
+// TestNativeNeedsTextHasNoAsk: a native run's floor is its whole ask, so the text says "needs X", not "needs at
+// least X (asks X)".
+func TestNativeNeedsTextHasNoAsk(t *testing.T) {
+	s := base()
+	s.Host.CPU = 9
+	for _, ask := range []float64{9, 4} {
+		d := Admission(s, nil, Pool{ask, gib}, OnHost, 85, t0)
+		if d.OK || strings.Contains(d.Why, "at least") || strings.Contains(d.Why, "asks") {
+			t.Errorf("ask %v: %q", ask, d.Why)
+		}
+	}
+}
+
+// TestOtherLoadMessageNeverPrintsFloorAboveCeiling: on a tiny VM the floor equals the pool's ceiling, so a floor
+// rounded up to a tenth could print above the ceiling rounded to a tenth.
+func TestOtherLoadMessageNeverPrintsFloorAboveCeiling(t *testing.T) {
+	for _, vmCPUs := range []float64{1.46, 1.5, 1.2, 1.3, 1.45, 1.1, 1.0, 0.7} {
+		s := base()
+		s.VMCap.CPU = vmCPUs
+		s.VM = Pool{CPU: vmCPUs}
+		d := Admission(s, nil, Pool{9, gib}, InVM, 85, t0)
+		if d.Kind != KindOtherCPU {
+			t.Fatalf("vm %v: kind %q (%s)", vmCPUs, d.Kind, d.Why)
+		}
+		var ceil, floor float64
+		if _, err := fmt.Sscanf(d.Why, "other load on the vm is %f cores, the ceiling %f; this job needs at least %f", new(float64), &ceil, &floor); err != nil {
+			t.Fatalf("vm %v: %q: %v", vmCPUs, d.Why, err)
+		}
+		if floor > ceil+1e-9 {
+			t.Errorf("vm %v: prints floor %v above ceiling %v: %q", vmCPUs, floor, ceil, d.Why)
 		}
 	}
 }

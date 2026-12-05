@@ -74,7 +74,7 @@ func (a *App) QueuedRuns() []load.WaiterView {
 	var out []load.WaiterView
 	for i, w := range st.Waiting() {
 		if w.Repo == name {
-			out = append(out, load.WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Since: w.Since})
+			out = append(out, load.WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, AskCPU: w.AskCPU, FloorCPU: w.Floor, Why: w.Why})
 		}
 	}
 	return out

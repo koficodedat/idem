@@ -49,3 +49,32 @@ func TestSnapshotEmptyAndNoReading(t *testing.T) {
 		t.Errorf("empty lists must be [] not null: %s", b)
 	}
 }
+
+func TestSnapshotShowsAReducedGrantAndTheQueueFloor(t *testing.T) {
+	leases := []sched.Lease{
+		{ID: "a", Repo: "gamma", Job: "e2e", Place: sched.InVM, Admitted: t0.Add(-time.Minute),
+			Ask: sched.Pool{CPU: 9, Mem: 4 * gib}, Grant: sched.Pool{CPU: 4.2, Mem: 4 * gib}, Weight: sched.Pool{CPU: 4.2, Mem: 4 * gib}},
+		{ID: "b", Repo: "gamma", Job: "unit", Place: sched.InVM, Admitted: t0.Add(-time.Minute),
+			Ask: sched.Pool{CPU: 2, Mem: gib}, Grant: sched.Pool{CPU: 2, Mem: gib}},
+	}
+	waiting := []sched.Waiter{
+		{Seq: 1, Repo: "delta", Job: "lint", Since: t0.Add(-time.Minute), AskCPU: 9, Floor: 2.25, Why: "queued behind gamma e2e"},
+		{Seq: 2, Repo: "beta", Since: t0.Add(-time.Minute), AskCPU: 8, Floor: 8},
+	}
+	s := NewSnapshot("enforce", 85, idle(), leases, waiting, nil, t0)
+	if l := s.Leases[0]; l.AskCPU != 9 || l.GrantCPU != 4.2 || l.WeightCPU != 4.2 {
+		t.Errorf("%+v", l)
+	}
+	if w := s.Queue[0]; w.Job != "lint" || w.AskCPU != 9 || w.FloorCPU != 2.25 || w.Why != "queued behind gamma e2e" {
+		t.Errorf("%+v", w)
+	}
+	txt := s.Text()
+	for _, want := range []string{"4.2 of 9.0 cores", "weight 2.0 cpu", "needs at least 2.3 (asks 9.0)", "needs 8.0"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("text lacks %q:\n%s", want, txt)
+		}
+	}
+	if strings.Contains(txt, "weight 4.2") {
+		t.Errorf("a reduced lease must say so:\n%s", txt)
+	}
+}
