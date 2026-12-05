@@ -216,22 +216,29 @@ func (m *Monitor) freeNote(why string, place sched.Place, ask sched.Pool) string
 	return fmt.Sprintf("; %.1f cores free, needs at least %s", free, sched.ShowFloor(sched.Floor(ask.CPU, limit*m.ceiling()), 0))
 }
 
-// BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. Observe and off
-// leave it unbounded, as before.
-func (m *Monitor) BoundLockWait(ctx context.Context) (context.Context, context.CancelFunc) {
-	if !m.Enforcing() {
+// BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. In observe too
+// when unclocked: no clock counts the wait, as for a post-deploy target, whose own clock leaves lock waits out
+// (design §4.9). An ordinary observe run's clock, from Open, counts the wait and bounds it. off leaves it unbounded,
+// as before.
+func (m *Monitor) BoundLockWait(ctx context.Context, unclocked bool) (context.Context, context.CancelFunc) {
+	if !m.boundsLockWait(unclocked) {
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, m.queueLimit())
 }
 
 // LockWaitErr turns a lock wait that ran out of its bound (not the run being cancelled) into the same *BusyError
-// a queue timeout gives, so the run is refused with exit 3. Any other error comes back unchanged.
-func (m *Monitor) LockWaitErr(ctx, bound context.Context, err error, started time.Time, why string) error {
-	if m.Enforcing() {
+// a queue timeout gives, so the run is refused with exit 3. Any other error comes back unchanged. unclocked is as
+// for BoundLockWait.
+func (m *Monitor) LockWaitErr(ctx, bound context.Context, err error, started time.Time, why string, unclocked bool) error {
+	if m.boundsLockWait(unclocked) {
 		return m.busyOrErr(ctx, bound, err, started, why)
 	}
 	return err
+}
+
+func (m *Monitor) boundsLockWait(unclocked bool) bool {
+	return m.Enforcing() || (unclocked && m.Enabled())
 }
 
 // busyOrErr turns "the queue limit ran out" into a BusyError and leaves every other error alone (a cancelled run

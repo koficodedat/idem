@@ -228,12 +228,15 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		me := lock.Holder{PID: os.Getpid(), RunID: o.RunID, Repo: filepath.Base(o.Repo.Dir), Sha: o.Sha}
 		lstart := time.Now()
 		var lwhy string
-		lctx, lcancel := o.Monitor.BoundLockWait(ctx)
+		// No run clock (a target's session): its own clock leaves the wait out, so limits.queue bounds it in observe
+		// too (design §4.9).
+		unclocked := o.RunLimit < 0
+		lctx, lcancel := o.Monitor.BoundLockWait(ctx, unclocked)
 		resume := o.pause()
 		release, err := lock.Acquire(lctx, o.LockDir, job.Exclusive, me, o.Alive, func(s string) { lwhy = s; o.View.Waiting(job.Name, s) })
 		resume()
 		// Also on success: a lock taken just after the queue limit ran out is still a refusal.
-		if err = o.Monitor.LockWaitErr(ctx, lctx, err, lstart, lwhy); err != nil && release != nil {
+		if err = o.Monitor.LockWaitErr(ctx, lctx, err, lstart, lwhy, unclocked); err != nil && release != nil {
 			release()
 		}
 		lcancel()

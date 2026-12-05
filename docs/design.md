@@ -498,8 +498,9 @@ as before (4.8.9), not a cancelled job; a job still queued at that moment is rec
 never named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
 per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
 counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
-only, and a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05). The image pull
-stays outside the clock in every mode (§4.2).
+and, in `observe`, only for a post-deploy target, whose clock leaves lock waits out (§4.9); a holder that never lets
+go would otherwise hold the push forever (owner, 2026-12-05). The image pull stays outside the clock in every mode
+(§4.2).
 
 #### 4.8.6 Failure classes
 
@@ -536,7 +537,7 @@ waiter, one still queued after `limits.queue` ends with exit 3.
 | Value | Behaviour |
 |---|---|
 | `off` | As before §4.8. |
-| `observe` (default in the first release) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. **Never delays or limits a run.** |
+| `observe` (default in the first release) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. **Never delays or limits a run.** One exception: a post-deploy target's wait for an exclusive lock ends at `limits.queue` with exit 3, as in `enforce`, because the target's clock leaves it out and nothing else would end it (§4.9). |
 | `enforce` | Admission with grants, container limits, `limits.queue` and failure classes as above. |
 
 Other keys there: `ceiling: 85` (percent) and `queue: 15m`; a repo's `limits.queue` overrides the queue wait.
@@ -704,7 +705,9 @@ and exits 2, so a stale result never lands over a newer attempt. A `--url` run e
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits in every
 mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
-`limits.run` does not apply to a target.
+`limits.run` does not apply to a target. Because the target's clock leaves a lock wait out, `limits.queue` bounds it
+in `observe` as well as in `enforce`: a lock held past it ends the target as the scheduler's refusal (`error`,
+`not tested: machine busy`, exit 3). In `off` nothing bounds it, as before.
 
 **Status.** Context `idem/<target>`, with the target's URL, expanded, as `target_url`. Description, same grammar as §7.1:
 

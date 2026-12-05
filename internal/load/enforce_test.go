@@ -195,27 +195,40 @@ func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
 
 func TestLockWaitIsBoundedByTheQueueInEnforceOnly(t *testing.T) {
 	m := newMon(t, nil, nil)
-	ctx, cancel := m.BoundLockWait(context.Background())
+	ctx, cancel := m.BoundLockWait(context.Background(), false)
 	if _, ok := ctx.Deadline(); ok {
 		t.Error("observe must not bound the lock wait")
 	}
 	cancel()
-	m.Mode = userconfig.Enforce
+	// A wait no clock counts (a post-deploy target's, design §4.9) is bounded in observe too, never in off.
 	m.Queue = 50 * time.Millisecond
-	ctx, cancel = m.BoundLockWait(context.Background())
+	ctx, cancel = m.BoundLockWait(context.Background(), true)
+	<-ctx.Done()
+	if err := m.LockWaitErr(context.Background(), ctx, ctx.Err(), time.Now(), "", true); !IsRefusal(err) {
+		t.Errorf("observe, unclocked: a lock wait that outlasts the queue is a refusal, got %v", err)
+	}
+	cancel()
+	m.Mode = userconfig.Off
+	ctx, cancel = m.BoundLockWait(context.Background(), true)
+	if _, ok := ctx.Deadline(); ok {
+		t.Error("off must not bound the lock wait")
+	}
+	cancel()
+	m.Mode = userconfig.Enforce
+	ctx, cancel = m.BoundLockWait(context.Background(), false)
 	defer cancel()
 	<-ctx.Done()
-	err := m.LockWaitErr(context.Background(), ctx, ctx.Err(), time.Now(), "held by x")
+	err := m.LockWaitErr(context.Background(), ctx, ctx.Err(), time.Now(), "held by x", false)
 	var busy *BusyError
 	if !errors.As(err, &busy) || !IsRefusal(err) {
 		t.Fatalf("a lock wait that outlasts the queue is a refusal, got %v", err)
 	}
 	cctx, ccancel := context.WithCancel(context.Background())
-	bound, bcancel := m.BoundLockWait(cctx)
+	bound, bcancel := m.BoundLockWait(cctx, false)
 	defer bcancel()
 	ccancel()
 	<-bound.Done()
-	if err := m.LockWaitErr(cctx, bound, bound.Err(), time.Now(), ""); IsRefusal(err) {
+	if err := m.LockWaitErr(cctx, bound, bound.Err(), time.Now(), "", false); IsRefusal(err) {
 		t.Errorf("a cancelled run is not a busy machine: %v", err)
 	}
 }
@@ -224,16 +237,16 @@ func TestLockTakenAfterTheQueueLimitIsStillARefusal(t *testing.T) {
 	m := newMon(t, nil, nil)
 	m.Mode = userconfig.Enforce
 	m.Queue = 20 * time.Millisecond
-	bound, cancel := m.BoundLockWait(context.Background())
+	bound, cancel := m.BoundLockWait(context.Background(), false)
 	defer cancel()
 	<-bound.Done()
-	err := m.LockWaitErr(context.Background(), bound, nil, time.Now(), "")
+	err := m.LockWaitErr(context.Background(), bound, nil, time.Now(), "", false)
 	if !IsRefusal(err) {
 		t.Fatalf("a lock acquired after the bound expired must be refused, got %v", err)
 	}
-	live, lcancel := m.BoundLockWait(context.Background())
+	live, lcancel := m.BoundLockWait(context.Background(), false)
 	defer lcancel()
-	if err := m.LockWaitErr(context.Background(), live, nil, time.Now(), ""); err != nil {
+	if err := m.LockWaitErr(context.Background(), live, nil, time.Now(), "", false); err != nil {
 		t.Errorf("an on-time acquisition is unchanged: %v", err)
 	}
 }
