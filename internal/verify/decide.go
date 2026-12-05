@@ -53,9 +53,14 @@ type MergedPR struct {
 
 // Newest returns the newest `idem` status (GitHub lists newest first; sorted anyway), or nil.
 func Newest(statuses []github.Status) *github.Status {
+	return NewestIn(statuses, status.Context)
+}
+
+// NewestIn returns the newest status under statusContext, or nil.
+func NewestIn(statuses []github.Status, statusContext string) *github.Status {
 	var ours []github.Status
 	for _, s := range statuses {
-		if s.Context == status.Context {
+		if s.Context == statusContext {
 			ours = append(ours, s)
 		}
 	}

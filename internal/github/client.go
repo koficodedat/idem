@@ -187,11 +187,27 @@ func checkSha(sha string) error {
 
 // PostStatus creates a commit status.
 func (c *Client) PostStatus(ctx context.Context, owner, repo, sha, state, description, statusContext string) error {
+	_, err := c.PostStatusURL(ctx, owner, repo, sha, state, description, statusContext, "")
+	return err
+}
+
+// PostStatusURL creates a commit status that links to targetURL; an empty targetURL sends none. It returns the
+// created status's id.
+func (c *Client) PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) (int64, error) {
 	if err := checkSha(sha); err != nil {
-		return err
+		return 0, err
 	}
 	body := map[string]string{"state": state, "description": description, "context": statusContext}
-	return c.do(ctx, http.MethodPost, repoPath(owner, repo)+"/statuses/"+sha, body, nil)
+	if targetURL != "" {
+		body["target_url"] = targetURL
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.do(ctx, http.MethodPost, repoPath(owner, repo)+"/statuses/"+sha, body, &created); err != nil {
+		return 0, err
+	}
+	return created.ID, nil
 }
 
 // Statuses lists every status on a commit, newest first, following pages (up to 1,000).
@@ -234,9 +250,16 @@ type Pull struct {
 	Number         int        `json:"number"`
 	MergedAt       *time.Time `json:"merged_at"`
 	MergeCommitSha string     `json:"merge_commit_sha"`
+	State          string     `json:"state"` // "open" or "closed"
 	Head           struct {
 		Sha string `json:"sha"`
 	} `json:"head"`
+	Base struct {
+		Ref  string `json:"ref"`
+		Repo struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"base"`
 }
 
 // PullsForCommit lists pull requests associated with a commit.
@@ -247,6 +270,34 @@ func (c *Client) PullsForCommit(ctx context.Context, owner, repo, sha string) ([
 	var out []Pull
 	err := c.do(ctx, http.MethodGet, repoPath(owner, repo)+"/commits/"+sha+"/pulls?per_page=100", nil, &out)
 	return out, err
+}
+
+// Pull returns one pull request.
+func (c *Client) Pull(ctx context.Context, owner, repo string, number int) (Pull, error) {
+	var out Pull
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", repoPath(owner, repo), number), nil, &out)
+	return out, err
+}
+
+// IssueComments lists the bodies of every comment on an issue or pull request, following pages (up to 1,000).
+func (c *Client) IssueComments(ctx context.Context, owner, repo string, number int) ([]string, error) {
+	var all []string
+	for page := 1; page <= 10; page++ {
+		var batch []struct {
+			Body string `json:"body"`
+		}
+		path := fmt.Sprintf("%s/issues/%d/comments?per_page=100&page=%d", repoPath(owner, repo), number, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		for _, b := range batch {
+			all = append(all, b.Body)
+		}
+		if len(batch) < 100 {
+			break
+		}
+	}
+	return all, nil
 }
 
 // Run is a workflow run.

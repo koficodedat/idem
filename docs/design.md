@@ -458,7 +458,7 @@ today (D-18), and names no particular host, deploy tool or framework.
 
 ```yaml
 post-deploy:
-  preview:                      # the target's name; the status context is idem/preview
+  preview:                      # the target's name, at most 40 characters; the status context is idem/preview
     on: pull_request            # which ref it tests: pull_request = a PR head, push = the default branch's head
     url: https://pr-{pr}.example.dev
     env:
@@ -485,12 +485,12 @@ post-deploy:
 `idem post-deploy <target>` runs one target on HEAD. `idem post-deploy` alone lists the targets. `--url <url>`
 replaces `url`, still applies the guards, runs everything and posts nothing, for trying a target against a copy that isn't the PR's.
 
-**Steps** run in the order written; none run in parallel (a later release may overlap a wait with a build).
+**Steps** run in the order written; none run in parallel (a later release may overlap a wait with a build). The first step that fails ends the attempt: later steps do not run.
 
 | Step | Runs | What it does |
 |---|---|---|
 | `wait` | in idem, on the host | Waits until a condition holds, within the timeout. Kinds in this release: `workflow: <file>` (a GitHub Actions run of that workflow on this sha, with the target's `on` event, watched to success; any other end is a failure), `comment: <text>` (the PR has a comment containing the text; `on: pull_request` only), `url: <url>` (a GET answers 2xx), `run: <shell line>` (in the gate image with `network: true`, no token; exit 0 means ready, and it is retried every 5 s until the timeout). More kinds (a GitHub deployment, a check run) are additive. |
-| `match` | in idem, on the host | Checks that the hosted site is this commit's, **to the extent its kinds can show it**. `entry`: a regex over `file`, taken from the workspace, and over the hosted `/`; the first capture group of each must be equal and non-empty. It shows that the hosted page names the same entry asset this commit's build produced; it does **not** show the page itself is the same, since an HTML-only change can leave the asset name unchanged. A `pattern` that captures more of the page (a build marker, the whole `<head>`) makes it stronger. `health`: GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters. This names the commit itself. `run: <shell line>`: a custom check in the gate image with `network: true`, no token, exit 0 meaning it matches. Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js"). **Every target needs at least one `match` step** (a config error otherwise), so a success is never posted with no identity check; the repo chooses how strong the check is, and a success claims exactly what its `match` kinds show. A repo whose build is a function of its tree and has a health endpoint should use both. |
+| `match` | in idem, on the host | Checks that the hosted site is this commit's, **to the extent its kinds can show it**. `entry`: a regex over `file`, taken from the workspace, and over the hosted `/` (which, like a `health` `path`, goes at the end of the target URL's path, before its query); the first capture group of each must be equal and non-empty. It shows that the hosted page names the same entry asset this commit's build produced; it does **not** show the page itself is the same, since an HTML-only change can leave the asset name unchanged. A `pattern` that captures more of the page (a build marker, the whole `<head>`) makes it stronger. `health`: GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters. This names the commit itself. `run: <shell line>`: a custom check in the gate image with `network: true`, no token, exit 0 meaning it matches. Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js"). **Every target needs at least one `match` step** (a config error otherwise), so a success is never posted with no identity check; the repo chooses how strong the check is, and a success claims exactly what its `match` kinds show. A repo whose build is a function of its tree and has a health endpoint should use both. |
 | `jobs` | the job engine, in containers | Names top-level jobs. Each runs with its `needs` first, exactly as in a normal run: the same image, workspace volume, queue, exclusive locks, limits and logs. One workspace serves the whole target, so a later step sees an earlier job's output (`match` reads `dist/` from it). |
 | `run` | in the gate image | `run: <shell line>`, a step of a synthetic job with `network: true`; the exit code decides. A test step for checks that aren't an ordinary job. (A custom wait or match is `wait: { run: … }` or `match: { run: … }`.) |
 
@@ -505,10 +505,10 @@ comes back. The GitHub token goes only to `api.github.com`.
 workspace; within one target a job runs **at most once**, so `e2e-hosted` needing `build` after a `jobs: [build]`
 step sees that step's `dist/` and does not rebuild. A job marked `post-deploy: true` (like `live: true`) is a
 *post-deploy job*: the ordinary run (pre-push, `idem run`) leaves it out, and no ordinary job may `need` it (a
-config error, as for live jobs in §3), nor may it be marked and left unnamed by every target. Unmarked jobs, such as
+config error, as for live jobs in §3), nor may it be marked and left unnamed by every target. A config needs at least one job that is not marked `post-deploy: true`; otherwise an ordinary run would plan nothing. Unmarked jobs, such as
 `install` and `build`, stay ordinary, so existing configs and pre-push are unchanged. The jobs a target runs get the
 target's `env` on top of the top-level `env` and under their own (narrower wins: top level, target, job, step);
-a target's `env` never reaches ordinary runs. A target's jobs set `network: true` when they reach the hosted site,
+a target's `env` reaches only the target's jobs, never ordinary runs. A target's jobs set `network: true` when they reach the hosted site,
 and `exclusive:` when they need a lock (`e2e`). With the scheduler on (§4.8), each `jobs` step is admitted like a
 run; **`wait` steps hold no lease**, so waiting for a deploy never blocks a push.
 
@@ -518,13 +518,13 @@ the target's `env` for a push (a push deploys the pushed commit), but not for a 
 merge ref, whose sha idem can't know. Such a repo uses `match: health` instead, or none. `{pr}` under `on: push` is a
 config error.
 
-**Remote.** Targets use `origin` only: the GitHub repo is `origin`'s, for the API, the fetches and the status. If `gh` resolves the current branch to another repo (a fork clone), the target refuses with that message.
+**Remote.** Targets use `origin` only: the GitHub repo is `origin`'s, for the API, the fetches and the status. The pull request is found through the GitHub API (`commits/{sha}/pulls` on `origin`'s repo). A clone whose `origin` is a fork finds no open pull request there, and the target refuses with "no open pull request … origin is a fork".
 
 **Guards**, checked before the first step, each failing with a message that says what to do:
 
 | `on:` | Required |
 |---|---|
-| `pull_request` | the working tree is clean; HEAD equals the PR head (found with `gh`, on the current branch); the branch contains `origin/main`, because a preview is built from the merge ref and agrees with this commit's build only then; and the `idem` status on HEAD is `success`, posted by a login verify trusts (§7.3). |
+| `pull_request` | the working tree is clean; HEAD equals the PR head (found through the GitHub API, `commits/{sha}/pulls`: the PR must be open, have HEAD as its head and target the default branch of `origin`'s repo, and more than one such PR is refused); the branch contains `origin/main`, because a preview is built from the merge ref and agrees with this commit's build only then; and the `idem` status on HEAD is `success`, posted by a login verify trusts (§7.3). |
 | `push` | the working tree is clean; HEAD is the default branch and equals `origin/<default>` after a fetch. |
 
 After the last step and before posting, idem re-reads the ref (the PR head, or `origin/<default>` after a fetch). If it
@@ -540,22 +540,25 @@ of these:
 | Outcome | Status | Exit |
 |---|---|---|
 | every step passed | `success` | 0 |
-| a job or `run` step after the gate point failed, including a job's own `timeout` | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
+| a job named by a `jobs` step or a `run` step after the gate point failed, including a job's own `timeout` | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
 | a guard failed | nothing | 2 |
-| anything else that ends the attempt: a `wait`, an `install` or `build` job, a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
+| anything else that ends the attempt: a `wait`, an `install` or `build` job (also one a later `jobs` step pulled in through `needs`), a job or `run` step idem could not run (no log file, Docker failing to start its container), a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
 | the scheduler refused (§4.8.5) or a resource failure (§4.8.6) | `error`, description `not tested: machine busy` | 3 |
 
 The *gate point* is the target's last `wait` or `match` step; a target always has one, as it has a `match`. What fails
 before it says nothing about the site, hence `error` and not `failure`: `error` claims nothing but that this
 attempt gave no answer. The target's `hint:` is printed on every non-zero exit. An idem killed outright leaves
-`pending`, which is the safe state: the next attempt supersedes it. A `--url` run exits 0 when every step passes
+`pending`, which is the safe state: the next attempt supersedes it. Before its final status, under the post
+lock, an attempt checks that the newest status on `idem/<target>` is still its own `pending`; if a newer attempt
+on the commit has posted `pending` since (or the statuses cannot be read), it posts nothing under either context
+and exits 2, so a stale result never lands over a newer attempt. A `--url` run exits 0 when every step passes
 (and 1 or 2 as above), though it posts nothing.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits (the rule
 `limits.run` follows in §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
 `limits.run` does not apply to a target.
 
-**Status.** Context `idem/<target>`, with the target's URL as `target_url`. Description, same grammar as §7.1:
+**Status.** Context `idem/<target>`, with the target's URL, expanded, as `target_url`. Description, same grammar as §7.1:
 
 ```
 success: idem/1 tree=<40 hex> post-deploy=<target> v=0.1.0 93s
@@ -564,10 +567,10 @@ error:   idem/1 tree=<40 hex> post-deploy=<target> not tested: <reason>
 pending: idem/1 tree=<40 hex> post-deploy=<target> running
 ```
 
-Posted only by a container run (D-19), with the same token as §7.1. Verify (§7.3) reads only the context `idem`
+Posted only by a container run (D-19), with the same token as §7.1. If the final status cannot be posted, the status stays `pending` and the command exits 2 whatever the steps gave (even when every step passed, a job failed or the machine was busy), so a trigger tries again. Verify (§7.3) reads only the context `idem`
 and ignores these. Whether a repo requires `idem/production` in its ruleset is the repo's choice and not part of
 this release. An optional `legacy-context: <name>` on a target makes idem post the same status under that old
-name too, for the one release a repo needs to move its ruleset; it is then removed.
+name too, for the one release a repo needs to move its ruleset; it is then removed. The name must not be `idem` or start with `idem/` (any case), may use only letters, digits and `._/-`, is at most 100 characters, and no two targets may share one (compared without regard to case). Beyond that idem's own context, a legacy context may name any context. A pull request's `.idem.yml` is its author's, so a `pull_request` target posts its legacy context only when the config on `origin/<default>`, as the guards fetched it, declares the same one for the same target, run on the same trigger (compared without regard to case; the default branch's spelling is posted). Otherwise, also when that config cannot be read or parsed, idem posts only `idem/<target>` and prints why. A repo that adds `legacy-context` therefore merges it to its default branch first; pull requests get it from then on. A `push` target runs on `origin/<default>`, so its own config already is the default branch's. idem prints the contexts it will post at the start of the run.
 
 **Records.** A run record (§6.4) with `kind: post-deploy`, the target, the steps with their times, and the logs
 under `logs/<sha>/<run>/`; "the latest full run" of §6.1 and §6.4 considers ordinary runs only. A target **never writes a pass record, is never reused and never satisfies `attest`**:

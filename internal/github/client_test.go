@@ -43,6 +43,42 @@ func TestPostStatusSendsAuthAndBody(t *testing.T) {
 	}
 }
 
+// PostStatusURL sends target_url when it is set; PostStatus never sends one.
+func TestPostStatusURLSendsTheTargetURLOnlyWhenSet(t *testing.T) {
+	var bodies []map[string]string
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]string
+		json.NewDecoder(r.Body).Decode(&got)
+		bodies = append(bodies, got)
+		w.WriteHeader(201)
+		w.Write([]byte(`{"id": 42, "state": "pending"}`))
+	})
+	id, err := c.PostStatusURL(context.Background(), "o", "r", sha, "pending", "d", "idem/preview", "https://pr-7.example.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != 42 { // the created status's id, to tell this post from a later one
+		t.Errorf("id %d, want 42", id)
+	}
+	if err := c.PostStatus(context.Background(), "o", "r", sha, "success", "d", "idem"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PostStatusURL(context.Background(), "o", "r", sha, "success", "d", "idem", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("bodies %v", bodies)
+	}
+	if b := bodies[0]; b["target_url"] != "https://pr-7.example.dev" || b["context"] != "idem/preview" || b["state"] != "pending" {
+		t.Errorf("body %v", b)
+	}
+	for _, b := range bodies[1:] {
+		if _, ok := b["target_url"]; ok {
+			t.Errorf("body %v has a target_url", b)
+		}
+	}
+}
+
 func TestStatusesPaginates(t *testing.T) {
 	c := server(t, func(w http.ResponseWriter, r *http.Request) {
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
@@ -170,5 +206,50 @@ func TestTruncatedBodyIsRetried(t *testing.T) {
 	tree, err := c.CommitTree(context.Background(), "o", "r", sha)
 	if err != nil || tree != "t1" || calls.Load() != 2 {
 		t.Fatalf("tree %q err %v calls %d", tree, err, calls.Load())
+	}
+}
+
+func TestIssueCommentsFollowsPages(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/issues/7/comments" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		n := 100
+		if page == 2 {
+			n = 2
+		}
+		var out []map[string]string
+		for i := range n {
+			out = append(out, map[string]string{"body": fmt.Sprintf("c%d-%d", page, i)})
+		}
+		json.NewEncoder(w).Encode(out)
+	})
+	got, err := c.IssueComments(context.Background(), "o", "r", 7)
+	if err != nil || len(got) != 102 || got[0] != "c1-0" || got[101] != "c2-1" {
+		t.Fatalf("got %d, %v", len(got), err)
+	}
+}
+
+func TestPullDecodesStateAndHead(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/pulls/9" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.Write([]byte(`{"number":9,"state":"closed","head":{"sha":"` + sha + `"}}`))
+	})
+	p, err := c.Pull(context.Background(), "o", "r", 9)
+	if err != nil || p.State != "closed" || p.Head.Sha != sha || p.Number != 9 {
+		t.Fatalf("%+v, %v", p, err)
+	}
+}
+
+func TestPullDecodesBase(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"number":9,"state":"open","head":{"sha":"` + sha + `"},"base":{"ref":"main","repo":{"full_name":"o/r"}}}`))
+	})
+	p, err := c.Pull(context.Background(), "o", "r", 9)
+	if err != nil || p.Base.Ref != "main" || p.Base.Repo.FullName != "o/r" {
+		t.Fatalf("%+v, %v", p, err)
 	}
 }

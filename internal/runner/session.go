@@ -1,0 +1,436 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/docker"
+	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/ui"
+)
+
+// Session is one workspace that serves several batches of jobs: a run is one session with one batch, a post-deploy
+// target one session with a batch per `jobs` step (design §4.9). Within a session a job runs at most once. Its calls
+// run one after another: Close in particular must not overlap a running call, since it removes the workspace that
+// call uses.
+type Session struct {
+	o         Options // with the run clock and abort wired in
+	ex        executor
+	cleanup   func()
+	runCtx    context.Context // ends with the run clock or a fatal job
+	cancelRun context.CancelCauseFunc
+	stopClock func()
+	info      Result // the image a container session runs: Platform, Digest, Index
+
+	mu      sync.Mutex
+	state   map[string]*JobResult // every job decided in this session
+	scripts map[string]bool       // names RunScript has used
+	polls   map[string]string     // RunScriptPoll: the name asked for → the name used
+	closed  bool                  // set by Close: no later call reaches the executor
+	close   sync.Once
+}
+
+// errSessionClosed is what a call after Close returns. It never reaches the executor: a container step would start
+// `docker run` on the removed volume, which Docker would recreate without labels, and nothing would remove either.
+var errSessionClosed = errors.New("session closed")
+
+func (s *Session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// Open pulls the network holder and builds the executor: in container mode, the workspace volume holding the
+// commit's tree. Its errors are *PreconditionError except a log directory that can't be made. Close ends it.
+func Open(ctx context.Context, o Options) (*Session, error) {
+	if o.Parallel <= 0 {
+		o.Parallel = 2
+	}
+	if err := os.MkdirAll(o.LogDir, 0o755); err != nil {
+		return nil, err
+	}
+	if !o.Native && !o.Docker.HasImage(ctx, docker.NetHolderImage) {
+		// Pulled before the run clock starts, like the gate image (design §4.2).
+		if err := o.Docker.Pull(ctx, docker.NetHolderImage, io.Discard); err != nil {
+			return nil, &PreconditionError{err}
+		}
+	}
+	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
+	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
+	o.abort = s.cancelRun
+	o.startClock, s.stopClock = runClock(o, s.cancelRun)
+	if !o.Monitor.Enforcing() {
+		o.startClock()
+	}
+	s.o = o
+	if o.Native {
+		s.ex = &nativeExec{o: o}
+		return s, nil
+	}
+	c, err := newContainerExec(s.runCtx, o, &s.info)
+	if err != nil {
+		s.Close()
+		return nil, &PreconditionError{err}
+	}
+	s.ex, s.cleanup = c, c.cleanup
+	return s, nil
+}
+
+// runClock returns the func that starts the run's limit (once) and the func that stops it. limits.run counts from
+// the first admission when jobs wait for room (enforce), from Open otherwise: time spent queued for the machine is
+// never part of it (design §4.8.3). A negative RunLimit means no clock.
+func runClock(o Options, cancel context.CancelCauseFunc) (start, stop func()) {
+	limit := o.RunLimit
+	if limit == 0 {
+		limit = o.Config.Limits.Run
+	}
+	if limit < 0 {
+		return func() {}, func() {}
+	}
+	var once sync.Once
+	var mu sync.Mutex
+	var clock *time.Timer
+	start = func() {
+		once.Do(func() {
+			mu.Lock()
+			clock = time.AfterFunc(limit, func() { cancel(runDeadline{limit}) })
+			mu.Unlock()
+		})
+	}
+	stop = func() {
+		mu.Lock()
+		if clock != nil {
+			clock.Stop()
+		}
+		mu.Unlock()
+	}
+	return start, stop
+}
+
+// Close removes the workspace and the containers (unless Keep) and stops the run clock. It is safe to call twice.
+// RunJobs, RunScript and ReadFile called after Close return a "session closed" error without running anything.
+func (s *Session) Close() {
+	s.close.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.cancelRun(nil) // first: cleanup uses its own context
+		s.stopClock()
+		s.cleanup()
+	})
+}
+
+// call is the context of one batch: the caller's, also ended by the session's run clock, a fatal job or Close.
+// sync copies an end of the session that the AfterFunc watch hasn't passed on yet.
+type call struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	stop   func() bool
+}
+
+func (s *Session) begin(ctx context.Context) *call {
+	bctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(s.runCtx, func() { cancel(context.Cause(s.runCtx)) })
+	c := &call{ctx: bctx, cancel: cancel, stop: stop}
+	s.sync(c) // a session that already ended cancels the batch at once
+	return c
+}
+
+func (c *call) end() {
+	c.stop()
+	c.cancel(nil)
+}
+
+func (s *Session) sync(c *call) {
+	if s.runCtx.Err() != nil {
+		c.cancel(context.Cause(s.runCtx))
+	}
+}
+
+// RunJobs runs names and what they need (every job of the mode when names is empty). A job already decided in
+// this session is not run again: one that passed is left out of the Result, one that failed or was skipped is
+// listed again so the Result names it, and its dependents are skipped. Like Run, it returns an error only when the
+// batch could not start or was cut short.
+func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) {
+	if s.isClosed() {
+		return nil, errSessionClosed
+	}
+	started := time.Now()
+	o := s.o
+	p, err := plan.Build(o.Config, o.Mode, names)
+	if err != nil {
+		return nil, &PreconditionError{err}
+	}
+	res := &Result{Partial: p.Partial, Reuse: o.Mode == plan.Reuse, Native: o.Native,
+		Platform: s.info.Platform, Digest: s.info.Digest, Index: s.info.Index}
+	c := s.begin(ctx)
+	defer c.end()
+
+	ran := map[string]bool{} // decided in this batch
+	for _, phase := range p.Phases {
+		sem := make(chan struct{}, o.Parallel)
+		var wg sync.WaitGroup
+		for _, name := range phase {
+			job := o.Config.Jobs[name]
+			s.mu.Lock()
+			if s.state[name] != nil {
+				s.mu.Unlock()
+				continue
+			}
+			blocked := ""
+			for _, d := range job.Needs {
+				if r := s.state[d]; r != nil && (!r.OK || r.Skipped) {
+					blocked = d
+					break
+				}
+			}
+			s.mu.Unlock()
+			ran[name] = true
+			if blocked != "" {
+				r := &JobResult{Name: name, Live: job.Live, Skipped: true, Reason: "needs " + blocked}
+				s.mu.Lock()
+				s.state[name] = r
+				s.mu.Unlock()
+				o.View.Done(viewJob(*r, nil))
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				r := runJob(c.ctx, o, s.ex, job)
+				s.mu.Lock()
+				s.state[name] = &r
+				s.mu.Unlock()
+			}()
+		}
+		wg.Wait()
+	}
+
+	s.mu.Lock()
+	// A reuse with no live jobs has nothing left to run: the pass it reuses stands.
+	res.OK = len(p.Jobs()) > 0 || o.Mode == plan.Reuse
+	for _, name := range p.Jobs() {
+		r := s.state[name]
+		if r == nil || !r.OK {
+			res.OK = false
+		}
+		if r == nil || (r.OK && !ran[name]) {
+			continue
+		}
+		if r.Live {
+			res.Live = append(res.Live, *r)
+		} else {
+			res.Jobs = append(res.Jobs, *r)
+		}
+	}
+	s.mu.Unlock()
+	res.Duration = time.Since(started)
+
+	s.sync(c)
+	if err := c.ctx.Err(); err != nil {
+		res.OK = false
+		if ctx.Err() == nil {
+			// Not the caller's cancel: the run clock, or a fatal job (machine busy, repeated memory kill).
+			if cause := context.Cause(c.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+				return res, cause
+			}
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+// RunScript runs script as the one step of a synthetic job with network access, no needs and the default job
+// timeout, through the same queue, locks, logs and view as a job. A name already used by a job of the config or
+// an earlier script gets a suffix ("-2"), so each has its own log and containers; the result carries it.
+func (s *Session) RunScript(ctx context.Context, name, script string) JobResult {
+	if s.isClosed() {
+		return JobResult{Name: name, Reason: errSessionClosed.Error(), NotTested: true}
+	}
+	job := &config.Job{Name: s.scriptName(name), Network: true, Steps: []config.Step{{Run: script}}}
+	c := s.begin(ctx)
+	defer c.end()
+	return runJob(c.ctx, s.o, s.ex, job)
+}
+
+// quietView hides a job's start and end: a polled script shows only the attempt that ends its step.
+type quietView struct{ ui.View }
+
+func (quietView) Started(string) {}
+func (quietView) Done(ui.Job)    {}
+
+// discarder is an executor that can remove the containers a job left, so a poll leaves none behind.
+type discarder interface {
+	discard(ctx context.Context, job string)
+}
+
+// RunScriptPoll is RunScript for a check that repeats until it passes (design §4.9). Every attempt of one name
+// shares a log, which each attempt replaces, and its containers are removed at once. Nothing is shown: pass the
+// attempt that ends the step to ShowScript.
+func (s *Session) RunScriptPoll(ctx context.Context, name, script string) JobResult {
+	if s.isClosed() {
+		return JobResult{Name: name, Reason: errSessionClosed.Error(), NotTested: true}
+	}
+	s.mu.Lock()
+	used, ok := s.polls[name]
+	s.mu.Unlock()
+	if !ok {
+		used = s.scriptName(name)
+		s.mu.Lock()
+		s.polls[name] = used
+		s.mu.Unlock()
+	}
+	job := &config.Job{Name: used, Network: true, Steps: []config.Step{{Run: script}}}
+	c := s.begin(ctx)
+	defer c.end()
+	o := s.o
+	o.View = quietView{o.View}
+	r := runJob(c.ctx, o, s.ex, job)
+	if d, ok := s.ex.(discarder); ok {
+		d.discard(ctx, used)
+	}
+	return r
+}
+
+// ShowScript shows r, a result of RunScriptPoll, as a finished job.
+func (s *Session) ShowScript(r JobResult) {
+	s.o.View.Done(viewJob(r, tail(r.LogPath, 40)))
+}
+
+func (s *Session) scriptName(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	taken := func(n string) bool { return s.scripts[n] || s.o.Config.Jobs[n] != nil }
+	out := name
+	for i := 2; taken(out); i++ {
+		out = fmt.Sprintf("%s-%d", name, i)
+	}
+	s.scripts[out] = true
+	return out
+}
+
+// fileReader is an executor that can read a file of its workspace.
+type fileReader interface {
+	readFile(ctx context.Context, rel string) ([]byte, error)
+}
+
+// maxReadFile bounds ReadFile: a file larger than this is an error, not a truncated read.
+const maxReadFile = 4 << 20
+
+// ReadFile returns a file of the session's workspace. rel must be relative and stay inside the workspace. Only a
+// container session has a workspace of its own; a native session returns an error.
+func (s *Session) ReadFile(ctx context.Context, rel string) ([]byte, error) {
+	clean, err := workspacePath(rel)
+	if err != nil {
+		return nil, err
+	}
+	if s.isClosed() {
+		return nil, errSessionClosed
+	}
+	fr, ok := s.ex.(fileReader)
+	if !ok {
+		return nil, errors.New("reading a workspace file needs a container session, not a native one")
+	}
+	c := s.begin(ctx)
+	defer c.end()
+	return fr.readFile(c.ctx, clean)
+}
+
+// workspacePath cleans rel and refuses a path that is absolute, empty or leaves the workspace.
+func workspacePath(rel string) (string, error) {
+	if rel == "" || path.IsAbs(rel) {
+		return "", fmt.Errorf("workspace path %q must be relative", rel)
+	}
+	c := path.Clean(rel)
+	if c == "." || c == ".." || strings.HasPrefix(c, "../") {
+		return "", fmt.Errorf("workspace path %q must name a file inside the workspace", rel)
+	}
+	return c, nil
+}
+
+// removeTimeout bounds removing a poll's or a read's containers at once. That removal outlives a cancel, so a
+// `docker rm` that stalls would otherwise hold the attempt and its final status; Close removes what is left.
+var removeTimeout = 30 * time.Second
+
+// removeNow removes containers past a cancel of ctx, within removeTimeout.
+func (c *containerExec) removeNow(ctx context.Context, cs []string) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+	defer cancel()
+	_ = c.o.Docker.Remove(rctx, cs, nil)
+}
+
+// discard removes the containers job ran, as readFile does for its own. It outlives a cancel of ctx.
+func (c *containerExec) discard(ctx context.Context, job string) {
+	c.mu.Lock()
+	cs := c.byJob[job]
+	delete(c.byJob, job)
+	c.mu.Unlock()
+	if len(cs) > 0 {
+		c.removeNow(ctx, cs)
+	}
+}
+
+// readFile runs a short container on the workspace, like the outputs hash, that prints the file.
+func (c *containerExec) readFile(ctx context.Context, rel string) ([]byte, error) {
+	n := c.reads.Add(1)
+	out := &cappedBuffer{max: maxReadFile}
+	spec := docker.RunSpec{
+		// The underscore keeps the name apart from any job's containers: job names can't contain one.
+		Name: fmt.Sprintf("idem-%s-read_%d", c.o.RunID, n), Image: c.image, Workdir: "/work",
+		Script: `cat -- "$IDEM_PATH"`, Env: map[string]string{"IDEM_PATH": rel}, NetHolder: c.holder,
+		Mounts: []docker.Mount{{Source: c.volume, Target: "/work", Volume: true}}, Labels: c.labels,
+	}
+	c.track(spec.Name)
+	code, err := c.o.Docker.Run(ctx, spec, out)
+	// Removed at once: a target may read many times, and Close removes it anyway if this fails.
+	c.removeNow(ctx, []string{spec.Name})
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("reading %s: %w", rel, err)
+	case out.over:
+		return nil, fmt.Errorf("reading %s: larger than %d MiB", rel, maxReadFile>>20)
+	case code != 0:
+		msg := out.String()
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		return nil, fmt.Errorf("reading %s failed (exit %d): %s", rel, code, strings.TrimSpace(msg))
+	}
+	return out.Bytes(), nil
+}
+
+// cappedBuffer keeps the first max bytes and notes whether more came. It never fails a write, so the writer
+// on the other end is never left blocked. The buffer is a field, not embedded: an embedded bytes.Buffer's
+// ReadFrom would let io.Copy go around Write and the cap.
+type cappedBuffer struct {
+	buf  bytes.Buffer
+	max  int
+	over bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); len(p) > room {
+		b.over = true
+		if room > 0 {
+			b.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+func (b *cappedBuffer) Bytes() []byte  { return b.buf.Bytes() }
+func (b *cappedBuffer) String() string { return b.buf.String() }
+
+var _ fileReader = (*containerExec)(nil)

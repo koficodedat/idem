@@ -75,6 +75,22 @@ type Run struct {
 	Outcome  string `json:"outcome,omitempty"`
 	QueueMs  int64  `json:"queueMs,omitempty"`
 	HostBusy bool   `json:"hostBusy,omitempty"`
+	// Post-deploy fields (design §4.9 Records). Kind is "" for an ordinary run and KindPostDeploy for a target's
+	// attempt, which names its Target and lists the Steps that ran. Only ordinary runs count for attest.
+	Kind   string    `json:"kind,omitempty"`
+	Target string    `json:"target,omitempty"`
+	Steps  []StepRec `json:"steps,omitempty"`
+}
+
+// KindPostDeploy is the Kind of a post-deploy target's run record.
+const KindPostDeploy = "post-deploy"
+
+// StepRec is one step of a post-deploy attempt: its kind, a short name, how long it took and whether it passed.
+type StepRec struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	Ms   int64  `json:"ms"`
+	OK   bool   `json:"ok"`
 }
 
 // Store is the record directory, <git-common-dir>/idem.
@@ -212,14 +228,15 @@ func (s Store) Runs(sha string) ([]Run, error) {
 }
 
 // LatestFull is sha's most recent full container-mode run, or nil if there is none. Partial and native runs
-// don't count (§6.4). An unreadable record makes it an error: the latest run can't be determined.
+// don't count (§6.4), nor do post-deploy runs (§4.9). An unreadable record makes it an error: the latest run can't
+// be determined.
 func (s Store) LatestFull(sha string) (*Run, error) {
 	runs, err := s.Runs(sha)
 	if err != nil {
 		return nil, err
 	}
 	for i := len(runs) - 1; i >= 0; i-- {
-		if runs[i].Mode == ModeContainer && !runs[i].Partial {
+		if runs[i].Kind == "" && runs[i].Mode == ModeContainer && !runs[i].Partial {
 			return &runs[i], nil
 		}
 	}

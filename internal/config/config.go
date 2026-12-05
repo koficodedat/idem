@@ -36,6 +36,8 @@ type Config struct {
 	Limits       Limits
 	AttestWindow time.Duration
 	Retention    time.Duration
+	Targets      map[string]*Target // post-deploy targets (design §4.9)
+	TargetOrder  []string           // target names in file order
 }
 
 // Image pins the gate image (design §4.2, §8).
@@ -59,19 +61,20 @@ type Inputs struct {
 
 // Job is one job of the DAG.
 type Job struct {
-	Name      string
-	Needs     []string
-	Steps     []Step
-	Env       map[string]string
-	Network   bool
-	Live      bool
-	Cache     []string
-	Artifacts []string
-	Outputs   []string
-	Exclusive string
-	Timeout   time.Duration // 0: Limits.Job
-	Shm       string
-	Weight    *Weight // nil: the scheduler learns it from past runs (design §4.8.4)
+	Name       string
+	Needs      []string
+	Steps      []Step
+	Env        map[string]string
+	Network    bool
+	Live       bool
+	PostDeploy bool // runs only inside post-deploy targets (design §4.9)
+	Cache      []string
+	Artifacts  []string
+	Outputs    []string
+	Exclusive  string
+	Timeout    time.Duration // 0: Limits.Job
+	Shm        string
+	Weight     *Weight // nil: the scheduler learns it from past runs (design §4.8.4)
 }
 
 // Weight is what a job asks of the machine: cores and bytes of memory (design §4.8.4).
@@ -113,6 +116,7 @@ type raw struct {
 	Limits       rawLimits         `yaml:"limits"`
 	AttestWindow string            `yaml:"attest-window"`
 	Retention    string            `yaml:"retention"`
+	PostDeploy   yaml.Node         `yaml:"post-deploy"`
 }
 
 type rawImage struct {
@@ -141,20 +145,21 @@ type rawWeight struct {
 }
 
 type rawJob struct {
-	Needs     []string          `yaml:"needs"`
-	Steps     []rawStep         `yaml:"steps"`
-	Uses      string            `yaml:"uses"`
-	With      map[string]string `yaml:"with"`
-	Env       map[string]string `yaml:"env"`
-	Network   bool              `yaml:"network"`
-	Live      bool              `yaml:"live"`
-	Cache     []string          `yaml:"cache"`
-	Artifacts []string          `yaml:"artifacts"`
-	Outputs   []string          `yaml:"outputs"`
-	Exclusive string            `yaml:"exclusive"`
-	Timeout   string            `yaml:"timeout"`
-	Shm       string            `yaml:"shm"`
-	Weight    *rawWeight        `yaml:"weight"`
+	Needs      []string          `yaml:"needs"`
+	Steps      []rawStep         `yaml:"steps"`
+	Uses       string            `yaml:"uses"`
+	With       map[string]string `yaml:"with"`
+	Env        map[string]string `yaml:"env"`
+	Network    bool              `yaml:"network"`
+	Live       bool              `yaml:"live"`
+	PostDeploy bool              `yaml:"post-deploy"`
+	Cache      []string          `yaml:"cache"`
+	Artifacts  []string          `yaml:"artifacts"`
+	Outputs    []string          `yaml:"outputs"`
+	Exclusive  string            `yaml:"exclusive"`
+	Timeout    string            `yaml:"timeout"`
+	Shm        string            `yaml:"shm"`
+	Weight     *rawWeight        `yaml:"weight"`
 }
 
 type rawStep struct {
@@ -224,6 +229,9 @@ func Parse(data []byte) (*Config, error) {
 	if err := decodeJobs(&r.Jobs, c); err != nil {
 		return nil, err
 	}
+	if err := decodeTargets(&r.PostDeploy, c); err != nil {
+		return nil, err
+	}
 	if err := validate(c); err != nil {
 		return nil, err
 	}
@@ -247,7 +255,7 @@ func decodeJobs(node *yaml.Node, c *Config) error {
 			return fmt.Errorf("jobs.%s: defined twice", name)
 		}
 		j := &Job{
-			Name: name, Needs: rj.Needs, Env: rj.Env, Network: rj.Network, Live: rj.Live,
+			Name: name, Needs: rj.Needs, Env: rj.Env, Network: rj.Network, Live: rj.Live, PostDeploy: rj.PostDeploy,
 			Cache: rj.Cache, Artifacts: rj.Artifacts, Outputs: rj.Outputs, Exclusive: rj.Exclusive,
 			Shm: rj.Shm,
 		}
