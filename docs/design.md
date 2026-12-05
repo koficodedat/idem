@@ -458,7 +458,7 @@ today (D-18), and names no particular host, deploy tool or framework.
 
 ```yaml
 post-deploy:
-  preview:                      # the target's name; the status context is idem/preview
+  preview:                      # the target's name, at most 40 characters; the status context is idem/preview
     on: pull_request            # which ref it tests: pull_request = a PR head, push = the default branch's head
     url: https://pr-{pr}.example.dev
     env:
@@ -505,7 +505,7 @@ comes back. The GitHub token goes only to `api.github.com`.
 workspace; within one target a job runs **at most once**, so `e2e-hosted` needing `build` after a `jobs: [build]`
 step sees that step's `dist/` and does not rebuild. A job marked `post-deploy: true` (like `live: true`) is a
 *post-deploy job*: the ordinary run (pre-push, `idem run`) leaves it out, and no ordinary job may `need` it (a
-config error, as for live jobs in §3), nor may it be marked and left unnamed by every target. Unmarked jobs, such as
+config error, as for live jobs in §3), nor may it be marked and left unnamed by every target. A config needs at least one job that is not marked `post-deploy: true`; otherwise an ordinary run would plan nothing. Unmarked jobs, such as
 `install` and `build`, stay ordinary, so existing configs and pre-push are unchanged. The jobs a target runs get the
 target's `env` on top of the top-level `env` and under their own (narrower wins: top level, target, job, step);
 a target's `env` reaches only the target's jobs, never ordinary runs. A target's jobs set `network: true` when they reach the hosted site,
