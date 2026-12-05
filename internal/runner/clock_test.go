@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -203,4 +204,49 @@ func TestBeginAfterTheTimeIsUsedUpEndsTheRunAtOnce(t *testing.T) {
 	if rec.count() != 1 {
 		t.Errorf("ended %d times", rec.count())
 	}
+}
+
+// slowCancel is a run cancel that takes a while, so a Begin racing it can be caught returning before the run ended.
+type slowCancel struct {
+	entered chan struct{}
+	done    atomic.Bool
+}
+
+func (s *slowCancel) cancel(error) {
+	close(s.entered)
+	time.Sleep(100 * time.Millisecond)
+	s.done.Store(true)
+}
+
+// A Begin that finds the time used up returns only once the run has ended, also when another Begin or the timer
+// ended it a moment before: the job must see the run is over before its first step.
+func TestBeginReturnsOnlyOnceTheRunEnded(t *testing.T) {
+	t.Run("used up", func(t *testing.T) {
+		f := newFake()
+		sc := &slowCancel{entered: make(chan struct{})}
+		c := newWorkClock(time.Hour, f.now, sc.cancel)
+		end := c.Begin()
+		f.at(time.Hour)
+		end()
+		go c.Begin() // finds the time used up and ends the run
+		<-sc.entered
+		c.Begin()
+		if !sc.done.Load() {
+			t.Error("Begin returned before the run ended")
+		}
+	})
+	t.Run("timer", func(t *testing.T) {
+		sc := &slowCancel{entered: make(chan struct{})}
+		c := newWorkClock(time.Hour, newFake().now, sc.cancel)
+		c.Begin()
+		c.mu.Lock()
+		gen := c.gen
+		c.mu.Unlock()
+		go c.fire(gen) // the timer fires
+		<-sc.entered
+		c.Begin()
+		if !sc.done.Load() {
+			t.Error("Begin returned before the run ended")
+		}
+	})
 }

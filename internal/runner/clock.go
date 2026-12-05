@@ -46,20 +46,15 @@ func (c *workClock) Begin() (end func()) {
 	}
 	c.mu.Lock()
 	c.working++
-	usedUp := false
 	if c.working == 1 && !c.expired {
 		if c.used >= c.limit {
-			c.expired, usedUp = true, true
-			c.stopTimer()
+			c.expire()
 		} else {
 			c.since = c.now()
 			c.arm()
 		}
 	}
 	c.mu.Unlock()
-	if usedUp {
-		c.cancel(runDeadline{c.limit})
-	}
 	var once sync.Once
 	return func() { once.Do(c.end) }
 }
@@ -108,8 +103,15 @@ func (c *workClock) fire(gen int) {
 		c.mu.Unlock()
 		return
 	}
-	c.expired = true
 	c.timer = nil
+	c.expire()
 	c.mu.Unlock()
+}
+
+// expire ends the run. The caller holds mu, and keeps holding it until the run is cancelled: a Begin that finds the
+// clock expired then knows the run has ended, so its job never starts a step.
+func (c *workClock) expire() {
+	c.expired = true
+	c.stopTimer()
 	c.cancel(runDeadline{c.limit})
 }
