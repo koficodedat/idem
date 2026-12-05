@@ -390,8 +390,8 @@ func stepText(s config.Step) string {
 }
 
 func viewJob(r JobResult, logTail []string) ui.Job {
-	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Live: r.Live, Duration: r.Duration, Reason: r.Reason}
-	if !r.OK && !r.Skipped {
+	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Stopped: r.NotStarted || r.Cancelled, Live: r.Live, Duration: r.Duration, Reason: r.Reason}
+	if !r.OK && !r.Skipped && !j.Stopped {
 		j.LogTail, j.LogPath = logTail, r.LogPath
 	}
 	var keys []string

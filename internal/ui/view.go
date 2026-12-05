@@ -20,6 +20,7 @@ type Job struct {
 	Name     string
 	OK       bool
 	Skipped  bool
+	Stopped  bool // the run ended before the job finished, and not by its failure: not started, or cancelled
 	Live     bool
 	Duration time.Duration
 	Reason   string   // why it failed or was skipped
@@ -79,6 +80,8 @@ func mark(j Job) string {
 	switch {
 	case j.Skipped:
 		return "-"
+	case j.Stopped:
+		return "–"
 	case j.OK:
 		return "✓"
 	default:
@@ -87,7 +90,7 @@ func mark(j Job) string {
 }
 
 func failureBlock(j Job) []string {
-	if j.OK || j.Skipped {
+	if j.OK || j.Skipped || j.Stopped {
 		return nil
 	}
 	var out []string

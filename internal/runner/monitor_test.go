@@ -969,3 +969,15 @@ func TestFailedPollAttemptIsNotAFailedJob(t *testing.T) {
 		t.Errorf("err = %v: a failed poll attempt turned machine-busy into a failed run", err)
 	}
 }
+
+// The live view marks a job the run stopped as stopped, not failed, and gives it no log tail.
+func TestViewJobMarksStoppedJobs(t *testing.T) {
+	for _, r := range []JobResult{{Name: "a", NotStarted: true, Reason: "run stopped"}, {Name: "a", Cancelled: true, Reason: "run stopped"}} {
+		if j := viewJob(r, []string{"noise"}); !j.Stopped || j.LogTail != nil || j.LogPath != "" {
+			t.Errorf("%+v: %+v", r, j)
+		}
+	}
+	if j := viewJob(JobResult{Name: "a", Reason: "exit code 1", LogPath: "/x"}, []string{"boom"}); j.Stopped || len(j.LogTail) != 1 || j.LogPath != "/x" {
+		t.Errorf("a failed job: %+v", j)
+	}
+}
