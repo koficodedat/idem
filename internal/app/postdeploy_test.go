@@ -101,9 +101,10 @@ func newTargetHub(t *testing.T, sha string) *targetHub {
 			h.mu.Lock()
 			h.inflight--
 			h.posts = append(h.posts, body)
+			id := 100 + len(h.posts)
 			h.mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
 		case p == "/repos/o/r":
 			h.mu.Lock()
 			typ := h.ownerType
@@ -112,8 +113,18 @@ func newTargetHub(t *testing.T, sha string) *targetHub {
 		case p == "/repos/o/r/commits/"+sha+"/pulls":
 			_ = json.NewEncoder(w).Encode([]any{pull})
 		case p == "/repos/o/r/commits/"+sha+"/statuses":
-			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": 1, "context": "idem", "state": "success",
-				"created_at": time.Now().UTC().Format(time.RFC3339), "creator": map[string]any{"login": "o"}}})
+			// The posts, newest first, then the idem status the pull_request guard trusts.
+			at := time.Now().UTC().Format(time.RFC3339)
+			var list []any
+			h.mu.Lock()
+			for i := len(h.posts) - 1; i >= 0; i-- {
+				list = append(list, map[string]any{"id": 101 + i, "context": h.posts[i]["context"],
+					"state": h.posts[i]["state"], "created_at": at})
+			}
+			h.mu.Unlock()
+			list = append(list, map[string]any{"id": 1, "context": "idem", "state": "success",
+				"created_at": at, "creator": map[string]any{"login": "o"}})
+			_ = json.NewEncoder(w).Encode(list)
 		case p == "/repos/o/r/pulls/7":
 			_ = json.NewEncoder(w).Encode(pull)
 		default:
@@ -471,7 +482,8 @@ func TestPostDeployURLOverridePostsNothing(t *testing.T) {
 }
 
 // Two attempts on one sha overlap, but their posts never interleave: each post (both contexts) holds the sha's
-// post lock, and only the post, so neither attempt waits for the other to finish.
+// post lock, and only the post, so neither attempt waits for the other to finish. Both post pending before either
+// ends, so the older one is superseded: it posts no final status and exits 2, and the newer one's success stands.
 func TestPostDeployConcurrentPostsAreSerialized(t *testing.T) {
 	work, sha := targetRepo(t, targetConfig)
 	hub := newTargetHub(t, sha)
@@ -510,10 +522,18 @@ func TestPostDeployConcurrentPostsAreSerialized(t *testing.T) {
 			t.Error("the attempts never ran at once: the post lock is held across an attempt")
 		}
 	}
+	exits := map[int]int{}
 	for i, r := range results {
-		if r == nil || r.Outcome.Exit != 0 {
+		if r == nil {
+			t.Fatalf("attempt %d: no outcome", i)
+		}
+		exits[r.Outcome.Exit]++
+		if r.Outcome.Exit == 2 && !strings.Contains(r.Outcome.Reason, "superseded by a newer attempt") {
 			t.Errorf("attempt %d: %+v", i, r)
 		}
+	}
+	if exits[0] != 1 || exits[2] != 1 {
+		t.Errorf("exits %v, want one 0 and one 2", exits)
 	}
 	hub.mu.Lock()
 	most := hub.most
@@ -522,8 +542,8 @@ func TestPostDeployConcurrentPostsAreSerialized(t *testing.T) {
 		t.Errorf("%d status posts were in flight at once, want 1", most)
 	}
 	got := hub.sent()
-	if len(got) != 8 {
-		t.Fatalf("posts %v, want 8", got)
+	if len(got) != 6 || got[4] != "idem/production success" {
+		t.Fatalf("posts %v, want two pending pairs, then one success pair", got)
 	}
 	for i := 0; i < len(got); i += 2 { // each post is the pair, together
 		state := strings.Fields(got[i])[1]
@@ -660,17 +680,102 @@ func TestTargetGitFetchStopsWhenTheRemoteStalls(t *testing.T) {
 	}
 }
 
-// statusPosts records PostStatusURL calls.
+// statusPosts records PostStatusURL calls and serves them back from Statuses, newest first, as GitHub does.
 type statusPosts struct {
-	mu    sync.Mutex
-	posts []string // "<context> <state> <target url>"
+	mu       sync.Mutex
+	posts    []string // "<context> <state> <target url>"
+	statuses []github.Status
+	readErr  error // Statuses fails with this when set
 }
 
-func (p *statusPosts) PostStatusURL(_ context.Context, _, _, _, state, _, statusContext, targetURL string) error {
+func (p *statusPosts) PostStatusURL(_ context.Context, _, _, _, state, _, statusContext, targetURL string) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.posts = append(p.posts, statusContext+" "+state+" "+targetURL)
-	return nil
+	id := int64(100 + len(p.statuses))
+	// Every status in the same second, as two quick posts would be: the id orders them.
+	p.statuses = append([]github.Status{{ID: id, Context: statusContext, State: state,
+		CreatedAt: time.Unix(1_700_000_000, 0)}}, p.statuses...)
+	return id, nil
+}
+
+func (p *statusPosts) Statuses(context.Context, string, string, string) ([]github.Status, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.readErr != nil {
+		return nil, p.readErr
+	}
+	return slices.Clone(p.statuses), nil
+}
+
+func (p *statusPosts) sent() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.posts)
+}
+
+// Two attempts on one commit: the older one's final status, posted after the newer one's pending, is refused and
+// posts nothing under either context, so a stale result never becomes the newest. The newer one's posts.
+func TestTargetPostRefusesASupersededAttempt(t *testing.T) {
+	work, sha := targetRepo(t, targetConfig)
+	a, err := Open(work, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := postdeploySubject("o", "r", sha)
+	tg := &config.Target{Name: "preview", LegacyContext: "e2e-preview"}
+	for _, final := range []string{"success", "failure", "error"} {
+		t.Run(final, func(t *testing.T) {
+			p := &statusPosts{}
+			older := a.targetPost(context.Background(), p, s, tg, "https://x.dev")
+			newer := a.targetPost(context.Background(), p, s, tg, "https://x.dev")
+			if err := older("pending", "d"); err != nil {
+				t.Fatal(err)
+			}
+			if err := newer("pending", "d"); err != nil {
+				t.Fatal(err)
+			}
+			before := len(p.sent())
+			err := older(final, "d")
+			if !errors.Is(err, postdeploy.ErrSuperseded) {
+				t.Fatalf("older %s: err %v, want ErrSuperseded", final, err)
+			}
+			if got := p.sent()[before:]; len(got) != 0 {
+				t.Errorf("older %s posted %v", final, got)
+			}
+			if err := newer(final, "d"); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"idem/preview " + final + " https://x.dev", "e2e-preview " + final + " https://x.dev"}
+			if got := p.sent()[before:]; !slices.Equal(got, want) {
+				t.Errorf("newer %s posted %v, want %v", final, got, want)
+			}
+		})
+	}
+}
+
+// A final post that cannot read the commit's statuses, to check for a newer attempt, posts nothing: it fails
+// closed, and the error is not mistaken for a newer attempt.
+func TestTargetPostFailsClosedWhenStatusesCannotBeRead(t *testing.T) {
+	work, sha := targetRepo(t, targetConfig)
+	a, err := Open(work, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &statusPosts{}
+	post := a.targetPost(context.Background(), p, postdeploySubject("o", "r", sha),
+		&config.Target{Name: "preview", LegacyContext: "e2e-preview"}, "https://x.dev")
+	if err := post("pending", "d"); err != nil {
+		t.Fatal(err)
+	}
+	p.readErr = errors.New("502 bad gateway")
+	err = post("success", "d")
+	if err == nil || errors.Is(err, postdeploy.ErrSuperseded) || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("err %v, want the read error", err)
+	}
+	if want := []string{"idem/preview pending https://x.dev", "e2e-preview pending https://x.dev"}; !slices.Equal(p.sent(), want) {
+		t.Errorf("posts %v, want %v", p.sent(), want)
+	}
 }
 
 // Whatever the config says, a target posts only under idem/<name> and a valid legacy context: never under idem

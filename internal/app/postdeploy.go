@@ -224,36 +224,67 @@ func trustedLogins(ctx context.Context, gh *github.Client, owner, repo string) (
 	return logins, nil
 }
 
-// statusPoster posts a commit status that links to a URL. *github.Client satisfies it.
+// statusPoster posts a commit status that links to a URL, and reads a commit's statuses. *github.Client
+// satisfies it.
 type statusPoster interface {
-	PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) error
+	PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) (int64, error)
+	Statuses(ctx context.Context, owner, repo, sha string) ([]github.Status, error)
 }
 
 // targetPost posts the target's status, linking to targetURL, and the same under its legacy context when set.
 // Each post holds the sha's post lock for that post only, and outlives a cancelled ctx (bounded by postTimeout) so
 // Ctrl-C still posts the final error. It posts under no other context: a legacy context that the config check
 // would refuse (idem's own, say) makes every post fail.
+//
+// The returned func belongs to one attempt. It remembers the id of its pending on idem/<target>. Before a final
+// state it checks, under the lock, that this pending is still the newest status there; if a newer attempt has
+// posted pending since, it posts nothing under either context and returns postdeploy.ErrSuperseded. A failure to
+// read the statuses refuses the post too.
 func (a *App) targetPost(ctx context.Context, api statusPoster, s postdeploy.Subject, t *config.Target, targetURL string) func(state, desc string) error {
-	contexts := []string{status.TargetContext(t.Name)}
+	main := status.TargetContext(t.Name)
+	contexts := []string{main}
 	if t.LegacyContext != "" {
 		if err := config.CheckLegacyContext(t.LegacyContext); err != nil {
 			return func(string, string) error { return fmt.Errorf("legacy-context: %w", err) }
 		}
 		contexts = append(contexts, t.LegacyContext)
 	}
+	var pendingID int64
 	return func(state, desc string) error {
 		return a.Store.WithPostLock(s.Sha, func() error {
+			if state != "pending" {
+				if err := a.stillNewest(ctx, api, s, main, pendingID); err != nil {
+					return err
+				}
+			}
 			for _, sc := range contexts {
 				pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postTimeout)
-				err := api.PostStatusURL(pctx, s.Owner, s.Repo, s.Sha, state, desc, sc, targetURL)
+				id, err := api.PostStatusURL(pctx, s.Owner, s.Repo, s.Sha, state, desc, sc, targetURL)
 				cancel()
 				if err != nil {
 					return fmt.Errorf("%s: %w", sc, err)
+				}
+				if sc == main && state == "pending" {
+					pendingID = id
 				}
 			}
 			return nil
 		})
 	}
+}
+
+// stillNewest checks that the newest status on statusContext for the sha is this attempt's pending, pendingID.
+func (a *App) stillNewest(ctx context.Context, api statusPoster, s postdeploy.Subject, statusContext string, pendingID int64) error {
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postTimeout)
+	defer cancel()
+	list, err := api.Statuses(pctx, s.Owner, s.Repo, s.Sha)
+	if err != nil {
+		return fmt.Errorf("%s: could not read the statuses to check for a newer attempt: %w", statusContext, err)
+	}
+	if n := verify.NewestIn(list, statusContext); pendingID == 0 || n == nil || n.ID != pendingID {
+		return fmt.Errorf("%s: %w", statusContext, postdeploy.ErrSuperseded)
+	}
+	return nil
 }
 
 // openTargetSession opens a container session for a target, after checking Docker answers.

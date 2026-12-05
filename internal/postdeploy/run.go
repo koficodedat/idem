@@ -52,8 +52,8 @@ type Input struct {
 // Outcome is how an attempt ended (design §4.9 Outcome and exit codes).
 type Outcome struct {
 	Exit int // 0 success, 1 failure, 2 not tested, 3 machine busy
-	// State is the last status posted: success, failure or error, pending when the final post failed, "" when
-	// nothing was posted.
+	// State is the last status this attempt posted: success, failure or error, pending when the final post failed
+	// or was superseded, "" when nothing was posted.
 	State  string
 	Desc   string   // the final description, also under --url where it is not posted
 	Failed []string // failure only: the failed jobs, "run" for a run step
@@ -66,6 +66,10 @@ const (
 	workflowEvery = 10 * time.Second
 	pollEvery     = 5 * time.Second
 )
+
+// ErrSuperseded is what Post returns, wrapped, for a final status it refused because a newer attempt on the same
+// commit and target has posted pending since this one did. Nothing was posted.
+var ErrSuperseded = errors.New("superseded by a newer attempt on this commit")
 
 // verdict is how the steps ended, before the final post.
 type verdict struct {
@@ -223,7 +227,14 @@ func (a *attempt) finish(v verdict, took time.Duration) Outcome {
 		o.Reason = strings.Join(v.failed, ", ") + " failed"
 	}
 	if a.post {
-		if err := a.in.Post(v.state, o.Desc); err != nil {
+		err := a.in.Post(v.state, o.Desc)
+		switch {
+		case errors.Is(err, ErrSuperseded):
+			// The newer attempt's pending stands and its result will follow: this one claims nothing (design §4.9).
+			o.State = "pending"
+			o.Exit = 2
+			o.Reason = fmt.Sprintf("%s: this attempt's %s was not posted", ErrSuperseded, v.state)
+		case err != nil:
 			// The status stays pending, as when the pending post fails, and the attempt exits 2 whatever the
 			// steps gave (design §4.9): an unposted result is no answer, and a trigger must try again.
 			o.State = "pending"
@@ -235,7 +246,7 @@ func (a *attempt) finish(v verdict, took time.Duration) Outcome {
 				o.Reason = fmt.Sprintf("%s; the %s status could not be posted, so it stays pending: %s",
 					reasonOr(o.Reason), v.state, msg)
 			}
-		} else {
+		default:
 			o.State = v.state
 		}
 	}

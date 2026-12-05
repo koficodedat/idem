@@ -90,7 +90,7 @@ URL, still checks the guards and posts nothing.
 - **Legacy context:** a target's `legacy-context` may name any context except idem's own. Read it before you run
   someone else's pull request target; idem prints the contexts it will post at the start of the run.
 - **Exit codes:** 0 passed, 1 a job failed after the site was checked, 2 not tested (a guard, a wait, a match, a
-  timeout or a status that could not be posted), 3 the machine was busy.
+  timeout, a status that could not be posted, or a newer attempt on the same commit), 3 the machine was busy.
 
 Design §4.9.
 

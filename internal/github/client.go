@@ -187,19 +187,27 @@ func checkSha(sha string) error {
 
 // PostStatus creates a commit status.
 func (c *Client) PostStatus(ctx context.Context, owner, repo, sha, state, description, statusContext string) error {
-	return c.PostStatusURL(ctx, owner, repo, sha, state, description, statusContext, "")
+	_, err := c.PostStatusURL(ctx, owner, repo, sha, state, description, statusContext, "")
+	return err
 }
 
-// PostStatusURL creates a commit status that links to targetURL; an empty targetURL sends none.
-func (c *Client) PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) error {
+// PostStatusURL creates a commit status that links to targetURL; an empty targetURL sends none. It returns the
+// created status's id.
+func (c *Client) PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) (int64, error) {
 	if err := checkSha(sha); err != nil {
-		return err
+		return 0, err
 	}
 	body := map[string]string{"state": state, "description": description, "context": statusContext}
 	if targetURL != "" {
 		body["target_url"] = targetURL
 	}
-	return c.do(ctx, http.MethodPost, repoPath(owner, repo)+"/statuses/"+sha, body, nil)
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.do(ctx, http.MethodPost, repoPath(owner, repo)+"/statuses/"+sha, body, &created); err != nil {
+		return 0, err
+	}
+	return created.ID, nil
 }
 
 // Statuses lists every status on a commit, newest first, following pages (up to 1,000).

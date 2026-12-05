@@ -910,6 +910,36 @@ func TestRunFinalPostFailure(t *testing.T) {
 	}
 }
 
+// A final post refused because a newer attempt on the commit posted pending since posts nothing and exits 2,
+// whatever the steps gave (design §4.9): the newer attempt's result stands.
+func TestRunSupersededFinalPost(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(*rig)
+		state string
+	}{
+		{"success", func(*rig) {}, "success"},
+		{"failure", func(r *rig) { r.jobs.failing["e2e-hosted"] = true }, "failure"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(previewTarget())
+			c.setup(r)
+			r.log.fail[c.state] = fmt.Errorf("idem/preview: %w", ErrSuperseded)
+			o := Run(context.Background(), r.in)
+			if o.Exit != 2 || o.State != "pending" {
+				t.Fatalf("outcome %+v", o)
+			}
+			if !strings.Contains(o.Reason, "superseded by a newer attempt on this commit") ||
+				strings.Contains(o.Reason, "could not be posted") {
+				t.Errorf("reason %q", o.Reason)
+			}
+			if !slices.Equal(r.log.states(), []string{"pending"}) {
+				t.Errorf("posts %v", r.log.posts)
+			}
+		})
+	}
+}
+
 func TestRunWaitStepsNeverCallJobs(t *testing.T) {
 	tg := previewTarget()
 	tg.Steps = []config.TargetStep{

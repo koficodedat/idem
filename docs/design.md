@@ -548,7 +548,10 @@ of these:
 The *gate point* is the target's last `wait` or `match` step; a target always has one, as it has a `match`. What fails
 before it says nothing about the site, hence `error` and not `failure`: `error` claims nothing but that this
 attempt gave no answer. The target's `hint:` is printed on every non-zero exit. An idem killed outright leaves
-`pending`, which is the safe state: the next attempt supersedes it. A `--url` run exits 0 when every step passes
+`pending`, which is the safe state: the next attempt supersedes it. Before its final status, under the post
+lock, an attempt checks that the newest status on `idem/<target>` is still its own `pending`; if a newer attempt
+on the commit has posted `pending` since (or the statuses cannot be read), it posts nothing under either context
+and exits 2, so a stale result never lands over a newer attempt. A `--url` run exits 0 when every step passes
 (and 1 or 2 as above), though it posts nothing.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits (the rule

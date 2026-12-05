@@ -51,15 +51,19 @@ func TestPostStatusURLSendsTheTargetURLOnlyWhenSet(t *testing.T) {
 		json.NewDecoder(r.Body).Decode(&got)
 		bodies = append(bodies, got)
 		w.WriteHeader(201)
-		w.Write([]byte(`{}`))
+		w.Write([]byte(`{"id": 42, "state": "pending"}`))
 	})
-	if err := c.PostStatusURL(context.Background(), "o", "r", sha, "pending", "d", "idem/preview", "https://pr-7.example.dev"); err != nil {
+	id, err := c.PostStatusURL(context.Background(), "o", "r", sha, "pending", "d", "idem/preview", "https://pr-7.example.dev")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if id != 42 { // the created status's id, to tell this post from a later one
+		t.Errorf("id %d, want 42", id)
 	}
 	if err := c.PostStatus(context.Background(), "o", "r", sha, "success", "d", "idem"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.PostStatusURL(context.Background(), "o", "r", sha, "success", "d", "idem", ""); err != nil {
+	if _, err := c.PostStatusURL(context.Background(), "o", "r", sha, "success", "d", "idem", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(bodies) != 3 {
