@@ -497,10 +497,10 @@ deadline can fall only while a job is working. It stops the working jobs: a job 
 as before (4.8.9), not a cancelled job; a job still queued at that moment is recorded as **not started** and is
 never named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
 per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
-counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
-and, in `observe`, only for a post-deploy target, whose clock leaves lock waits out (§4.9); a holder that never lets
-go would otherwise hold the push forever (owner, 2026-12-05). The image pull stays outside the clock in every mode
-(§4.2).
+counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`,
+where a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05), and, in `observe`, only
+for a post-deploy target, whose clock leaves lock waits out (§4.9). The image pull stays outside the clock in every
+mode (§4.2).
 
 #### 4.8.6 Failure classes
 
@@ -705,7 +705,7 @@ attempt gave no answer. The target's `hint:` is printed on every non-zero exit. 
 lock, an attempt checks that the newest status on `idem/<target>` is still its own `pending`; if a newer attempt
 on the commit has posted `pending` since (or the statuses cannot be read), it posts nothing under either context
 and exits 2, so a stale result never lands over a newer attempt. A `--url` run exits 0 when every step passes
-(and 1 or 2 as above), though it posts nothing.
+(and 1, 2 or 3 as above), though it posts nothing.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits in every
 mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
