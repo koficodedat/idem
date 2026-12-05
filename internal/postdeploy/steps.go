@@ -287,32 +287,59 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 	case res.OK:
 		return nil
 	}
-	failed := failedJobs(res, names)
-	if i < a.gate {
-		v := notTested(clip(strings.Join(failed, ", "), maxFailedNames) + " failed")
+	// After the gate point only a job the step named, and that ran, says something about the site. One it pulled
+	// in through needs (an install or build), or one idem could not run, does not: error, like before the gate.
+	if i >= a.gate {
+		if tested := failedTests(res, names); len(tested) > 0 {
+			return &verdict{exit: 1, state: "failure", failed: tested}
+		}
+	}
+	if notRun := couldNotRun(res); len(notRun) > 0 {
+		v := notTested(clip(strings.Join(notRun, ", "), maxFailedNames) + " could not run")
+		v.detail = v.reason + ": " + firstReason(res)
 		return &v
 	}
-	// After the gate point only a job the step named says something about the site. One it pulled in through
-	// needs (an install or build) does not: error, like before the gate point.
-	if named := namedIn(failed, names); len(named) > 0 {
-		return &verdict{exit: 1, state: "failure", failed: named}
-	}
-	v := notTested(clip(strings.Join(failed, ", "), maxFailedNames) + " failed")
+	v := notTested(clip(strings.Join(failedJobs(res, names), ", "), maxFailedNames) + " failed")
 	return &v
 }
 
 // maxFailedNames bounds the job names in the reason of a job the step did not name.
 const maxFailedNames = 80
 
-// namedIn returns the jobs of failed that names lists, in failed's order.
-func namedIn(failed, names []string) []string {
+// failedTests names the jobs of names that ran and failed, in the result's order.
+func failedTests(res *runner.Result, names []string) []string {
 	var out []string
-	for _, f := range failed {
-		if slices.Contains(names, f) {
-			out = append(out, f)
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		if !j.OK && !j.Skipped && !j.NotTested && slices.Contains(names, j.Name) {
+			out = append(out, j.Name)
 		}
 	}
 	return out
+}
+
+// couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself.
+func couldNotRun(res *runner.Result) []string {
+	var out []string
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		switch {
+		case j.OK || j.Skipped:
+		case !j.NotTested:
+			return nil
+		default:
+			out = append(out, j.Name)
+		}
+	}
+	return out
+}
+
+// firstReason is why the first job idem could not run did not run.
+func firstReason(res *runner.Result) string {
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		if j.NotTested && !j.OK {
+			return reasonOr(j.Reason)
+		}
+	}
+	return reasonOr("")
 }
 
 // run runs a run step; it fails as "run".
@@ -325,6 +352,9 @@ func (a *attempt) run(ctx context.Context, i int, script string) *verdict {
 		return a.stopped(ctx, ctx.Err(), "run", "")
 	case r.OK:
 		return nil
+	case r.NotTested:
+		v := notTested(fmt.Sprintf("run step %d could not run: %s", i+1, reasonOr(r.Reason)))
+		return &v
 	}
 	reason := fmt.Sprintf("run step %d failed: %s", i+1, reasonOr(r.Reason))
 	if i < a.gate {

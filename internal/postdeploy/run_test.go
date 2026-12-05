@@ -427,6 +427,55 @@ func TestRunPulledInJobAfterGateIsError(t *testing.T) {
 	}
 }
 
+// A named job, or a run step, that idem could not run after the gate point (no log, Docker failing to start it)
+// says nothing about the site: error, not failure. A named job that did run and fail still makes a failure.
+func TestRunJobThatCouldNotRunIsNotTested(t *testing.T) {
+	notRun := runner.JobResult{Name: "e2e-hosted", Reason: "open e2e-hosted.log: permission denied", NotTested: true}
+	for _, c := range []struct {
+		name   string
+		setup  func(*rig)
+		exit   int
+		state  string
+		failed []string
+	}{
+		{"named job", func(r *rig) {
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				if !slices.Equal(names, []string{"e2e-hosted"}) {
+					return &runner.Result{OK: true}, nil
+				}
+				return &runner.Result{Jobs: []runner.JobResult{notRun}}, nil
+			}
+		}, 2, "error", nil},
+		{"named job beside one that failed", func(r *rig) {
+			r.in.Target.Steps[4].Jobs = []string{"e2e-hosted", "smoke"}
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				if !slices.Contains(names, "e2e-hosted") {
+					return &runner.Result{OK: true}, nil
+				}
+				return &runner.Result{Jobs: []runner.JobResult{notRun, {Name: "smoke", Reason: "exit 1"}}}, nil
+			}
+		}, 1, "failure", []string{"smoke"}},
+		{"run step", func(r *rig) {
+			r.in.Target.Steps = append(r.in.Target.Steps, config.TargetStep{Kind: config.KindRun, Run: "./smoke.sh"})
+			r.jobs.script = func(name string, _ int) runner.JobResult {
+				return runner.JobResult{Name: name, Reason: "docker run failed (exit 125)", NotTested: true}
+			}
+		}, 2, "error", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(previewTarget())
+			c.setup(r)
+			o := Run(context.Background(), r.in)
+			if o.Exit != c.exit || o.State != c.state || !slices.Equal(o.Failed, c.failed) {
+				t.Fatalf("outcome %+v", o)
+			}
+			if c.state == "error" && !strings.Contains(lastDesc(t, r.log).Reason, "could not run") {
+				t.Errorf("status reason %q", lastDesc(t, r.log).Reason)
+			}
+		})
+	}
+}
+
 // When the named job itself failed, the failure lists it alone, not what it pulled in.
 func TestRunFailureListsOnlyNamedJobs(t *testing.T) {
 	r := newRig(previewTarget())

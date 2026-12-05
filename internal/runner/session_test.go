@@ -452,3 +452,51 @@ func TestImmediateRemoveIsBounded(t *testing.T) {
 		})
 	}
 }
+
+// scriptedExec answers every step with code and stepErr, and every finish with finishErr.
+type scriptedExec struct {
+	code      int
+	stepErr   error
+	finishErr error
+}
+
+func (e *scriptedExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	return e.code, e.stepErr
+}
+
+func (e *scriptedExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, e.finishErr
+}
+
+// A job that failed because idem or Docker could not run it is marked NotTested; one whose command failed is not.
+func TestNotTestedMarksAJobThatCouldNotRun(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		ex        *scriptedExec
+		noLog     bool
+		notTested bool
+	}{
+		{"its command failed", &scriptedExec{code: 1}, false, false},
+		{"Docker failed", &scriptedExec{code: 125, stepErr: errors.New("docker run failed (exit 125)")}, false, true},
+		{"outputs not hashed", &scriptedExec{finishErr: errors.New("hashing outputs failed")}, false, true},
+		{"no log file", &scriptedExec{}, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := sessionOptions(t, sessionYAML)
+			s := fakeSession(t, o, c.ex)
+			if c.noLog {
+				if err := os.Chmod(o.LogDir, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(o.LogDir, 0o755)
+			}
+			res, err := s.RunJobs(context.Background(), []string{"build"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Jobs) != 1 || res.Jobs[0].OK || res.Jobs[0].NotTested != c.notTested {
+				t.Errorf("jobs %+v, want build failed with NotTested %v", res.Jobs, c.notTested)
+			}
+		})
+	}
+}

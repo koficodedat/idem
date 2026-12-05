@@ -117,6 +117,9 @@ type JobResult struct {
 	// past limits.queue (*load.BusyError), or a memory kill repeated (*load.ResourceError).
 	Resource bool
 	Fatal    error
+	// NotTested says idem could not run or follow the job's command: no log file, a lock or queue error, Docker
+	// failing to start a container, outputs it could not hash. Such a job failed without testing anything.
+	NotTested bool
 }
 
 // Result is a run's outcome.
@@ -178,7 +181,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 	r := JobResult{Name: job.Name, Live: job.Live, LogPath: filepath.Join(o.LogDir, job.Name+".log")}
 	logf, err := os.Create(r.LogPath)
 	if err != nil {
-		r.Reason = err.Error()
+		r.Reason, r.NotTested = err.Error(), true
 		o.View.Done(viewJob(r, nil))
 		return r
 	}
@@ -206,6 +209,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			} else {
 				r.Reason = "while waiting for the " + job.Exclusive + " lock: " + err.Error()
 			}
+			r.NotTested = true
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
@@ -233,6 +237,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			} else {
 				r.Reason = "run stopped: " + err.Error()
 			}
+			r.NotTested = true
 			r.Duration = time.Since(start)
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
@@ -245,7 +250,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			o.View.Started(job.Name)
 			started = true
 		}
-		r.OK, r.Reason, r.Resource, r.Outputs = false, "", false, nil
+		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested = false, "", false, nil, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
 		for i, step := range job.Steps {
@@ -259,8 +264,8 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
-			case err != nil:
-				r.Reason = err.Error()
+			case err != nil: // idem or Docker failed, not the command
+				r.Reason, r.NotTested = err.Error(), true
 			case code != 0:
 				r.Reason = fmt.Sprintf("exit code %d", code)
 			}
@@ -279,7 +284,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if outs, err := ex.finish(ctx, job, r.OK); err != nil {
 			fmt.Fprintf(logf, "[idem] after the job: %v\n", err)
 			if r.OK {
-				r.OK, r.Reason = false, err.Error()
+				r.OK, r.Reason, r.NotTested = false, err.Error(), true
 			}
 		} else {
 			r.Outputs = outs

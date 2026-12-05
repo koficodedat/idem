@@ -256,7 +256,7 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 // an earlier script gets a suffix ("-2"), so each has its own log and containers; the result carries it.
 func (s *Session) RunScript(ctx context.Context, name, script string) JobResult {
 	if s.isClosed() {
-		return JobResult{Name: name, Reason: errSessionClosed.Error()}
+		return JobResult{Name: name, Reason: errSessionClosed.Error(), NotTested: true}
 	}
 	job := &config.Job{Name: s.scriptName(name), Network: true, Steps: []config.Step{{Run: script}}}
 	c := s.begin(ctx)
@@ -280,7 +280,7 @@ type discarder interface {
 // attempt that ends the step to ShowScript.
 func (s *Session) RunScriptPoll(ctx context.Context, name, script string) JobResult {
 	if s.isClosed() {
-		return JobResult{Name: name, Reason: errSessionClosed.Error()}
+		return JobResult{Name: name, Reason: errSessionClosed.Error(), NotTested: true}
 	}
 	s.mu.Lock()
 	used, ok := s.polls[name]
