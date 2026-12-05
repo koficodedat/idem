@@ -337,3 +337,64 @@ func TestSignalBoundariesAreExact(t *testing.T) {
 		t.Errorf("over 1.25x: %q", j.Signals)
 	}
 }
+
+// A machine-busy line, and a job the run stopped before it started or cancelled, are not runs of the job: they are
+// left out of the run count and of the run-based rates. One load-affected run that overlapped another job is 1 run,
+// 100% load-affected and 100% overlap.
+func TestRunsAndRatesCountOnlyRunsOfTheJob(t *testing.T) {
+	ls := []metrics.Line{
+		job("gamma", "e2e", 30, func(l *metrics.Line) { l.Outcome = "load-affected"; l.Leases = 1 }),
+		job("gamma", "e2e", 0, func(l *metrics.Line) { l.NotStarted = true; l.Outcome = "load-affected" }),
+		job("gamma", "e2e", 0, func(l *metrics.Line) { l.Cancelled = true; l.Leases = 0 }),
+		job("gamma", "e2e", 0, func(l *metrics.Line) { l.Outcome = "machine-busy"; l.QueueMs = 900_000 }),
+	}
+	j := e2eOf(t, ls)
+	if j.Runs != 1 || j.LoadAffectedRate != 1 || j.OverlapRate != 1 || j.WouldDelayRate != 0 {
+		t.Errorf("%+v", j)
+	}
+	if j.QueueP90S != 900 { // queue waits still count every line: a refusal waited too
+		t.Errorf("queue p90 %v", j.QueueP90S)
+	}
+	// No run at all: no rate, and the JSON still encodes.
+	only := e2eOf(t, ls[1:])
+	if only.Runs != 0 || only.LoadAffectedRate != 0 || only.OverlapRate != 0 {
+		t.Errorf("%+v", only)
+	}
+	if _, err := json.Marshal(Build(ls[1:], t0.Add(-time.Hour), t0)); err != nil {
+		t.Error(err)
+	}
+}
+
+// Design §4.8.10: reduced-grant runs that time out point to a floor too low, even when their durations stay under
+// 2 x the unthrottled p50. The report counts them.
+func TestReducedRunTimeoutsSignalTheFloor(t *testing.T) {
+	ls := grantLines(10, 50, 10) // 50 s against 30 s: between 1.25x and 2x, nothing to tune by duration
+	if j := e2eOf(t, ls); len(j.Signals) != 0 {
+		t.Fatalf("fixture: %q", j.Signals)
+	}
+	ls[0].TimedOut = true
+	j := e2eOf(t, ls)
+	if !hasSignal(j, signalFloorLow) || len(j.Signals) != 1 || j.ReducedTimeouts != 1 {
+		t.Errorf("%+v", j)
+	}
+	// Under 1.25x a timeout still says the floor, never that the ask is larger than needed.
+	ls = grantLines(10, 36, 10)
+	ls[0].TimedOut = true
+	if j := e2eOf(t, ls); !hasSignal(j, signalFloorLow) || len(j.Signals) != 1 {
+		t.Errorf("signals %q", j.Signals)
+	}
+	// An unthrottled run that timed out says nothing about the floor.
+	ls = grantLines(10, 50, 10)
+	ls[len(ls)-1].TimedOut = true
+	if j := e2eOf(t, ls); len(j.Signals) != 0 || j.ReducedTimeouts != 0 {
+		t.Errorf("%+v", j)
+	}
+}
+
+// Design §4.8.9: the learned-ask rows are counted per job whether or not any run had a reduced grant.
+func TestTextShowsAskRowsWithoutReducedRuns(t *testing.T) {
+	txt := Build(grantLines(0, 0, 3), t0.Add(-time.Hour), t0).Text()
+	if !strings.Contains(txt, "gamma e2e: ask rows 3/0/0") {
+		t.Errorf("no ask rows in:\n%s", txt)
+	}
+}

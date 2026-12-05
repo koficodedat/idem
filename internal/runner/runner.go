@@ -310,7 +310,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
 		}
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
-		stopped := false
+		stopped, timedOut := false, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
 		for i, step := range job.Steps {
@@ -319,10 +319,11 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			var oom *oomError
 			switch {
 			case jctx.Err() != nil && ctx.Err() == nil:
-				r.Reason = fmt.Sprintf("timed out after %s", timeout)
+				r.Reason, timedOut = fmt.Sprintf("timed out after %s", timeout), true
 			case ctx.Err() != nil:
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
 				r.Cancelled, stopped = o.stoppedBy(ctx)
+				timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline)
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case err != nil: // idem or Docker failed, not the command
@@ -362,7 +363,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		} else {
 			r.Outputs = outs
 		}
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped})
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut})
 		endWork()
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break

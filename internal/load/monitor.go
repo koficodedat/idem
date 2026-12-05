@@ -445,6 +445,8 @@ type JobEnd struct {
 	// NotStarted and Cancelled mark a job the run stopped (design §4.8.5). The line carries the mark and the job
 	// does not turn the run load-affected.
 	NotStarted, Cancelled bool
+	// TimedOut: the job's timeout or the run deadline stopped it while it worked (design §4.8.10).
+	TimedOut bool
 }
 
 // Done releases the lease and writes the job's metrics line. Safe on a nil Slot.
@@ -484,7 +486,7 @@ func (s *Slot) Done(e JobEnd) {
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
 	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
 	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
-	l.NotStarted, l.Cancelled = e.NotStarted, e.Cancelled
+	l.NotStarted, l.Cancelled, l.TimedOut = e.NotStarted, e.Cancelled, e.TimedOut
 	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
 	s.m.mu.Lock()
 	if s.m.reduced == nil {

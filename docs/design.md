@@ -547,17 +547,18 @@ There is no telemetry and no central hub: nothing leaves the machine but the com
 machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in observe and enforce (off writes nothing),
 one line per job per run, kept 90 days with a size cap. **Proposed.** A line holds: time, repo name, sha, job, mode,
 queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
-of samples above 90% of the grant (4.8.4), host load (1 minute) at start and end, other load, pool
+of samples above 90% of the grant (4.8.4), whether the job timed out (its timeout or the run deadline), host load (1 minute) at start and end, other load, pool
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
 failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
 class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
 and the grant `enforce` would have applied, and the names of tests that failed in load-affected runs. No source,
 logs or paths.
 
-`idem report [--since 7d] [--json]` prints per repo and job: p50 and p90 duration, queue wait, peak CPU and memory,
+`idem report [--since 7d] [--json]` prints per repo and job (a job's runs leave out its machine-busy, not-started and
+cancelled lines, which still count for its queue wait): p50 and p90 duration, queue wait, peak CPU and memory,
 overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate (and how often other load alone
 left less than the floor, `ceiling × capacity − other < floor`, as in 4.8.5), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
-runs had a reduced grant, their median grant against ask, their p50 duration against the p50 of the job's
+runs had a reduced grant and how many of those timed out, their median grant against ask, their p50 duration against the p50 of the job's
 unthrottled runs (no CPU limit, or not throttled), and how many runs fell in each row of the learned-ask table
 (4.8.4). `idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the
 leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's floor.

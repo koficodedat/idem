@@ -51,6 +51,9 @@ type Line struct {
 	// worked (design §4.8.5). Neither is a run of the job: the report leaves them out of its figures.
 	NotStarted bool `json:"notStarted,omitempty"`
 	Cancelled  bool `json:"cancelled,omitempty"`
+	// TimedOut: the job's timeout or the run deadline stopped it while it worked. The report needs it for reduced-grant
+	// runs (design §4.8.10).
+	TimedOut bool `json:"timedOut,omitempty"`
 
 	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)

@@ -1057,3 +1057,47 @@ func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 		})
 	}
 }
+
+// Design §4.8.10: the report needs to know which runs timed out. A job stopped by its own timeout or by the run
+// deadline carries the mark on its metrics line; one that failed by itself does not.
+func TestTimedOutJobLineIsMarked(t *testing.T) {
+	cases := []struct {
+		name  string
+		yaml  string
+		end   error // ends the run during the step; nil: it goes on
+		block bool
+		want  bool
+	}{
+		{name: "job timeout", yaml: "{a: {timeout: 50ms, steps: [{run: x}]}}", block: true, want: true},
+		{name: "run deadline", yaml: "{a: {steps: [{run: x}]}}", end: runDeadline{time.Minute}, block: true, want: true},
+		{name: "exit code", yaml: "{a: {steps: [{run: x}]}}"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+			mon, _ := enforceMon(t, take, 5*time.Second)
+			cfg, err := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: " + c.yaml + "\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			if c.end != nil {
+				time.AfterFunc(50*time.Millisecond, func() { cancel(c.end) })
+			}
+			o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+				View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+			ex := &blockExec{block: map[string]bool{"a": c.block}, fail: map[string]int{"a": 1}}
+			if r := runJob(ctx, o, ex, cfg.Jobs["a"]); r.OK {
+				t.Fatalf("fixture: %+v passed", r)
+			}
+			mon.Finish(load.RunEnd{})
+			ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+			for _, l := range ls {
+				if l.Kind == metrics.KindJob && l.TimedOut != c.want {
+					t.Errorf("line timed out %v, want %v", l.TimedOut, c.want)
+				}
+			}
+		})
+	}
+}
