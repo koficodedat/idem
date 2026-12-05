@@ -302,6 +302,13 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 		v.detail = v.reason + ": " + firstReason(res)
 		return &v
 	}
+	// Only jobs that never started (the run ended while they waited): say so, never name them as failed.
+	all := slices.Concat(res.Jobs, res.Live)
+	if names, why := didNotStart(res); len(names) > 0 && !slices.ContainsFunc(all, failed) {
+		v := notTested(clip(strings.Join(names, ", "), maxFailedNames) + " did not start")
+		v.detail = v.reason + ": " + why
+		return &v
+	}
 	v := notTested(clip(strings.Join(failedJobs(res, names), ", "), maxFailedNames) + " failed")
 	return &v
 }
@@ -350,6 +357,19 @@ func firstReason(res *runner.Result) string {
 		}
 	}
 	return reasonOr("")
+}
+
+// didNotStart names the jobs that never started, and why the first did not.
+func didNotStart(res *runner.Result) (names []string, why string) {
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		if j.NotStarted {
+			if len(names) == 0 {
+				why = reasonOr(j.Reason)
+			}
+			names = append(names, j.Name)
+		}
+	}
+	return names, why
 }
 
 // run runs a run step; it fails as "run".
