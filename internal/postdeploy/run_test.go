@@ -801,7 +801,8 @@ func TestRunPendingPostFailureAborts(t *testing.T) {
 	}
 }
 
-// A final post that fails leaves idem/<target> pending: a passing attempt must not exit 0, so a trigger retries.
+// A final post that fails leaves idem/<target> pending, and the attempt exits 2 whatever its steps gave (design
+// §4.9), so a trigger retries. The reason keeps the steps' result.
 func TestRunFinalPostFailure(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -812,13 +813,13 @@ func TestRunFinalPostFailure(t *testing.T) {
 	}{
 		{"success post", func(*rig) {}, "success", 2,
 			[]string{"all steps passed", "success status could not be posted", "502"}},
-		{"failure post", func(r *rig) { r.jobs.failing["e2e-hosted"] = true }, "failure", 1,
-			[]string{"e2e-hosted failed", "502"}},
+		{"failure post", func(r *rig) { r.jobs.failing["e2e-hosted"] = true }, "failure", 2,
+			[]string{"e2e-hosted failed", "failure status could not be posted", "502"}},
 		{"error post", func(r *rig) { r.jobs.failing["build"] = true }, "error", 2,
 			[]string{"build failed", "502"}},
 		{"busy error post", func(r *rig) {
 			r.jobs.result = func([]string) (*runner.Result, error) { return nil, &load.BusyError{} }
-		}, "error", 3, []string{"machine busy", "502"}},
+		}, "error", 2, []string{"machine busy", "error status could not be posted", "502"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

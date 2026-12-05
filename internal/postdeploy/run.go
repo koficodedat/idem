@@ -224,12 +224,12 @@ func (a *attempt) finish(v verdict, took time.Duration) Outcome {
 	}
 	if a.post {
 		if err := a.in.Post(v.state, o.Desc); err != nil {
-			// The status stays pending, as when the pending post fails: a pass that could not be posted is not
-			// an exit 0, or a trigger would not try again.
+			// The status stays pending, as when the pending post fails, and the attempt exits 2 whatever the
+			// steps gave (design §4.9): an unposted result is no answer, and a trigger must try again.
 			o.State = "pending"
+			o.Exit = 2
 			msg := clip(err.Error(), maxPostError)
 			if v.exit == 0 {
-				o.Exit = 2
 				o.Reason = "all steps passed but the success status could not be posted, so it stays pending: " + msg
 			} else {
 				o.Reason = fmt.Sprintf("%s; the %s status could not be posted, so it stays pending: %s",
