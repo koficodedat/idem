@@ -447,6 +447,7 @@ func TestPostDeployPullRequestLegacyContextNeedsTheDefaultBranch(t *testing.T) {
 	declares := func(legacy string) string {
 		return strings.Replace(targetConfig, "legacy-context: e2e-preview", legacy, 1)
 	}
+	asPush := strings.NewReplacer("on: pull_request", "on: push", "https://pr-{pr}.example.dev", "https://example.dev", "NUM: \"{pr}\"", "NUM: x").Replace(targetConfig)
 	both := []string{"idem/preview pending", "e2e-preview pending", "idem/preview success", "e2e-preview success"}
 	mainOnly := []string{"idem/preview pending", "idem/preview success"}
 	ignored := "legacy-context e2e-preview is not declared for target preview on origin/main"
@@ -459,6 +460,7 @@ func TestPostDeployPullRequestLegacyContextNeedsTheDefaultBranch(t *testing.T) {
 		{"none", declares(""), mainOnly, ignored},
 		{"different", declares("legacy-context: e2e-other"), mainOnly, ignored},
 		{"other case", declares("legacy-context: E2E-Preview"), []string{"idem/preview pending", "E2E-Preview pending", "idem/preview success", "E2E-Preview success"}, "will post idem/preview and E2E-Preview"},
+		{"other trigger", asPush, mainOnly, ignored},
 		{"unparsable", "version: [\n", mainOnly, ignored},
 		{"missing", "", mainOnly, ignored},
 	} {
