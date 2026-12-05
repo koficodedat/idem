@@ -224,3 +224,7 @@ func readLine(br *bufio.Reader, max int) ([]byte, error) {
 		return bytes.TrimRight(line, "\r\n"), err
 	}
 }
+
+// BeforeP90 reports whether the line is from an idem older than the CPU p90: it recorded no p90, mean or grant, so
+// its peak is the best figure it has for how much CPU the job used.
+func (l Line) BeforeP90() bool { return l.CPUP90 == 0 && l.CPUMean == 0 && l.GrantCPU == 0 }

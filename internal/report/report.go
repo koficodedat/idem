@@ -200,7 +200,7 @@ func aggregate(name string, ls []metrics.Line) Job {
 // throttled, so a reduced run that was not throttled is in both sets, as the design words it.
 func grant(j *Job, l metrics.Line, red, unt, ratio *[]float64) {
 	p90 := l.CPUP90
-	if p90 == 0 {
+	if l.BeforeP90() {
 		p90 = l.PeakCPU // a line from before the p90 was recorded
 	}
 	row := sched.ClassifyRun(sched.RunCPU{P90: p90, Grant: l.GrantCPU, OverShare: l.CPUOverShare})

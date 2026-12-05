@@ -316,6 +316,31 @@ func TestOldLineCountsAsUncappedPeak(t *testing.T) {
 	}
 }
 
+// A cancelled run was cut short and a not-started line never ran: neither feeds the learned ask, as the report
+// leaves them out of its figures.
+func TestLearnedAskLeavesOutCancelledAndNotStartedLines(t *testing.T) {
+	m := newMon(t, nil, nil)
+	for i := 0; i < 5; i++ {
+		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 3, PeakMem: gib,
+			At: t0.Add(-time.Duration(i+1) * time.Minute)}, t0)
+	}
+	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 9, PeakMem: 8 * gib, Cancelled: true, At: t0}, t0)
+	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 9, PeakMem: 8 * gib, NotStarted: true, At: t0}, t0)
+	w, _ := m.weightFor(job("e2e"))
+	if w.CPU != 3 || w.Mem > 2*gib {
+		t.Errorf("learned ask %+v, want 3 cores and the 1 GiB of the finished runs", w)
+	}
+}
+
+// A line with a p90 of 0 but some CPU (a mean) is a new line, not an old one: its peak is not its p90.
+func TestNewLineWithZeroP90IsNotReadAsOld(t *testing.T) {
+	m := newMon(t, nil, nil)
+	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 6, CPUMean: 0.05, PeakMem: gib, At: t0}, t0)
+	if w, _ := m.weightFor(job("e2e")); w.CPU >= 6 {
+		t.Errorf("learned cpu ask %v: the one burst sample (peak 6) became the p90", w.CPU)
+	}
+}
+
 func TestMostlyThrottledAskIsHeldAtThePoolCeiling(t *testing.T) {
 	m := newMon(t, nil, nil)
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 8, PeakMem: gib,

@@ -294,7 +294,7 @@ func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 	var runs []sched.RunCPU
 	var mems []int64
 	for _, l := range lines {
-		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && (l.PeakCPU > 0 || l.PeakMem > 0) {
+		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && !l.Cancelled && !l.NotStarted && (l.PeakCPU > 0 || l.PeakMem > 0) {
 			runs = append(runs, m.runCPU(l))
 			mems = append(mems, l.PeakMem)
 		}
@@ -312,7 +312,7 @@ func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 // runCPU reads one metrics line as a run's CPU. A line from an idem older than grants has no p90 and no grant: it
 // is an uncapped run with its peak as the p90.
 func (m *Monitor) runCPU(l metrics.Line) sched.RunCPU {
-	if l.CPUP90 == 0 && l.GrantCPU == 0 {
+	if l.BeforeP90() {
 		return sched.RunCPU{P90: l.PeakCPU}
 	}
 	r := sched.RunCPU{P90: l.CPUP90, Grant: l.GrantCPU, OverShare: l.CPUOverShare}

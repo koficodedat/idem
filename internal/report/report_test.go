@@ -225,6 +225,15 @@ func TestAskRowsCountEachRowOfTheLearnedAskTable(t *testing.T) {
 	}
 }
 
+// A new line with a p90 of 0 and some CPU (a mean) keeps its p90; only a line from before the p90 falls back to the
+// peak.
+func TestZeroP90OfANewLineIsNotReplacedByThePeak(t *testing.T) {
+	ls := []metrics.Line{enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.PeakCPU, l.CPUMean, l.CPUP90 = 9, 0.05, 0 })}
+	if j := e2eOf(t, ls); j.AskRows.Uncapped != 1 || j.AskRows.Throttled+j.AskRows.Mostly != 0 {
+		t.Errorf("%+v", j.AskRows)
+	}
+}
+
 func TestMachineBusyRateAndOtherBelowFloor(t *testing.T) {
 	busy := func(below bool) metrics.Line {
 		return enforceJob(0, 0, 9, func(l *metrics.Line) { l.Outcome = "machine-busy"; l.QueueMs = 900000; l.OtherBelowFloor = below })
