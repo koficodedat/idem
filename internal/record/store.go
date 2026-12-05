@@ -37,8 +37,8 @@ type JobRec struct {
 	GrantCPU float64 `json:"grantCpu,omitempty"`
 	OtherCPU float64 `json:"otherCpu,omitempty"`
 	QueueMs  int64   `json:"queueMs,omitempty"`
-	// NotStarted: the run ended before the job started (design §4.8.5). Cancelled: the run ended while it worked.
-	// Neither is a failure of the job.
+	// NotStarted: the run ended before the job started (design §4.8.5). Cancelled: a queue limit after a failure
+	// ended the run while it worked. Neither is a failure of the job.
 	NotStarted bool `json:"notStarted,omitempty"`
 	Cancelled  bool `json:"cancelled,omitempty"`
 }
@@ -74,7 +74,8 @@ type Run struct {
 	Jobs    []JobRec  `json:"jobs"`
 	Live    []JobRec  `json:"live"`
 	Failed  []string  `json:"failed,omitempty"`
-	// Jobs the run's end stopped: never started, or cancelled while working (design §4.8.5). Never in Failed.
+	// Jobs that never started, and jobs a queue limit after a failure cancelled while working (design §4.8.5).
+	// Never in Failed.
 	NotStarted []string `json:"notStarted,omitempty"`
 	Cancelled  []string `json:"cancelled,omitempty"`
 	// The key of the pass this run produced or reused (container runs): attestation needs this exact pass.

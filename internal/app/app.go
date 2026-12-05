@@ -204,8 +204,8 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
-	// Failed names only jobs that finished and failed: a job the run's end stopped is listed as not started or
-	// cancelled, and never as failed (design §4.8.5, §7.1).
+	// Failed never names a job that did not start, or one a queue limit after a failure cancelled: those are listed
+	// as not started or cancelled (design §4.8.5, §7.1). A job working at the run deadline is failed.
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
 		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder), NotStarted: notStarted, Cancelled: res.Cancelled(c.JobOrder)}
 	if o.Native {
@@ -283,7 +283,7 @@ func jobRec(j runner.JobResult) record.JobRec {
 	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled}
 }
 
-// Stopped says which jobs the run's end stopped, for the last line: "not started: b; cancelled: c", or "".
+// Stopped names the jobs that are neither passed nor failed, for the last line: "not started: b; cancelled: c", or "".
 func Stopped(res *runner.Result, order []string) string {
 	var parts []string
 	if ns := res.NotStarted(order); len(ns) > 0 {

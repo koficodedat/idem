@@ -128,14 +128,14 @@ type JobResult struct {
 	// failing to start a container, outputs it could not hash. Such a job failed without testing anything.
 	NotTested bool
 	// NotStarted: the run ended while the job waited for a lock or the machine, or before its first step (design
-	// §4.8.5). It implies NotTested. Cancelled: the run ended (limits.run, or the queue limit for another job) while
-	// the job worked. Neither is a failure of the job: Failed leaves both out. Enforce and observe only; off is as
-	// before.
+	// §4.8.5). It implies NotTested. Cancelled: another job's queue limit ended the run, after a job had failed,
+	// while this one worked. Neither is a failure of the job: Failed leaves both out. A job working when limits.run
+	// ends the run is a failure (a timeout), as before. Enforce and observe only; off is as before.
 	NotStarted bool
 	Cancelled  bool
 }
 
-// failed reports whether the job finished and failed: not passed, not skipped, and not stopped by the run's end.
+// failed reports whether the job failed: not passed, not skipped, not started, and not cancelled.
 func (j JobResult) failed() bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
 
 // Result is a run's outcome.
@@ -152,7 +152,8 @@ type Result struct {
 	Index    string
 }
 
-// Failed lists the jobs that finished and failed, in config order: not skipped, not stopped by the run's end.
+// Failed lists the failed jobs in config order: not skipped, not started and not cancelled. A job working when the run
+// deadline fell is failed.
 func (r *Result) Failed(order []string) []string {
 	return r.pick(order, JobResult.failed)
 }
@@ -162,7 +163,7 @@ func (r *Result) NotStarted(order []string) []string {
 	return r.pick(order, func(j JobResult) bool { return j.NotStarted })
 }
 
-// Cancelled lists the jobs the run's end stopped while they worked, in config order.
+// Cancelled lists the jobs a queue limit after a failure stopped while they worked, in config order.
 func (r *Result) Cancelled(order []string) []string {
 	return r.pick(order, func(j JobResult) bool { return j.Cancelled })
 }
@@ -309,9 +310,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				r.Reason = fmt.Sprintf("timed out after %s", timeout)
 			case ctx.Err() != nil:
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
-				// The run ended while the job worked: limits.run, or another job's queue limit. That is not the job's
-				// own failure (owner ruling 2026-12-05). A cancel by the caller (Ctrl-C) is a failure, as before.
-				r.Cancelled = o.Monitor.Enabled() && runEnded(context.Cause(ctx))
+				// Another job's queue limit ended the run after a job had failed: this job is cancelled, not failed
+				// (design §4.8.5). The run deadline is a real timeout of the working job, and a failure as before.
+				r.Cancelled = o.Monitor.Enabled() && errors.Is(context.Cause(ctx), ErrQueueAfterFailure)
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case err != nil: // idem or Docker failed, not the command
@@ -454,12 +455,6 @@ func (o Options) endCause(ctx context.Context) error {
 		}
 	}
 	return context.Canceled
-}
-
-// runEnded reports whether cause is the run itself ending: limits.run, or a job's queue limit or repeated memory
-// kill. A plain cancel (the caller's Ctrl-C, a target's own timeout) is not.
-func runEnded(cause error) bool {
-	return errors.Is(cause, ErrRunDeadline) || errors.Is(cause, ErrQueueAfterFailure) || load.IsRefusal(cause)
 }
 
 // queueAfterFailure is the cause of a run whose queue limit ran out after a job had failed. It does not unwrap to

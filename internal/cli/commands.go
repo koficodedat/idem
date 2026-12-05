@@ -88,7 +88,7 @@ func newRun() *cobra.Command {
 			ok := res.OK && runErr == nil
 			verdict := fmt.Sprintf("idem: %s in %s", map[bool]string{true: "passed", false: "FAILED"}[ok], res.Duration.Round(1e8))
 			if s := app.Stopped(res, out.Config.JobOrder); s != "" {
-				verdict += "; " + s // the jobs the run's end stopped: never named as failed (design §4.8.5)
+				verdict += "; " + s // not started or cancelled: never named as failed (design §4.8.5)
 			}
 			if native {
 				verdict += " (native: no pass record, no status)"

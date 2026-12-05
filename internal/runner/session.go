@@ -43,8 +43,8 @@ type Session struct {
 // `docker run` on the removed volume, which Docker would recreate without labels, and nothing would remove either.
 var errSessionClosed = errors.New("session closed")
 
-// failures counts the jobs of the session that finished and failed. A job the run's end stopped (not started, or
-// cancelled) never counts: only a real failure turns a queue limit into a failed run (design §4.8.5).
+// failures counts the jobs of the session that failed. A job that never started, or was cancelled, never counts:
+// only a real failure turns a queue limit into a failed run (design §4.8.5).
 func (s *Session) failures() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

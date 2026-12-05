@@ -570,8 +570,8 @@ func jobNamed(res *Result, name string) JobResult {
 	return JobResult{}
 }
 
-// Design §4.8.5: the deadline cancels the working job and the queued one never started. Neither is named in
-// failed: (owner ruling 2026-12-05: a job stopped because the run ended is cancelled, not failed).
+// Design §4.8.5: the deadline stops the working job, a failure (a real timeout) named in failed:. The queued one
+// never started and is not named.
 func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
@@ -586,12 +586,15 @@ func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
 		t.Fatalf("err = %v, ok = %v", err, res.OK)
 	}
 	order := o.Config.JobOrder
-	cancelled, notStarted := res.Cancelled(order), res.NotStarted(order)
-	if len(cancelled) != 1 || len(notStarted) != 1 || cancelled[0] == notStarted[0] {
-		t.Fatalf("cancelled %v, not started %v: want one of each", cancelled, notStarted)
+	failed, notStarted := res.Failed(order), res.NotStarted(order)
+	if len(failed) != 1 || len(notStarted) != 1 || failed[0] == notStarted[0] {
+		t.Fatalf("failed %v, not started %v: want one of each", failed, notStarted)
 	}
-	if f := res.Failed(order); len(f) != 0 {
-		t.Errorf("failed %v: neither job finished and failed", f)
+	if c := res.Cancelled(order); len(c) != 0 {
+		t.Errorf("cancelled %v: the deadline fails the working job, it does not cancel it", c)
+	}
+	if w := jobNamed(res, failed[0]); !strings.Contains(w.Reason, "run exceeded 300ms") {
+		t.Errorf("working job %+v: want the timeout as its cause", w)
 	}
 	q := jobNamed(res, notStarted[0])
 	if !q.NotTested || q.OK || ex.ran(q.Name) != 0 {
@@ -599,40 +602,81 @@ func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
 	}
 }
 
+// roleExec gives each job a role by the order in which its first step starts: the first fails after start runs,
+// the second works until the run stops it, any later one passes.
+type roleExec struct {
+	start func()
+	mu    sync.Mutex
+	order []string
+}
+
+func (f *roleExec) step(ctx context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	f.mu.Lock()
+	f.order = append(f.order, job.Name)
+	n := len(f.order)
+	f.mu.Unlock()
+	switch n {
+	case 1:
+		f.start()
+		return 1, nil
+	case 2:
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
+	}
+	return 0, nil
+}
+
+func (f *roleExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
 // Design §4.8.5: a job already failed when the queue limit ends a wait. The run is an ordinary failed run (exit 1),
-// not machine-busy, and the queued job is not started, not failed.
+// not machine-busy. The queued job is not started and the job still working is cancelled: neither is failed.
 func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
-	mon, _ := enforceMon(t, take, 300*time.Millisecond)
+	take := func(context.Context) (sched.Sample, error) { return roomFor(3), nil }
+	// Long enough for two admissions that race for the admit lock; the third job's own wait then runs it out.
+	mon, _ := enforceMon(t, take, 2*time.Second)
 	defer mon.Finish(load.RunEnd{})
-	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n")
-	o.Monitor, o.Parallel = mon, 1
-	ex := &funcExec{steps: map[string]func() int{
-		"a": func() int {
-			// Another repo takes the whole machine while a runs, and keeps it.
-			h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
-			if err != nil {
-				t.Error(err)
-			} else {
-				t.Cleanup(h.Release)
-			}
-			return 1
-		},
+	// Two jobs start (two at a time); the third waits for one of them, then for the machine.
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n  c: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &roleExec{start: func() {
+		// Another repo takes the room the first job leaves, and keeps it.
+		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2})
+		if err != nil {
+			t.Error(err)
+		} else {
+			t.Cleanup(h.Release)
+		}
 	}}
 	s := fakeSession(t, o, ex)
 	res, err := s.RunJobs(context.Background(), nil)
 	if !errors.Is(err, ErrQueueAfterFailure) || load.IsRefusal(err) {
 		t.Fatalf("err = %v (refusal %v), want an ordinary failure", err, load.IsRefusal(err))
 	}
-	if !strings.HasPrefix(err.Error(), "1 job(s) failed; b never started: machine busy") {
+	ex.mu.Lock()
+	started := append([]string(nil), ex.order...)
+	ex.mu.Unlock()
+	if len(started) != 2 {
+		t.Fatalf("started %v, want two jobs", started)
+	}
+	queued := "abc"
+	for _, n := range started {
+		queued = strings.ReplaceAll(queued, n, "")
+	}
+	if !strings.HasPrefix(err.Error(), "1 job(s) failed; "+queued+" never started: machine busy") {
 		t.Errorf("message %q", err.Error())
 	}
 	order := o.Config.JobOrder
-	if f, ns := res.Failed(order), res.NotStarted(order); !reflect.DeepEqual(f, []string{"a"}) || !reflect.DeepEqual(ns, []string{"b"}) {
-		t.Errorf("failed %v, not started %v", f, ns)
+	if f, ns, c := res.Failed(order), res.NotStarted(order), res.Cancelled(order); !reflect.DeepEqual(f, started[:1]) ||
+		!reflect.DeepEqual(ns, []string{queued}) || !reflect.DeepEqual(c, started[1:]) {
+		t.Errorf("failed %v, not started %v, cancelled %v (started %v)", f, ns, c, started)
 	}
-	if b := jobNamed(res, "b"); !b.NotTested || b.Fatal != nil {
-		t.Errorf("b %+v: not started, and no fatal refusal", b)
+	if q := jobNamed(res, queued); !q.NotTested || q.Fatal != nil {
+		t.Errorf("%+v: not started, and no fatal refusal", q)
 	}
 }
 
@@ -655,8 +699,10 @@ func TestBusyWhileAnotherJobStillWorksIsMachineBusy(t *testing.T) {
 		t.Errorf("the working job was not stopped: the run took %s", took)
 	}
 	order := o.Config.JobOrder
-	if c, ns := res.Cancelled(order), res.NotStarted(order); len(c) != 1 || len(ns) != 1 || len(res.Failed(order)) != 0 {
-		t.Errorf("cancelled %v, not started %v, failed %v", c, ns, res.Failed(order))
+	// Nothing is recorded for a refused run; the stopped job is not "cancelled", which is only for the queue limit
+	// after a failure.
+	if f, ns := res.Failed(order), res.NotStarted(order); len(f) != 1 || len(ns) != 1 || len(res.Cancelled(order)) != 0 {
+		t.Errorf("failed %v, not started %v, cancelled %v", f, ns, res.Cancelled(order))
 	}
 }
 
@@ -687,9 +733,9 @@ func TestJobsAfterTheRunEndedNeverStart(t *testing.T) {
 			order := o.Config.JobOrder
 			// c normally passes before the deadline; on a slow machine its admission may outlast it (then it is not
 			// started too). b, in the next phase, never starts either way.
-			ns, c := res.NotStarted(order), res.Cancelled(order)
-			if !slices.Contains(ns, "b") || !reflect.DeepEqual(c, []string{"a"}) || len(res.Failed(order)) != 0 {
-				t.Errorf("not started %v, cancelled %v, failed %v", ns, c, res.Failed(order))
+			ns, f := res.NotStarted(order), res.Failed(order)
+			if !slices.Contains(ns, "b") || !reflect.DeepEqual(f, []string{"a"}) || len(res.Cancelled(order)) != 0 {
+				t.Errorf("not started %v, failed %v, cancelled %v", ns, f, res.Cancelled(order))
 			}
 			if ex.ran("b") != 0 {
 				t.Errorf("b's step ran after the run ended")

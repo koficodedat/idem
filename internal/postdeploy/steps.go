@@ -320,8 +320,8 @@ func failedTests(res *runner.Result, names []string) []string {
 	return out
 }
 
-// failed reports whether j finished and failed: a job the run's end stopped (never started, or cancelled while it
-// worked) did not.
+// failed reports whether j failed: a job that never started, or that a queue limit after a failure cancelled while it
+// worked, did not.
 func failed(j runner.JobResult) bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
 
 // couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself.
