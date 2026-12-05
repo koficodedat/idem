@@ -519,3 +519,54 @@ func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
 		}
 	}
 }
+
+// Design §4.8.3, §4.8.6: a guessed weight's container stays uncapped, so a grant below its ask limited nothing. Its
+// failure is a plain gate failure, and it never started "with less than it asked for".
+func TestUncappedGuessIsNotAReducedGrant(t *testing.T) {
+	m := enforcing(t, func(context.Context) (sched.Sample, error) {
+		s := idle()
+		s.VMCap.CPU = 1 // ceiling 0.85: the 1-core guess is granted 0.85
+		return s, nil
+	})
+	guess := &config.Job{Name: "lint"}
+	slot, err := m.Enter(context.Background(), guess, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	a, _ := m.Admission("lint")
+	if !a.Guessed || a.Limited || a.Grant.CPU >= a.Ask.CPU {
+		t.Fatalf("fixture: %+v", a)
+	}
+	if a.Reduced() {
+		t.Errorf("%+v: an uncapped container is not reduced", a)
+	}
+	slot.Done(JobEnd{OK: false})
+	if got := m.Finish(RunEnd{OK: false, Total: 1}); got != sched.OutcomeGate {
+		t.Errorf("run outcome %q, want gate", got)
+	}
+}
+
+// Design §4.8.6: a reduced-grant attempt killed for memory is retried; when the retry passes, the job is no reduced
+// failure. Another job's plain failure then leaves the run a gate failure, not load-affected.
+func TestRecoveredReducedAttemptIsNotAReducedFailure(t *testing.T) {
+	m := enforcing(t, hostLoad(3.2)) // ceiling 10.2 cores: e2e asks 9 and gets 7.0
+	for _, end := range []JobEnd{{OK: false, Resource: true}, {OK: true}} {
+		slot, err := m.Enter(context.Background(), e2e, false, nil)
+		if err != nil || slot == nil {
+			t.Fatal(slot, err)
+		}
+		if a, _ := m.Admission("e2e"); !a.Reduced() {
+			t.Fatalf("fixture: %+v is not reduced", a)
+		}
+		slot.Done(end)
+	}
+	unit := &config.Job{Name: "unit", Weight: &config.Weight{CPU: 1, Mem: gib}}
+	slot, err := m.Enter(context.Background(), unit, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	slot.Done(JobEnd{OK: false})
+	if got := m.Finish(RunEnd{OK: false, Total: 2}); got != sched.OutcomeGate {
+		t.Errorf("run outcome %q, want gate", got)
+	}
+}

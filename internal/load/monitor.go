@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -50,7 +52,9 @@ type Monitor struct {
 	boost    map[string]float64    // memory multipliers after a memory kill
 	admitted map[string]Admitted   // finished jobs' admissions
 	busy     bool                  // the host was over the ceiling at some sample during this run
-	reduced  bool                  // a job that ran with a reduced grant failed
+	// reduced says, per job, whether its last attempt ran with a reduced grant and failed. A later attempt replaces
+	// an earlier one's: a memory-kill retry that passes leaves no reduced failure.
+	reduced  map[string]bool
 	last     sched.Sample
 	haveLast bool
 	pollCtx  context.Context
@@ -90,8 +94,9 @@ type Admitted struct {
 	Limited bool
 }
 
-// Reduced reports whether the job started with less CPU than it asked for.
-func (a Admitted) Reduced() bool { return a.Grant.CPU < a.Ask.CPU-1e-9 }
+// Reduced reports whether the job started with less CPU than it asked for: its container ran under a CPU limit
+// below the ask. A grant below the ask limits nothing when the container stays uncapped (a guessed weight).
+func (a Admitted) Reduced() bool { return a.Limited && a.Grant.CPU < a.Ask.CPU-1e-9 }
 
 // Admission is what job was admitted for, also after it is done, for the run's records. False when it never had a
 // slot. Safe on a nil Monitor.
@@ -481,11 +486,12 @@ func (s *Slot) Done(e JobEnd) {
 	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
 	l.NotStarted, l.Cancelled = e.NotStarted, e.Cancelled
 	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
-	if reduced && !e.OK {
-		s.m.mu.Lock()
-		s.m.reduced = true
-		s.m.mu.Unlock()
+	s.m.mu.Lock()
+	if s.m.reduced == nil {
+		s.m.reduced = map[string]bool{}
 	}
+	s.m.reduced[s.job] = reduced && !e.OK
+	s.m.mu.Unlock()
 	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }
@@ -540,7 +546,7 @@ func (m *Monitor) Finish(e RunEnd) string {
 	}
 	m.Stop()
 	m.mu.Lock()
-	busy, reduced := m.busy, m.reduced
+	busy, reduced := m.busy, slices.Contains(slices.Collect(maps.Values(m.reduced)), true)
 	m.mu.Unlock()
 	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
