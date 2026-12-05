@@ -165,9 +165,12 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 
 	in := postdeploy.Input{Target: t, Name: t.Name, Subject: subject, Tree: tree, Version: a.Version, API: gh,
 		Hosted: postdeploy.NewHosted(), Jobs: sess, Clock: clock, Guards: gin, Override: override, Out: a.Out}
-	if override {
+	if a.hosted != nil {
+		in.Hosted = a.hosted
+	} else if override {
 		in.Hosted = postdeploy.NewHostedInsecure()
-	} else {
+	}
+	if !override {
 		in.Post = a.targetPost(ctx, gh, subject, t, url)
 	}
 	out := &PostDeployOutcome{Outcome: postdeploy.Run(ctx, in)}

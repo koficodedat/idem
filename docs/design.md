@@ -485,7 +485,7 @@ post-deploy:
 `idem post-deploy <target>` runs one target on HEAD. `idem post-deploy` alone lists the targets. `--url <url>`
 replaces `url`, still applies the guards, runs everything and posts nothing, for trying a target against a copy that isn't the PR's.
 
-**Steps** run in the order written; none run in parallel (a later release may overlap a wait with a build).
+**Steps** run in the order written; none run in parallel (a later release may overlap a wait with a build). The first step that fails ends the attempt: later steps do not run.
 
 | Step | Runs | What it does |
 |---|---|---|
@@ -508,7 +508,7 @@ step sees that step's `dist/` and does not rebuild. A job marked `post-deploy: t
 config error, as for live jobs in §3), nor may it be marked and left unnamed by every target. Unmarked jobs, such as
 `install` and `build`, stay ordinary, so existing configs and pre-push are unchanged. The jobs a target runs get the
 target's `env` on top of the top-level `env` and under their own (narrower wins: top level, target, job, step);
-a target's `env` never reaches ordinary runs. A target's jobs set `network: true` when they reach the hosted site,
+a target's `env` reaches only the target's jobs, never ordinary runs. A target's jobs set `network: true` when they reach the hosted site,
 and `exclusive:` when they need a lock (`e2e`). With the scheduler on (§4.8), each `jobs` step is admitted like a
 run; **`wait` steps hold no lease**, so waiting for a deploy never blocks a push.
 
@@ -524,7 +524,7 @@ config error.
 
 | `on:` | Required |
 |---|---|
-| `pull_request` | the working tree is clean; HEAD equals the PR head (found with `gh`, on the current branch); the branch contains `origin/main`, because a preview is built from the merge ref and agrees with this commit's build only then; and the `idem` status on HEAD is `success`, posted by a login verify trusts (§7.3). |
+| `pull_request` | the working tree is clean; HEAD equals the PR head (found through the GitHub API, `commits/{sha}/pulls`: the PR must be open, have HEAD as its head and target the default branch of `origin`'s repo, and more than one such PR is refused); the branch contains `origin/main`, because a preview is built from the merge ref and agrees with this commit's build only then; and the `idem` status on HEAD is `success`, posted by a login verify trusts (§7.3). |
 | `push` | the working tree is clean; HEAD is the default branch and equals `origin/<default>` after a fetch. |
 
 After the last step and before posting, idem re-reads the ref (the PR head, or `origin/<default>` after a fetch). If it
@@ -555,7 +555,7 @@ attempt gave no answer. The target's `hint:` is printed on every non-zero exit. 
 `limits.run` follows in §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
 `limits.run` does not apply to a target.
 
-**Status.** Context `idem/<target>`, with the target's URL as `target_url`. Description, same grammar as §7.1:
+**Status.** Context `idem/<target>`, with the target's URL, expanded, as `target_url`. Description, same grammar as §7.1:
 
 ```
 success: idem/1 tree=<40 hex> post-deploy=<target> v=0.1.0 93s
@@ -564,10 +564,10 @@ error:   idem/1 tree=<40 hex> post-deploy=<target> not tested: <reason>
 pending: idem/1 tree=<40 hex> post-deploy=<target> running
 ```
 
-Posted only by a container run (D-19), with the same token as §7.1. Verify (§7.3) reads only the context `idem`
+Posted only by a container run (D-19), with the same token as §7.1. If the final status cannot be posted, the status stays `pending` and the command exits 2, even when every step passed, so a trigger tries again. Verify (§7.3) reads only the context `idem`
 and ignores these. Whether a repo requires `idem/production` in its ruleset is the repo's choice and not part of
 this release. An optional `legacy-context: <name>` on a target makes idem post the same status under that old
-name too, for the one release a repo needs to move its ruleset; it is then removed.
+name too, for the one release a repo needs to move its ruleset; it is then removed. The name must not be `idem` or start with `idem/` (any case), may use only letters, digits and `._/-`, is at most 100 characters, and no two targets may share one.
 
 **Records.** A run record (§6.4) with `kind: post-deploy`, the target, the steps with their times, and the logs
 under `logs/<sha>/<run>/`; "the latest full run" of §6.1 and §6.4 considers ordinary runs only. A target **never writes a pass record, is never reused and never satisfies `attest`**:

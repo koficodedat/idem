@@ -52,6 +52,8 @@ type App struct {
 	// repoGit is what a post-deploy target reads HEAD and runs its guards with; nil means this repository. Tests
 	// replace it.
 	repoGit postdeploy.Git
+	// hosted fetches the hosted site for a post-deploy target; nil means the real fetcher. Tests replace it.
+	hosted postdeploy.Hosted
 }
 
 // Open finds the repository at dir and sets up the shared state.

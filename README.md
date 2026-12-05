@@ -53,6 +53,44 @@ idem report --since 7d  # per repo and job: durations, peaks, overlap, how often
 A job can declare its size with `weight: {cpu: 4, mem: 4g}` in `.idem.yml`; `idem lock <name> --cpu 4 --mem 4g -- cmd`
 does the same for a host command. Design §4.8.
 
+## Post-deploy targets
+
+Some checks only mean something against a deployed copy. A target in `.idem.yml` waits for a deploy, checks that the
+hosted site is this commit's, runs jobs against it and posts a status `idem/<target>`:
+
+```yaml
+post-deploy:
+  preview:
+    on: pull_request
+    url: https://pr-{pr}.example.dev
+    env: {E2E_BASE_URL: "{url}"}
+    steps:
+      - wait: {workflow: ci.yml}
+      - jobs: [build]
+      - match: {entry: {file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)'}}
+      - jobs: [e2e-hosted]       # a job marked `post-deploy: true`
+  production:
+    on: push
+    url: https://example.dev
+    env: {E2E_BASE_URL: "{url}"}
+    steps:
+      - wait: {workflow: deploy.yml}
+      - jobs: [build]
+      - match: {entry: {file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)'}}
+      - jobs: [e2e-hosted]
+```
+
+`idem post-deploy` lists the targets. `idem post-deploy preview` runs one on HEAD. `--url <url>` replaces the target's
+URL, still checks the guards and posts nothing.
+
+- **Guards:** the working tree is clean. A `pull_request` target needs HEAD to be the head of one open PR into the
+  default branch, the branch to contain `origin/<default>`, and a trusted `idem` success on HEAD. A `push` target needs
+  HEAD to be `origin/<default>`.
+- **Exit codes:** 0 passed, 1 a job failed after the site was checked, 2 not tested (a guard, a wait, a match, a
+  timeout or a status that could not be posted), 3 the machine was busy.
+
+Design §4.9.
+
 ## Docs
 
 - [Design](docs/design.md): how it works and why, including what the trust model does and doesn't give.
