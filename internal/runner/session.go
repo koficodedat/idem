@@ -33,6 +33,7 @@ type Session struct {
 
 	mu      sync.Mutex
 	state   map[string]*JobResult // every job decided in this session
+	failing map[string]bool       // jobs whose steps failed, before their result is stored
 	scripts map[string]bool       // names RunScript has used
 	polls   map[string]string     // RunScriptPoll: the name asked for → the name used
 	closed  bool                  // set by Close: no later call reaches the executor
@@ -54,7 +55,19 @@ func (s *Session) failures() int {
 			n++
 		}
 	}
+	for name := range s.failing {
+		if s.state[name] == nil {
+			n++
+		}
+	}
 	return n
+}
+
+// markFailing counts job as failed from now, before runJob has finished with it and stored its result.
+func (s *Session) markFailing(job string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failing[job] = true
 }
 
 func (s *Session) isClosed() bool {
@@ -78,12 +91,12 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 			return nil, &PreconditionError{err}
 		}
 	}
-	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
+	s := &Session{state: map[string]*JobResult{}, failing: map[string]bool{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
 	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
 	o.abort = s.cancelRun
 	o.ended = func() bool { return s.runCtx.Err() != nil }
 	o.cause = func() error { return context.Cause(s.runCtx) }
-	o.failures = s.failures
+	o.failures, o.failing = s.failures, s.markFailing
 	s.clock = runClock(o, s.cancelRun)
 	if o.Monitor.Enforcing() {
 		o.work = s.clock.Begin // each job's working time, from its first step to the release of its lease

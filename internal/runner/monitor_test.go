@@ -782,3 +782,87 @@ func TestJobAdmittedAfterTheTimeIsUsedUpIsNotStarted(t *testing.T) {
 		t.Errorf("cause %v", context.Cause(ctx))
 	}
 }
+
+// failingFinishExec fails the first job whose step runs, and holds that job's finish (copying artifacts, say) until
+// the run ends; any other job passes.
+type failingFinishExec struct {
+	mu    sync.Mutex
+	first string
+}
+
+func (f *failingFinishExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.first == "" {
+		f.first = job.Name
+	}
+	if f.first == job.Name {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (f *failingFinishExec) finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error) {
+	if !ok {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return nil, nil
+}
+
+// Design §4.8.5: a job that failed counts from the moment its steps fail, not from when idem has finished with it.
+// The other job's queue limit runs out while the failed job still holds its lease (copying its artifacts): that is
+// a failed run, not machine-busy, so the failure is recorded and posted.
+func TestFailureStillFinishingCountsForTheQueueLimit(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 500*time.Millisecond)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &failingFinishExec{}
+	s := fakeSession(t, o, ex)
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrQueueAfterFailure) || load.IsRefusal(err) {
+		t.Fatalf("err = %v (refusal %v): the failure was dropped as machine-busy", err, load.IsRefusal(err))
+	}
+	ex.mu.Lock()
+	first := ex.first
+	ex.mu.Unlock()
+	other := map[string]string{"a": "b", "b": "a"}[first]
+	order := o.Config.JobOrder
+	if f, ns := res.Failed(order), res.NotStarted(order); !reflect.DeepEqual(f, []string{first}) || !reflect.DeepEqual(ns, []string{other}) {
+		t.Errorf("failed %v, not started %v", f, ns)
+	}
+}
+
+// oomThenEndExec is killed for memory once, and the run ends while idem finishes with that attempt: the retry is
+// still waiting for the machine when the run ends.
+type oomThenEndExec struct{ end context.CancelCauseFunc }
+
+func (f *oomThenEndExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	return 137, &oomError{limit: 1 << 30}
+}
+
+func (f *oomThenEndExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	f.end(errors.New("the run ended"))
+	return nil, nil
+}
+
+// A memory-kill retry that the run's end keeps from starting is not a job that never started: it ran once and was
+// killed, and says so.
+func TestMemoryRetryCutShortIsNotNotStarted(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 5*time.Second)
+	defer mon.Finish(load.RunEnd{})
+	cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+		View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+	r := runJob(ctx, o, &oomThenEndExec{end: cancel}, cfg.Jobs["a"])
+	if r.NotStarted || r.OK || !r.Resource || !strings.Contains(r.Reason, "out of memory") {
+		t.Errorf("%+v: want the first attempt's memory kill, not a job that never started", r)
+	}
+}

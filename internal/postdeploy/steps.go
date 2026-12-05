@@ -329,7 +329,7 @@ func couldNotRun(res *runner.Result) []string {
 	var out []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
 		switch {
-		case j.OK || j.Skipped:
+		case j.OK || j.Skipped || j.Cancelled: // cancelled by a queue limit after a failure: no failure of its own
 		case !j.NotTested:
 			return nil
 		default:

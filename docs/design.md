@@ -493,9 +493,9 @@ start of its first step's container (a native job's first step process) to the r
 which every unfinished job of the run is queued, for the machine or for an exclusive lock, is not counted: the
 clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
 while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. Now the run
-deadline can fall only while a job is working. It stops the working jobs, which are cancelled at the deadline (a
-failure, as before, 4.8.9); a job still queued at that moment is recorded as **not started** and is never named
-in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
+deadline can fall only while a job is working. It stops the working jobs: a job stopped at the deadline is a failure,
+as before (4.8.9), not a cancelled job; a job still queued at that moment is recorded as **not started** and is
+never named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
 per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
 counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
 only, and a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05). The image pull

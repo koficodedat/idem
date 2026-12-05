@@ -825,6 +825,28 @@ func TestRunQueueLimitAfterAFailedJobIsAFailure(t *testing.T) {
 	}
 }
 
+// A job that a queue limit after a failure cancelled is no failure of its own: when the only failure is one idem
+// could not run, the step is still "could not run", with that job's reason.
+func TestRunCancelledJobKeepsCouldNotRun(t *testing.T) {
+	tg := productionTarget()
+	tg.Steps[3].Jobs = []string{"e2e-hosted", "smoke"}
+	r := newRig(tg)
+	r.jobs.result = func(names []string) (*runner.Result, error) {
+		if !slices.Contains(names, "smoke") {
+			return &runner.Result{OK: true, Jobs: []runner.JobResult{{Name: names[0], OK: true}}}, nil
+		}
+		return &runner.Result{Jobs: []runner.JobResult{
+			{Name: "e2e-hosted", Reason: "docker run failed (exit 125)", NotTested: true},
+			{Name: "smoke", Reason: "run stopped: queue limit", Cancelled: true},
+		}}, fmt.Errorf("1 job(s) failed; other never started: %w", runner.ErrQueueAfterFailure)
+	}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 2 || o.State != "error" || !strings.Contains(lastDesc(t, r.log).Reason, "e2e-hosted could not run") ||
+		!strings.Contains(o.Reason, "docker run failed (exit 125)") {
+		t.Fatalf("outcome %+v, status reason %q", o, lastDesc(t, r.log).Reason)
+	}
+}
+
 func TestRunScriptRefusal(t *testing.T) {
 	tg := productionTarget()
 	tg.Steps[3] = config.TargetStep{Kind: config.KindRun, Run: "./e2e.sh"}

@@ -100,6 +100,9 @@ type Options struct {
 	ended    func() bool
 	cause    func() error // why the run ended, once ended reports true
 	failures func() int
+	// failing tells the session a job has failed as soon as its steps decide it, before idem has finished with the
+	// job (artifacts, outputs, its lease): a queue limit that runs out meanwhile must already count it.
+	failing func(job string)
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -266,13 +269,21 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		resume()
 		if err != nil {
 			var busy *load.BusyError
-			if errors.As(err, &busy) {
+			switch {
+			case attempt > 0:
+				// A memory-kill retry the run's end kept from starting: the job ran once and was killed, and its
+				// reason says so. It is not a job that never started.
+				if errors.As(err, &busy) {
+					o.refuse(&r, busy)
+					r.NotStarted = false
+				}
+			case errors.As(err, &busy):
 				o.refuse(&r, busy)
-			} else {
+				r.NotTested = true
+			default:
 				// Enter fails only when the run ended while the job waited for the machine.
-				r.Reason, r.NotStarted = "run stopped: "+context.Cause(ctx).Error(), true
+				r.Reason, r.NotStarted, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), true, true
 			}
-			r.NotTested = true
 			r.Duration = time.Since(start)
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
@@ -327,6 +338,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		cancel()
 		if r.Reason == "" {
 			r.OK = true
+		} else if ctx.Err() == nil && o.failing != nil && !(r.Resource && o.Monitor.Enforcing()) {
+			// A failure, final (a memory kill in enforce is retried or refused): it counts from now (design §4.8.5).
+			o.failing(job.Name)
 		}
 		r.Duration = time.Since(start)
 		if r.Reason != "" {
