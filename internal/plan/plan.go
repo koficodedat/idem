@@ -49,7 +49,11 @@ func Build(c *config.Config, mode Mode, only []string) (*Plan, error) {
 			}
 		}
 	default:
-		roots = c.JobOrder
+		for _, n := range c.JobOrder {
+			if !c.Jobs[n].PostDeploy { // post-deploy jobs run only when a target or the user names them
+				roots = append(roots, n)
+			}
+		}
 	}
 	selected := closure(c, roots)
 

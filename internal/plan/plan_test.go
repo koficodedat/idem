@@ -101,3 +101,39 @@ func TestSkipped(t *testing.T) {
 		t.Errorf("Skipped(secrets) = %v", got)
 	}
 }
+
+const postDeployJobs = `  install: {steps: [{run: x}]}
+  build: {needs: [install], steps: [{run: x}]}
+  e2e-hosted: {needs: [build], post-deploy: true, network: true, steps: [{run: x}]}
+`
+
+func postDeployConfig(t *testing.T) *config.Config {
+	t.Helper()
+	c, err := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r}\njobs:\n" + postDeployJobs +
+		"post-deploy:\n  preview:\n    on: push\n    url: https://example.dev\n    steps:\n" +
+		"      - match: { entry: { file: dist/index.html, pattern: 'a(b)' } }\n      - jobs: [e2e-hosted]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestFullRunLeavesPostDeployJobsOut(t *testing.T) {
+	p, err := Build(postDeployConfig(t), Full, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := p.Jobs(), []string{"install", "build"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v want %v", got, want)
+	}
+}
+
+func TestNamedPostDeployJobPlansItsNeeds(t *testing.T) {
+	p, err := Build(postDeployConfig(t), Full, []string{"e2e-hosted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := p.Jobs(), []string{"install", "build", "e2e-hosted"}; !reflect.DeepEqual(got, want) || !p.Partial {
+		t.Errorf("got %v partial=%v want %v", got, p.Partial, want)
+	}
+}

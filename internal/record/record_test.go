@@ -170,6 +170,42 @@ func TestLatestFullIgnoresPartialAndNative(t *testing.T) {
 	}
 }
 
+// A post-deploy run is a full container run by its fields, yet never the latest full run: it depends on a live
+// site and must never satisfy attest (design §4.9 Records).
+func TestPostDeployRunIsReadBackButIsNeverTheLatestFull(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	s.WriteRun(run("1", now.Add(-time.Hour), ModeContainer, false, false))
+	pd := run("2", now, ModeContainer, false, true)
+	pd.Kind, pd.Target, pd.Failed = KindPostDeploy, "preview", nil
+	pd.Steps = []StepRec{{Kind: "wait", Name: "workflow ci.yml", Ms: 1200, OK: true}, {Kind: "match", Name: "health", Ms: 300, OK: true}}
+	if err := s.WriteRun(pd); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.Runs(shaA)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs %+v err %v", runs, err)
+	}
+	got := runs[1]
+	if got.Kind != KindPostDeploy || got.Target != "preview" || len(got.Steps) != 2 || got.Steps[0] != pd.Steps[0] || got.Steps[1] != pd.Steps[1] {
+		t.Errorf("read back %+v, want %+v", got, pd)
+	}
+	b, _ := os.ReadFile(filepath.Join(s.runsDir(shaA), "2.json"))
+	for _, want := range []string{`"kind": "post-deploy"`, `"target": "preview"`, `"steps"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("record lacks %s:\n%s", want, b)
+		}
+	}
+	b, _ = os.ReadFile(filepath.Join(s.runsDir(shaA), "1.json"))
+	for _, absent := range []string{`"kind"`, `"target"`, `"steps"`} {
+		if strings.Contains(string(b), absent) {
+			t.Errorf("an ordinary run record has %s:\n%s", absent, b)
+		}
+	}
+	if l, _ := s.LatestFull(shaA); l == nil || l.ID != "1" {
+		t.Errorf("latest full = %+v, want the ordinary run 1", l)
+	}
+}
+
 func TestCanAttest(t *testing.T) {
 	p := pass(shaA, tree1)
 	ok := run("r", now.Add(-time.Hour), ModeContainer, false, true)

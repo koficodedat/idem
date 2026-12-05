@@ -14,7 +14,7 @@ func TestJobEnvLayersAndIdemVars(t *testing.T) {
 	c := &config.Config{Env: map[string]string{"A": "config", "B": "config"}}
 	j := &config.Job{Env: map[string]string{"B": "job", "C": "job"}}
 	s := config.Step{Env: map[string]string{"C": "step", "IDEM_TREE": "spoofed"}}
-	got := jobEnv(c, j, s, "tree123")
+	got := jobEnv(c, nil, j, s, "tree123")
 	want := map[string]string{"A": "config", "B": "job", "C": "step", "IDEM": "1", "IDEM_TREE": "tree123"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v want %v", got, want)

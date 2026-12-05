@@ -43,6 +43,9 @@ func validate(c *Config) error {
 			return err
 		}
 	}
+	if err := validateTargets(c); err != nil {
+		return err
+	}
 	return checkCycles(c)
 }
 
@@ -130,6 +133,9 @@ func validateJob(c *Config, j *Job) error {
 	if j.Exclusive != "" && !jobName.MatchString(j.Exclusive) {
 		return fmt.Errorf("%s.exclusive: lock names use a-z, 0-9 and -", at)
 	}
+	if j.PostDeploy && j.Live {
+		return fmt.Errorf("%s: post-deploy and live can't be combined", at)
+	}
 	seen := map[string]bool{}
 	for _, n := range j.Needs {
 		dep, ok := c.Jobs[n]
@@ -140,6 +146,8 @@ func validateJob(c *Config, j *Job) error {
 			return fmt.Errorf("%s.needs: a job can't need itself", at)
 		case seen[n]:
 			return fmt.Errorf("%s.needs: %q listed twice", at, n)
+		case dep.PostDeploy && !j.PostDeploy:
+			return fmt.Errorf("%s.needs: ordinary job can't need post-deploy job %q (it runs only inside a target)", at, n)
 		case dep.Live && !j.Live:
 			return fmt.Errorf("%s.needs: non-live job can't need live job %q (its result must not depend on inputs that change without a commit)", at, n)
 		}
