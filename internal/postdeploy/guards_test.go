@@ -18,14 +18,15 @@ type fakeGit struct {
 	refs     map[string]string
 	ancestor bool
 	fetched  []string
+	fetchErr error
 }
 
 func (g *fakeGit) Dirty() (int, error)     { return g.dirty, nil }
 func (g *fakeGit) Head() (string, error)   { return g.head, nil }
 func (g *fakeGit) Branch() (string, error) { return g.branch, nil }
-func (g *fakeGit) Fetch(remote, branch string) error {
+func (g *fakeGit) Fetch(_ context.Context, remote, branch string) error {
 	g.fetched = append(g.fetched, remote+"/"+branch)
-	return nil
+	return g.fetchErr
 }
 func (g *fakeGit) RevParse(ref string) (string, error) {
 	v, ok := g.refs[ref]

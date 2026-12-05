@@ -3,12 +3,14 @@ package git
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Repo is a checkout: Dir is its top level, CommonDir the git dir shared by all worktrees, GitDir this
@@ -63,10 +65,15 @@ func Open(dir string) (*Repo, error) {
 
 func run(dir string, stdin []byte, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = cleanEnv()
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
+	return output(cmd, args)
+}
+
+// output runs cmd with the cleaned environment and returns trimmed stdout, or an error with git's stderr.
+func output(cmd *exec.Cmd, args []string) (string, error) {
+	cmd.Env = cleanEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -88,6 +95,21 @@ func (r *Repo) Command(args ...string) *exec.Cmd {
 
 // Run runs git in the checkout and returns trimmed stdout.
 func (r *Repo) Run(args ...string) (string, error) { return run(r.Dir, nil, args...) }
+
+// waitDelay bounds how long RunContext waits, once git is killed, for a helper it started (ssh, a remote helper)
+// that still holds its output open.
+const waitDelay = 2 * time.Second
+
+// RunContext is Run that stops git when ctx ends. The error then names the context's cause.
+func (r *Repo) RunContext(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.Dir}, args...)...)
+	cmd.WaitDelay = waitDelay
+	out, err := output(cmd, args)
+	if err != nil && ctx.Err() != nil {
+		return "", fmt.Errorf("git %s: stopped: %w", strings.Join(args, " "), context.Cause(ctx))
+	}
+	return out, err
+}
 
 // Head is the checked-out commit.
 func (r *Repo) Head() (string, error) { return r.Run("rev-parse", "HEAD") }

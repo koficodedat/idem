@@ -15,7 +15,8 @@ type Git interface {
 	Dirty() (int, error)
 	Head() (string, error)
 	Branch() (string, error) // current branch name, "" when detached
-	Fetch(remote, branch string) error
+	// Fetch updates <remote>/<branch>. It stops when ctx ends, and at a bound of its own.
+	Fetch(ctx context.Context, remote, branch string) error
 	RevParse(ref string) (string, error)
 	IsAncestor(ancestor, descendant string) (bool, error)
 }
@@ -56,15 +57,15 @@ func CheckGuards(ctx context.Context, in GuardInput) (Subject, error) {
 	}
 	s := Subject{Owner: in.Owner, Repo: in.Repo, Sha: head, On: in.Target.On}
 	if in.Target.On == "push" {
-		return s, checkPush(in, head)
+		return s, checkPush(ctx, in, head)
 	}
 	pr, err := checkPullRequest(ctx, in, head)
 	s.PR = pr
 	return s, err
 }
 
-func originDefault(in GuardInput) (string, error) {
-	if err := in.Git.Fetch("origin", in.DefaultBranch); err != nil {
+func originDefault(ctx context.Context, in GuardInput) (string, error) {
+	if err := in.Git.Fetch(ctx, "origin", in.DefaultBranch); err != nil {
 		return "", refuse("could not fetch origin/%s (%v): check the network and the remote, then run `git fetch origin %s`", in.DefaultBranch, err, in.DefaultBranch)
 	}
 	sha, err := in.Git.RevParse("origin/" + in.DefaultBranch)
@@ -74,7 +75,7 @@ func originDefault(in GuardInput) (string, error) {
 	return sha, nil
 }
 
-func checkPush(in GuardInput, head string) error {
+func checkPush(ctx context.Context, in GuardInput, head string) error {
 	b, err := in.Git.Branch()
 	if err != nil {
 		return err
@@ -85,7 +86,7 @@ func checkPush(in GuardInput, head string) error {
 	if b != in.DefaultBranch {
 		return refuse("on: push runs from %s, but the current branch is %s: run `git switch %s`", in.DefaultBranch, b, in.DefaultBranch)
 	}
-	tip, err := originDefault(in)
+	tip, err := originDefault(ctx, in)
 	if err != nil {
 		return err
 	}
@@ -127,7 +128,7 @@ func checkPullRequest(ctx context.Context, in GuardInput, head string) (int, err
 		return 0, refuse("no open pull request in %s has %s as its head: push this commit and run `gh pr create`. Targets use `origin` only, so a clone whose origin is a fork finds no pull request here", want, head)
 	}
 	pr := matches[0]
-	base, err := originDefault(in)
+	base, err := originDefault(ctx, in)
 	if err != nil {
 		return 0, err
 	}
@@ -152,10 +153,14 @@ func checkPullRequest(ctx context.Context, in GuardInput, head string) (int, err
 	return pr, nil
 }
 
-// Recheck re-reads the ref a run is about and fails if it moved.
+// Recheck re-reads the ref a run is about and fails if it moved: a *GuardError only then. Not being able to read
+// it is a plain error, so it is not reported as a moved ref.
 func Recheck(ctx context.Context, in GuardInput, s Subject) error {
 	if s.On == "push" {
-		tip, err := originDefault(in)
+		if err := in.Git.Fetch(ctx, "origin", in.DefaultBranch); err != nil {
+			return fmt.Errorf("could not fetch origin/%s: %w", in.DefaultBranch, err)
+		}
+		tip, err := in.Git.RevParse("origin/" + in.DefaultBranch)
 		if err != nil {
 			return err
 		}

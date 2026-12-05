@@ -286,9 +286,16 @@ func (g targetGit) Dirty() (int, error)     { return g.r.Dirty() }
 func (g targetGit) Head() (string, error)   { return g.r.Head() }
 func (g targetGit) Branch() (string, error) { return g.r.Run("branch", "--show-current") }
 
+// fetchTimeout bounds one fetch of the guards or the recheck, so a remote that stops answering cannot hold the
+// attempt, and its final status, forever.
+var fetchTimeout = 2 * time.Minute
+
 // Fetch updates <remote>/<branch> with an explicit refspec, so it works whatever the remote's fetch config says.
-func (g targetGit) Fetch(remote, branch string) error {
-	_, err := g.r.Run("fetch", "--quiet", "--no-tags", "--end-of-options", remote,
+// It stops when ctx ends or after fetchTimeout.
+func (g targetGit) Fetch(ctx context.Context, remote, branch string) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, fetchTimeout, fmt.Errorf("no answer from %s within %s", remote, fetchTimeout))
+	defer cancel()
+	_, err := g.r.RunContext(ctx, "fetch", "--quiet", "--no-tags", "--end-of-options", remote,
 		"+refs/heads/"+branch+":refs/remotes/"+remote+"/"+branch)
 	return err
 }

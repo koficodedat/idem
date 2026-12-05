@@ -591,7 +591,7 @@ func TestTargetGitFetchUpdatesTheTrackingRef(t *testing.T) {
 	next := gitIn(t, other, "rev-parse", "HEAD")
 
 	gitIn(t, work, "config", "--unset-all", "remote.origin.fetch")
-	if err := g.Fetch("origin", "main"); err != nil {
+	if err := g.Fetch(context.Background(), "origin", "main"); err != nil {
 		t.Fatal(err)
 	}
 	got, err := g.RevParse("origin/main")
@@ -616,6 +616,47 @@ func TestTargetGitFetchUpdatesTheTrackingRef(t *testing.T) {
 	gitIn(t, work, "checkout", "-q", "--detach")
 	if b, err := g.Branch(); b != "" || err != nil {
 		t.Errorf("detached: branch %q %v, want empty", b, err)
+	}
+}
+
+// A remote that never answers must not hold a fetch forever: it stops at its own bound, or when ctx ends. The
+// remote's helper outlives the killed git and holds its output open, so this also checks that is cut off.
+func TestTargetGitFetchStopsWhenTheRemoteStalls(t *testing.T) {
+	work, _ := targetRepo(t, targetConfig)
+	a, err := Open(work, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, work, "config", "protocol.ext.allow", "always")
+	gitIn(t, work, "remote", "add", "stalled", "ext::sh -c exec% sleep% 20")
+	g := targetGit{a.Repo}
+	for _, c := range []struct {
+		name  string
+		bound time.Duration
+		ctx   func() (context.Context, context.CancelFunc)
+		says  string
+	}{
+		{"its own bound", 300 * time.Millisecond, func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(context.Background())
+		}, "no answer from stalled"},
+		{"ctx ends", time.Minute, func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 300*time.Millisecond)
+		}, "deadline exceeded"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			defer func(d time.Duration) { fetchTimeout = d }(fetchTimeout)
+			fetchTimeout = c.bound
+			ctx, cancel := c.ctx()
+			defer cancel()
+			start := time.Now()
+			err := g.Fetch(ctx, "stalled", "main")
+			if took := time.Since(start); took > 8*time.Second {
+				t.Errorf("fetch took %s", took)
+			}
+			if err == nil || !strings.Contains(err.Error(), c.says) {
+				t.Errorf("err %v, want it to say %q", err, c.says)
+			}
+		})
 	}
 }
 

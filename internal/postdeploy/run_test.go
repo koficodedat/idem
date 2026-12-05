@@ -701,6 +701,22 @@ func TestRunHeadMovedAtRecheck(t *testing.T) {
 	}
 }
 
+// A fetch that fails at the recheck (a stalled remote stopped at its bound, say) is not a moved ref.
+func TestRunRecheckFetchFailureIsNotAMovedRef(t *testing.T) {
+	r := newRig(productionTarget())
+	r.git.fetchErr = errors.New("git fetch: stopped: no answer from origin within 2m0s")
+	o := Run(context.Background(), r.in)
+	if o.Exit != 2 || o.State != "error" {
+		t.Fatalf("outcome %+v", o)
+	}
+	if desc := lastDesc(t, r.log).Reason; strings.Contains(desc, "moved") || !strings.Contains(desc, "could not re-read the ref") {
+		t.Errorf("status reason %q", desc)
+	}
+	if !strings.Contains(o.Reason, "no answer from origin") {
+		t.Errorf("reason %q", o.Reason)
+	}
+}
+
 func TestRunRecheckAlsoGuardsAFailure(t *testing.T) {
 	r := newRig(productionTarget())
 	r.jobs.failing["e2e-hosted"] = true
