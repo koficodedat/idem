@@ -373,12 +373,54 @@ func TestOffAndObserveClockStartsAtOpen(t *testing.T) {
 	}
 }
 
+// A post-deploy target has no run clock, and its own clock leaves lock waits out (design §4.9). In observe a lock
+// held for good must still end the wait at limits.queue, as the same refusal enforce gives (exit 3), not hang. off
+// is unchanged.
+func TestTargetLockWaitIsBoundedByTheQueueInObserve(t *testing.T) {
+	observe := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil }, Queue: 100 * time.Millisecond}
+	defer observe.Finish(load.RunEnd{})
+	res, err := runHeldLockAs(t, observe, -1)
+	if !load.IsRefusal(err) || res == nil || res.OK {
+		t.Fatalf("a target's lock held past limits.queue in observe: err = %v, want the machine-busy refusal", err)
+	}
+	if j := res.Jobs[0]; !j.NotStarted || j.Fatal == nil {
+		t.Errorf("the job never started and carries the refusal: %+v", j)
+	}
+
+	// An ordinary observe run is unchanged: its run clock from Open is what ends the wait.
+	if _, err := runHeldLockAs(t, observe, 0); load.IsRefusal(err) || !errors.Is(err, ErrRunDeadline) {
+		t.Errorf("an ordinary observe run: err = %v, want the run deadline", err)
+	}
+	// off is unchanged: nothing bounds the wait but the caller.
+	if _, err := runHeldLockAs(t, &load.Monitor{Mode: userconfig.Off, Queue: 100 * time.Millisecond}, -1); load.IsRefusal(err) {
+		t.Errorf("off must not refuse: %v", err)
+	}
+}
+
 // runHeldLock runs one exclusive job with limits.run 200ms while another repo holds its lock for hold, or, when hold
 // is 0, until the test ends. The run itself is given at most 5 s, so a run with no clock fails instead of hanging.
 func runHeldLock(t *testing.T, mon *load.Monitor, hold time.Duration) (*Result, error) {
 	t.Helper()
+	return runHeld(t, mon, hold, 0)
+}
+
+// runHeldLockAs is runHeldLock with the lock held for good and the given RunLimit (-1: a target's session), given at
+// most 1 s.
+func runHeldLockAs(t *testing.T, mon *load.Monitor, runLimit time.Duration) (*Result, error) {
+	t.Helper()
+	return runHeld(t, mon, 0, runLimit)
+}
+
+func runHeld(t *testing.T, mon *load.Monitor, hold, runLimit time.Duration) (*Result, error) {
+	t.Helper()
 	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {e2e: {exclusive: e2e, steps: [{run: x}]}}\n")
-	o.Monitor = mon
+	o.Monitor, o.RunLimit = mon, runLimit
+	limit := 5 * time.Second
+	if runLimit != 0 {
+		limit = time.Second
+		o.Pause = func() func() { return nil } // a target's clock: the wait is off it
+	}
 	rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, o.Alive, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +432,7 @@ func runHeldLock(t *testing.T, mon *load.Monitor, hold time.Duration) (*Result, 
 	} else {
 		t.Cleanup(rel)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	s := fakeSession(t, o, &countExec{})
 	return s.RunJobs(ctx, nil)

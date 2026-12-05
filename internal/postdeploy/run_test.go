@@ -1067,7 +1067,66 @@ func TestRunNotStartedJobDoesNotGiveTheReason(t *testing.T) {
 		}}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
 	}
 	o := Run(context.Background(), r.in)
-	if o.Exit != 2 || !strings.Contains(o.Reason, "docker run failed (exit 125)") || strings.Contains(o.Reason, "machine busy") {
+	if o.Exit != 2 || o.State != "error" || !strings.Contains(o.Reason, "docker run failed (exit 125)") || strings.Contains(o.Reason, "machine busy") {
 		t.Fatalf("outcome %+v", o)
+	}
+	// Nor is it named among the jobs that could not run.
+	if got := lastDesc(t, r.log).Reason; !strings.Contains(got, "e2e-hosted could not run") || strings.Contains(got, "smoke") {
+		t.Errorf("status reason %q names the job that never started", got)
+	}
+}
+
+// A step whose only result is a job that never started says so, with its reason, and never names it as failed. With
+// a job that failed by itself, that job is named, not the one that never started.
+func TestRunOnlyNotStartedJobsDidNotStart(t *testing.T) {
+	cases := []struct {
+		name string
+		jobs []runner.JobResult
+		want string
+	}{
+		{"only not started", []runner.JobResult{
+			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: 1 job(s) failed; smoke never started: machine busy"},
+		}, "smoke did not start"},
+		{"a failed job too", []runner.JobResult{
+			{Name: "build", Reason: "exit code 1"},
+			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: 1 job(s) failed; smoke never started: machine busy"},
+		}, "build failed"},
+	}
+	for _, c := range cases {
+		tg := productionTarget()
+		tg.Steps[3].Jobs = []string{"smoke"}
+		r := newRig(tg)
+		r.jobs.result = func(names []string) (*runner.Result, error) {
+			if !slices.Contains(names, "smoke") {
+				return &runner.Result{OK: true, Jobs: []runner.JobResult{{Name: names[0], OK: true}}}, nil
+			}
+			return &runner.Result{Jobs: c.jobs}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
+		}
+		o := Run(context.Background(), r.in)
+		got := lastDesc(t, r.log).Reason
+		if o.Exit != 2 || o.State != "error" || !strings.Contains(got, c.want) || (c.want == "build failed" && strings.Contains(got, "smoke")) {
+			t.Errorf("%s: outcome %+v, status reason %q, want %q", c.name, o, got, c.want)
+		}
+	}
+}
+
+// couldNotRun and firstReason leave out a job that never started and one that was cancelled, wherever it comes.
+func TestCouldNotRunLeavesOutStoppedJobs(t *testing.T) {
+	res := &runner.Result{Jobs: []runner.JobResult{
+		{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: queue limit"},
+		{Name: "lint", Cancelled: true, Reason: "run stopped: queue limit"},
+		{Name: "build", OK: true},
+		{Name: "e2e-hosted", NotTested: true, Reason: "docker run failed (exit 125)"},
+	}}
+	if got := couldNotRun(res); !slices.Equal(got, []string{"e2e-hosted"}) {
+		t.Errorf("couldNotRun = %v", got)
+	}
+	if got := firstReason(res); got != "docker run failed (exit 125)" {
+		t.Errorf("firstReason = %q", got)
+	}
+	// A job that failed by itself still means nil: the step failed, it was not that idem could not run it.
+	res.Jobs = append(res.Jobs, runner.JobResult{Name: "unit", Reason: "exit code 1"})
+	if got := couldNotRun(res); got != nil {
+		t.Errorf("couldNotRun = %v, want nil", got)
 	}
 }

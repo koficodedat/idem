@@ -302,6 +302,13 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 		v.detail = v.reason + ": " + firstReason(res)
 		return &v
 	}
+	// Only jobs that never started (the run ended while they waited): say so, never name them as failed.
+	all := slices.Concat(res.Jobs, res.Live)
+	if names, why := didNotStart(res); len(names) > 0 && !slices.ContainsFunc(all, failed) {
+		v := notTested(clip(strings.Join(names, ", "), maxFailedNames) + " did not start")
+		v.detail = v.reason + ": " + why
+		return &v
+	}
 	v := notTested(clip(strings.Join(failedJobs(res, names), ", "), maxFailedNames) + " failed")
 	return &v
 }
@@ -324,12 +331,14 @@ func failedTests(res *runner.Result, names []string) []string {
 // worked, did not.
 func failed(j runner.JobResult) bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
 
-// couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself.
+// couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself. A job that
+// never started (the run ended while it waited) or that a queue limit after a failure cancelled is neither: it is
+// left out.
 func couldNotRun(res *runner.Result) []string {
 	var out []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
 		switch {
-		case j.OK || j.Skipped || j.Cancelled: // cancelled by a queue limit after a failure: no failure of its own
+		case !failed(j):
 		case !j.NotTested:
 			return nil
 		default:
@@ -339,21 +348,28 @@ func couldNotRun(res *runner.Result) []string {
 	return out
 }
 
-// firstReason is why the first job idem could not run did not run. A job that never started (the run ended while it
-// waited) gives no reason for the failure: its reason is used only when no other job has one.
+// firstReason is why the first job couldNotRun names did not run. A job that never started or was cancelled gives
+// no reason for the failure.
 func firstReason(res *runner.Result) string {
-	jobs := slices.Concat(res.Jobs, res.Live)
-	for _, j := range jobs {
-		if j.NotTested && !j.OK && !j.NotStarted {
-			return reasonOr(j.Reason)
-		}
-	}
-	for _, j := range jobs {
-		if j.NotTested && !j.OK {
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		if failed(j) && j.NotTested {
 			return reasonOr(j.Reason)
 		}
 	}
 	return reasonOr("")
+}
+
+// didNotStart names the jobs that never started, and why the first did not.
+func didNotStart(res *runner.Result) (names []string, why string) {
+	for _, j := range slices.Concat(res.Jobs, res.Live) {
+		if j.NotStarted {
+			if len(names) == 0 {
+				why = reasonOr(j.Reason)
+			}
+			names = append(names, j.Name)
+		}
+	}
+	return names, why
 }
 
 // run runs a run step; it fails as "run".

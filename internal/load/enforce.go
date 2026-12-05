@@ -126,7 +126,12 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 	started := m.now()
 	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
 	defer cancel()
-	tk, err := m.Store.TicketFor(qctx, who, place, ask)
+	// The free figure and the capped floor go through the store so the ticket, and so `idem status`, carries them too.
+	// Both take m.mu, and nothing holds m.mu while taking the admit lock, so the lock order is safe.
+	st := m.Store
+	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
+	st.CapFloor = m.capFloor
+	tk, err := st.TicketFor(qctx, who, place, ask)
 	if err != nil {
 		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, "")
 	}
@@ -142,10 +147,6 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 		seen = &seenAdmission{sm, leases, d}
 		return d
 	}
-	// The free figure goes through the store so the ticket, and so `idem status`, carries it too. freeNote takes
-	// m.mu, and nothing holds m.mu while taking the admit lock, so the lock order is safe.
-	st := m.Store
-	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
 	h, err := st.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
 		last = why
 		if wait != nil {
@@ -189,6 +190,18 @@ func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place,
 	busy.OtherHost, busy.OtherVM = sched.Other(seen.sm, seen.leases)
 }
 
+// capFloor caps a waiter's floor from the monitor's last cached sample, as `idem load` caps it (cappedFloor). It
+// never takes a new sample; before the first, the floor is left as it is.
+func (m *Monitor) capFloor(place sched.Place, floor float64) float64 {
+	m.mu.Lock()
+	sm, have := m.last, m.haveLast
+	m.mu.Unlock()
+	if !have {
+		return floor
+	}
+	return cappedFloor(sched.Waiter{Place: place, Floor: floor}, sm, m.ceiling()*100)
+}
+
 func gibs(b int64) float64 { return float64(b) / (1 << 30) }
 
 // freeNote is what a queued job adds to "queued behind ...": the CPU free under the ceiling now and what the job
@@ -216,22 +229,29 @@ func (m *Monitor) freeNote(why string, place sched.Place, ask sched.Pool) string
 	return fmt.Sprintf("; %.1f cores free, needs at least %s", free, sched.ShowFloor(sched.Floor(ask.CPU, limit*m.ceiling()), 0))
 }
 
-// BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. Observe and off
-// leave it unbounded, as before.
-func (m *Monitor) BoundLockWait(ctx context.Context) (context.Context, context.CancelFunc) {
-	if !m.Enforcing() {
+// BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. In observe too
+// when unclocked: no clock counts the wait, as for a post-deploy target, whose own clock leaves lock waits out
+// (design §4.9). An ordinary observe run's clock, from Open, counts the wait and bounds it. off leaves it unbounded,
+// as before.
+func (m *Monitor) BoundLockWait(ctx context.Context, unclocked bool) (context.Context, context.CancelFunc) {
+	if !m.boundsLockWait(unclocked) {
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, m.queueLimit())
 }
 
 // LockWaitErr turns a lock wait that ran out of its bound (not the run being cancelled) into the same *BusyError
-// a queue timeout gives, so the run is refused with exit 3. Any other error comes back unchanged.
-func (m *Monitor) LockWaitErr(ctx, bound context.Context, err error, started time.Time, why string) error {
-	if m.Enforcing() {
+// a queue timeout gives, so the run is refused with exit 3. Any other error comes back unchanged. unclocked is as
+// for BoundLockWait.
+func (m *Monitor) LockWaitErr(ctx, bound context.Context, err error, started time.Time, why string, unclocked bool) error {
+	if m.boundsLockWait(unclocked) {
 		return m.busyOrErr(ctx, bound, err, started, why)
 	}
 	return err
+}
+
+func (m *Monitor) boundsLockWait(unclocked bool) bool {
+	return m.Enforcing() || (unclocked && m.Enabled())
 }
 
 // busyOrErr turns "the queue limit ran out" into a BusyError and leaves every other error alone (a cancelled run

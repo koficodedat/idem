@@ -222,6 +222,13 @@ func TestNativeTakesAHostLease(t *testing.T) {
 		t.Errorf("%+v", ls)
 	}
 	s.Done(JobEnd{OK: true})
+	// Its metrics line says it was native, so the report leaves it out of the grant comparison (design §4.8.9).
+	c, _ := m.Enter(context.Background(), job("b"), false, nil)
+	c.Done(JobEnd{OK: true})
+	ls := lines(t, m)
+	if len(ls) != 2 || ls[0].Job != "a" || !ls[0].Native || ls[1].Native {
+		t.Errorf("native marks: %+v", ls)
+	}
 }
 
 func TestEnterNeverSamplesItself(t *testing.T) {

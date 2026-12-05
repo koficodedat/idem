@@ -497,9 +497,10 @@ deadline can fall only while a job is working. It stops the working jobs: a job 
 as before (4.8.9), not a cancelled job; a job still queued at that moment is recorded as **not started** and is
 never named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
 per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
-counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
-only, and a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05). The image pull
-stays outside the clock in every mode (§4.2).
+counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`,
+where a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05), and, in `observe`, only
+for a post-deploy target, whose clock leaves lock waits out (§4.9). The image pull stays outside the clock in every
+mode (§4.2).
 
 #### 4.8.6 Failure classes
 
@@ -536,7 +537,7 @@ waiter, one still queued after `limits.queue` ends with exit 3.
 | Value | Behaviour |
 |---|---|
 | `off` | As before §4.8. |
-| `observe` (default in the first release) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. **Never delays or limits a run.** |
+| `observe` (default in the first release) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. **Never delays or limits a run.** One exception: a post-deploy target's wait for an exclusive lock ends at `limits.queue` with exit 3, as in `enforce`, because the target's clock leaves it out and nothing else would end it (§4.9). |
 | `enforce` | Admission with grants, container limits, `limits.queue` and failure classes as above. |
 
 Other keys there: `ceiling: 85` (percent) and `queue: 15m`; a repo's `limits.queue` overrides the queue wait.
@@ -551,7 +552,8 @@ of samples above 90% of the grant (4.8.4), whether the job timed out (its timeou
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
 failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
 class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
-and the grant `enforce` would have applied, and the names of tests that failed in load-affected runs. No source,
+and the grant `enforce` would have applied, the names of tests that failed in load-affected runs, and a `native`
+mark on the line of a native run or `idem lock` (absent on older lines, which read as container lines). No source,
 logs or paths.
 
 `idem report [--since 7d] [--json]` prints per repo and job (a job's runs leave out its machine-busy, not-started and
@@ -560,7 +562,9 @@ overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate 
 left less than the floor, `ceiling × capacity − other < floor`, as in 4.8.5), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
 runs had a reduced grant and how many of those timed out, their median grant against ask, their p50 duration against the p50 of the job's
 unthrottled runs (no CPU limit, or not throttled), and how many runs fell in each row of the learned-ask table
-(4.8.4). `idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the
+(4.8.4). Native lines have no grant to compare (4.8.7): they count as runs, queue waits and learned-ask rows, but are
+neither reduced nor unthrottled runs. `idem load [--json] [--watch]` shows the live view: capacity, used, idem's
+share, other, the ceiling, the
 leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's floor.
 
 #### 4.8.10 What the report decides
@@ -580,7 +584,8 @@ leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's
 | Reduced grants are rare | Nothing to tune; leave the defaults. |
 
 Grants are tuned only from `enforce` weeks (observe records the grant it would have given, but nothing was capped,
-so durations say nothing about it). Compare at least 10 reduced-grant runs of a job with at least 10 unthrottled
+so durations say nothing about it), and only from container runs: a job's native runs never had a grant and stay
+out of the duration signals above. Compare at least 10 reduced-grant runs of a job with at least 10 unthrottled
 ones before changing a number, and change one number at a time. **Proposed.**
 
 Switch to `enforce` after at least 7 days of `observe` that include normal multi-repo, multi-agent days; set weights
@@ -700,11 +705,13 @@ attempt gave no answer. The target's `hint:` is printed on every non-zero exit. 
 lock, an attempt checks that the newest status on `idem/<target>` is still its own `pending`; if a newer attempt
 on the commit has posted `pending` since (or the statuses cannot be read), it posts nothing under either context
 and exits 2, so a stale result never lands over a newer attempt. A `--url` run exits 0 when every step passes
-(and 1 or 2 as above), though it posts nothing.
+(and 1, 2 or 3 as above), though it posts nothing.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits in every
 mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
-`limits.run` does not apply to a target.
+`limits.run` does not apply to a target. Because the target's clock leaves a lock wait out, `limits.queue` bounds it
+in `observe` as well as in `enforce`: a lock held past it ends the target as the scheduler's refusal (`error`,
+`not tested: machine busy`, exit 3). In `off` nothing bounds it, as before.
 
 **Status.** Context `idem/<target>`, with the target's URL, expanded, as `target_url`. Description, same grammar as §7.1:
 
