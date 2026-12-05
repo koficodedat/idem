@@ -633,6 +633,29 @@ func TestRunPolledScriptShowsTheFailureThatEndsTheStep(t *testing.T) {
 	}
 }
 
+func TestRunMatchEndsAtEntryWithoutStaleRunAttempt(t *testing.T) {
+	tg := productionTarget()
+	tg.Steps[2].Match.Run = "./check.sh"
+	r := newRig(tg)
+	r.realSleeps(50 * time.Millisecond)
+	r.jobs.script = func(name string, n int) runner.JobResult {
+		if n == 1 {
+			// The first poll's run fails, and then the hosted page stops naming this commit's entry asset.
+			r.site.pages["https://example.dev/"] = `<script src="/assets/index-zz99.js"></script>`
+		}
+		return runner.JobResult{Name: name, Reason: "exit 1"}
+	}
+	if o := Run(context.Background(), r.in); o.Exit != 2 {
+		t.Fatalf("outcome %+v", o)
+	}
+	if len(r.jobs.scripts) != 1 {
+		t.Errorf("scripts %v, want one run attempt", r.jobs.scripts)
+	}
+	if len(r.jobs.shown) != 0 {
+		t.Errorf("shown %v, want no run attempt: the step ended at entry", r.jobs.shown)
+	}
+}
+
 func TestRunHeadMovedAtRecheck(t *testing.T) {
 	r := newRig(previewTarget())
 	r.api.head = shaB

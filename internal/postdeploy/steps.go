@@ -186,6 +186,7 @@ type matchState struct {
 // matchOnce checks each kind of m in turn. It returns what the first that does not hold saw, "" when all hold, and
 // an error only when polling cannot help.
 func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *matchState) (string, error) {
+	ms.try = nil                           // a run attempt from an earlier poll must not outlive this one
 	base := strings.TrimSuffix(a.url, "/") // never URL resolution: health.path may start with "//"
 	if m.Entry != nil {
 		if !ms.read {
