@@ -1,0 +1,349 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/git"
+	"github.com/koficodedat/idem/internal/load"
+	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/sched"
+	"github.com/koficodedat/idem/internal/ui"
+)
+
+// countExec counts the steps each job ran, fails the jobs in fail, and remembers the jobs it saw. It reads files
+// from files, as a container session would, and counts the reads.
+type countExec struct {
+	fail  map[string]bool
+	files map[string]string
+	mu    sync.Mutex
+	steps map[string]int
+	jobs  []*config.Job
+	reads []string
+}
+
+func (f *countExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.steps == nil {
+		f.steps = map[string]int{}
+	}
+	f.steps[job.Name]++
+	f.jobs = append(f.jobs, job)
+	if f.fail[job.Name] {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (f *countExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+func (f *countExec) readFile(_ context.Context, rel string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads = append(f.reads, rel)
+	return []byte(f.files[rel]), nil
+}
+
+const sessionYAML = `version: 1
+image: {ref: ghcr.io/o/r-ci}
+jobs:
+  build:
+    steps: [{run: 'x'}, {run: 'y'}]
+  e2e:
+    needs: [build]
+    steps: [{run: 'x'}]
+  report:
+    needs: [e2e]
+    steps: [{run: 'x'}]
+`
+
+func sessionOptions(t *testing.T, yaml string) Options {
+	t.Helper()
+	cfg, err := config.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Options{
+		Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", Tree: "tree", Mode: plan.Full, Native: true, Parallel: 2,
+		View: &ui.Plain{W: io.Discard}, RunID: "R", LockDir: t.TempDir(), LogDir: filepath.Join(t.TempDir(), "logs"),
+		Alive: func(lock.Holder) bool { return true },
+	}
+}
+
+// fakeSession opens a native session and swaps its executor for ex.
+func fakeSession(t *testing.T, o Options, ex executor) *Session {
+	t.Helper()
+	s, err := Open(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	s.ex = ex
+	return s
+}
+
+func names(rs []JobResult) []string {
+	var out []string
+	for _, r := range rs {
+		out = append(out, r.Name)
+	}
+	return out
+}
+
+func TestSessionRunsAJobOnce(t *testing.T) {
+	ex := &countExec{}
+	s := fakeSession(t, sessionOptions(t, sessionYAML), ex)
+	ctx := context.Background()
+	r1, err := s.RunJobs(ctx, []string{"build"})
+	if err != nil || !r1.OK || !reflect.DeepEqual(names(r1.Jobs), []string{"build"}) {
+		t.Fatalf("first batch: %v %+v", err, r1)
+	}
+	r2, err := s.RunJobs(ctx, []string{"e2e"})
+	if err != nil || !r2.OK {
+		t.Fatalf("second batch: %v %+v", err, r2)
+	}
+	if got := names(r2.Jobs); !reflect.DeepEqual(got, []string{"e2e"}) {
+		t.Errorf("second batch reported %v, want only e2e (build already passed)", got)
+	}
+	if ex.steps["build"] != 2 || ex.steps["e2e"] != 1 {
+		t.Errorf("steps ran: %v, want build's two steps once and e2e's once", ex.steps)
+	}
+	// A batch whose jobs all passed earlier runs nothing and passes.
+	r3, err := s.RunJobs(ctx, []string{"build"})
+	if err != nil || !r3.OK || len(r3.Jobs) != 0 || ex.steps["build"] != 2 {
+		t.Errorf("third batch: %v %+v steps %v", err, r3, ex.steps)
+	}
+}
+
+func TestSessionSkipsDependentsOfAFailedJob(t *testing.T) {
+	ex := &countExec{fail: map[string]bool{"build": true}}
+	s := fakeSession(t, sessionOptions(t, sessionYAML), ex)
+	ctx := context.Background()
+	r1, err := s.RunJobs(ctx, []string{"build"})
+	if err != nil || r1.OK {
+		t.Fatalf("first batch: %v %+v", err, r1)
+	}
+	r2, err := s.RunJobs(ctx, []string{"report"})
+	if err != nil || r2.OK {
+		t.Fatalf("second batch: %v %+v", err, r2)
+	}
+	if ex.steps["build"] != 1 || ex.steps["e2e"] != 0 || ex.steps["report"] != 0 {
+		t.Errorf("steps ran: %v, want only build's first step, once", ex.steps)
+	}
+	byName := map[string]JobResult{}
+	for _, j := range r2.Jobs {
+		byName[j.Name] = j
+	}
+	if e := byName["e2e"]; !e.Skipped || e.Reason != "needs build" {
+		t.Errorf("e2e = %+v", e)
+	}
+	if r := byName["report"]; !r.Skipped || r.Reason != "needs e2e" {
+		t.Errorf("report = %+v", r)
+	}
+	if got := r2.Failed([]string{"build", "e2e", "report"}); !reflect.DeepEqual(got, []string{"build"}) {
+		t.Errorf("Failed = %v, want the earlier failure named again", got)
+	}
+}
+
+func TestTargetEnvLayersBetweenConfigAndJob(t *testing.T) {
+	c := &config.Config{Env: map[string]string{"A": "1"}}
+	j := &config.Job{Env: map[string]string{"B": "3"}}
+	target := map[string]string{"A": "2", "B": "2", "IDEM": "0", "IDEM_TREE": "spoofed"}
+	got := jobEnv(c, target, j, config.Step{}, "tree123")
+	want := map[string]string{"A": "2", "B": "3", "IDEM": "1", "IDEM_TREE": "tree123"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v want %v", got, want)
+	}
+
+	// The same through a session's steps.
+	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nenv: {A: '1'}\njobs:\n" +
+		"  a: {env: {B: '3'}, steps: [{run: 'test \"$A\" = 2 && test \"$B\" = 3 && test \"$IDEM\" = 1 && test \"$IDEM_TREE\" = tree'}]}\n"
+	o := sessionOptions(t, yaml)
+	o.Env = target
+	res, err := Run(context.Background(), o)
+	if err != nil || !res.OK {
+		t.Fatalf("a step did not see the layered env: %v %+v", err, res)
+	}
+	// And a plain run never sees it.
+	o = sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nenv: {A: '1'}\njobs:\n  a: {steps: [{run: 'test \"$A\" = 1 && test -z \"$B\"'}]}\n")
+	if res, err := Run(context.Background(), o); err != nil || !res.OK {
+		t.Fatalf("a plain run: %v %+v", err, res)
+	}
+}
+
+func TestPauseWrapsLockAndQueueWaits(t *testing.T) {
+	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {exclusive: e2e, steps: [{run: 'x'}]}}\n"
+	var mu sync.Mutex
+	var events []string
+	pause := func() func() {
+		mu.Lock()
+		events = append(events, "pause")
+		mu.Unlock()
+		return func() {
+			mu.Lock()
+			events = append(events, "resume")
+			mu.Unlock()
+		}
+	}
+
+	t.Run("admitted", func(t *testing.T) {
+		events = nil
+		take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+		mon, _ := enforceMon(t, take, 5*time.Second)
+		o := sessionOptions(t, yaml)
+		o.Monitor, o.Pause = mon, pause
+		ex := &countExec{}
+		s := fakeSession(t, o, ex)
+		res, err := s.RunJobs(context.Background(), nil)
+		if err != nil || !res.OK || ex.steps["e2e"] != 1 {
+			t.Fatalf("%v %+v", err, res)
+		}
+		if want := []string{"pause", "resume", "pause", "resume"}; !reflect.DeepEqual(events, want) {
+			t.Errorf("events %v, want %v (the lock wait, then the queue wait)", events, want)
+		}
+		mon.Finish(load.RunEnd{OK: true})
+	})
+
+	t.Run("lock wait refused", func(t *testing.T) {
+		events = nil
+		take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+		mon, _ := enforceMon(t, take, 200*time.Millisecond)
+		o := sessionOptions(t, yaml)
+		o.Monitor, o.Pause = mon, pause
+		rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, o.Alive, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rel()
+		s := fakeSession(t, o, &countExec{})
+		if _, err := s.RunJobs(context.Background(), nil); !load.IsRefusal(err) {
+			t.Fatalf("err = %v", err)
+		}
+		if want := []string{"pause", "resume"}; !reflect.DeepEqual(events, want) {
+			t.Errorf("events %v, want %v (resumed although the wait failed)", events, want)
+		}
+	})
+}
+
+func TestNoRunClockWhenRunLimitNegative(t *testing.T) {
+	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {a: {steps: [{run: 'sleep 0.5'}]}}\n"
+	o := sessionOptions(t, yaml)
+	if _, err := Run(context.Background(), o); !errors.Is(err, ErrRunDeadline) {
+		t.Fatalf("control: limits.run should end a plain run: %v", err)
+	}
+	o = sessionOptions(t, yaml)
+	o.RunLimit = -1
+	res, err := Run(context.Background(), o)
+	if err != nil || !res.OK {
+		t.Fatalf("no run clock, but the run was cut short: %v %+v", err, res)
+	}
+	o = sessionOptions(t, yaml)
+	o.RunLimit = 2 * time.Second
+	if res, err := Run(context.Background(), o); err != nil || !res.OK {
+		t.Fatalf("RunLimit replaces limits.run: %v %+v", err, res)
+	}
+}
+
+func TestReadFileRejectsEscapes(t *testing.T) {
+	ex := &countExec{files: map[string]string{"dist/index.html": "<html>", "b": "bee"}}
+	s := fakeSession(t, sessionOptions(t, sessionYAML), ex)
+	ctx := context.Background()
+	for _, bad := range []string{"../x", "/etc/passwd", "a/../../x", "..", "", ".", "./"} {
+		if _, err := s.ReadFile(ctx, bad); err == nil {
+			t.Errorf("ReadFile(%q) succeeded", bad)
+		}
+	}
+	if len(ex.reads) != 0 {
+		t.Errorf("an escaping path reached the executor: %v", ex.reads)
+	}
+	if b, err := s.ReadFile(ctx, "dist/index.html"); err != nil || string(b) != "<html>" {
+		t.Errorf("ReadFile = %q, %v", b, err)
+	}
+	if b, err := s.ReadFile(ctx, "a/../b"); err != nil || string(b) != "bee" {
+		t.Errorf("ReadFile(a/../b) = %q, %v", b, err)
+	}
+
+	native, err := Open(ctx, sessionOptions(t, sessionYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer native.Close()
+	if _, err := native.ReadFile(ctx, "dist/index.html"); err == nil || !strings.Contains(err.Error(), "container") {
+		t.Errorf("a native session read a file: %v", err)
+	}
+}
+
+func TestRunScriptIsASyntheticJob(t *testing.T) {
+	ex := &countExec{}
+	o := sessionOptions(t, sessionYAML)
+	pauses := 0
+	o.Pause = func() func() { pauses++; return nil }
+	s := fakeSession(t, o, ex)
+	ctx := context.Background()
+	r1 := s.RunScript(ctx, "check", "curl -f https://example.dev")
+	r2 := s.RunScript(ctx, "check", "true")
+	r3 := s.RunScript(ctx, "build", "true") // a config job's name
+	if !r1.OK || !r2.OK || !r3.OK {
+		t.Fatalf("%+v %+v %+v", r1, r2, r3)
+	}
+	if r1.Name != "check" || r2.Name != "check-2" || r3.Name == "build" {
+		t.Errorf("names %q %q %q: each script needs its own log and containers", r1.Name, r2.Name, r3.Name)
+	}
+	j := ex.jobs[0]
+	if !j.Network || len(j.Needs) != 0 || j.Timeout != 0 || len(j.Steps) != 1 || j.Steps[0].Run != "curl -f https://example.dev" {
+		t.Errorf("synthetic job %+v", j)
+	}
+	if _, err := os.Stat(r1.LogPath); err != nil {
+		t.Errorf("no log: %v", err)
+	}
+	if pauses != 3 {
+		t.Errorf("%d queue waits, want one per script", pauses)
+	}
+	// Scripts are not jobs: the config's build still runs.
+	if res, err := s.RunJobs(ctx, []string{"build"}); err != nil || !res.OK || ex.steps["build"] != 2 {
+		t.Errorf("%v %+v %v", err, res, ex.steps)
+	}
+}
+
+func TestCloseEndsTheSession(t *testing.T) {
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: 'true'}]}}\n")
+	s, err := Open(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s.Close() // twice is safe
+	res, err := s.RunJobs(context.Background(), nil)
+	if err == nil || res.OK {
+		t.Errorf("a batch after Close: %v %+v", err, res)
+	}
+}
+
+// os/exec copies a container's output with io.Copy: the cap must hold there, not only for direct writes.
+func TestReadFileCapHoldsUnderIoCopy(t *testing.T) {
+	b := &cappedBuffer{max: 4}
+	if _, err := io.Copy(b, struct{ io.Reader }{strings.NewReader("12345")}); err != nil {
+		t.Fatal(err)
+	}
+	if !b.over || string(b.Bytes()) != "1234" {
+		t.Errorf("over=%v kept %q", b.over, b.Bytes())
+	}
+	exact := &cappedBuffer{max: 5}
+	io.Copy(exact, struct{ io.Reader }{strings.NewReader("12345")})
+	if exact.over || exact.String() != "12345" {
+		t.Errorf("exactly max: over=%v kept %q", exact.over, exact.String())
+	}
+}

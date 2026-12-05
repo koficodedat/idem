@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -80,6 +81,15 @@ type Options struct {
 	CAFile string
 	// Monitor is the machine scheduler's view of this run (design §4.8); nil, or mode off, means none.
 	Monitor *load.Monitor
+	// Env is a post-deploy target's env (design §4.9): above the config's env, below a job's and a step's. It never
+	// replaces IDEM or IDEM_TREE. Ordinary runs leave it nil.
+	Env map[string]string
+	// Pause is called before every wait for an exclusive lock and every admission to the machine (even one that
+	// turns out not to block); the func it returns is called when that wait ends, however it ends. A target uses it
+	// to keep those waits out of its own clock. nil means none.
+	Pause func() (resume func())
+	// RunLimit replaces limits.run when positive. Negative means no run clock at all (a target has its own).
+	RunLimit time.Duration
 
 	startClock func()      // starts the limits.run clock (at the first admission in enforce mode)
 	abort      func(error) // ends the run with a cause
@@ -144,129 +154,24 @@ func (r *Result) Failed(order []string) []string {
 // are in the Result.
 func Run(ctx context.Context, o Options) (*Result, error) {
 	started := time.Now()
+	// The plan is checked before anything is pulled or created: an unknown job touches nothing.
 	p, err := plan.Build(o.Config, o.Mode, o.Only)
 	if err != nil {
 		return nil, &PreconditionError{err}
 	}
-	res := &Result{Partial: p.Partial, Reuse: o.Mode == plan.Reuse, Native: o.Native}
-	if o.Parallel <= 0 {
-		o.Parallel = 2
-	}
-	if err := os.MkdirAll(o.LogDir, 0o755); err != nil {
+	s, err := Open(ctx, o)
+	if err != nil {
+		if IsPrecondition(err) {
+			return &Result{Partial: p.Partial, Reuse: o.Mode == plan.Reuse, Native: o.Native}, err
+		}
 		return nil, err
 	}
-	if !o.Native && !o.Docker.HasImage(ctx, docker.NetHolderImage) {
-		// Pulled before the run clock starts, like the gate image (design §4.2).
-		if err := o.Docker.Pull(ctx, docker.NetHolderImage, io.Discard); err != nil {
-			return res, &PreconditionError{err}
-		}
+	defer s.Close()
+	res, err := s.RunJobs(ctx, o.Only)
+	if res != nil {
+		res.Duration = time.Since(started)
 	}
-	// limits.run counts from the first admission when jobs wait for room (enforce), from here otherwise: time spent
-	// queued for the machine is never part of it (design §4.8.3).
-	runCtx, cancelRun := context.WithCancelCause(ctx)
-	defer cancelRun(nil)
-	var clockOnce sync.Once
-	var clock *time.Timer
-	var clockMu sync.Mutex
-	o.startClock = func() {
-		clockOnce.Do(func() {
-			clockMu.Lock()
-			clock = time.AfterFunc(o.Config.Limits.Run, func() { cancelRun(runDeadline{o.Config.Limits.Run}) })
-			clockMu.Unlock()
-		})
-	}
-	defer func() {
-		clockMu.Lock()
-		if clock != nil {
-			clock.Stop()
-		}
-		clockMu.Unlock()
-	}()
-	o.abort = cancelRun
-	if !o.Monitor.Enforcing() {
-		o.startClock()
-	}
-
-	var ex executor
-	if o.Native {
-		ex = &nativeExec{o: o}
-	} else {
-		c, err := newContainerExec(runCtx, o, res)
-		if err != nil {
-			return res, &PreconditionError{err}
-		}
-		defer c.cleanup()
-		ex = c
-	}
-
-	state := map[string]*JobResult{}
-	var mu sync.Mutex
-	for _, phase := range p.Phases {
-		sem := make(chan struct{}, o.Parallel)
-		var wg sync.WaitGroup
-		for _, name := range phase {
-			job := o.Config.Jobs[name]
-			mu.Lock()
-			blocked := ""
-			for _, d := range job.Needs {
-				if r := state[d]; r != nil && (!r.OK || r.Skipped) {
-					blocked = d
-					break
-				}
-			}
-			mu.Unlock()
-			if blocked != "" {
-				r := &JobResult{Name: name, Live: job.Live, Skipped: true, Reason: "needs " + blocked}
-				mu.Lock()
-				state[name] = r
-				mu.Unlock()
-				o.View.Done(viewJob(*r, nil))
-				continue
-			}
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				r := runJob(runCtx, o, ex, job)
-				mu.Lock()
-				state[name] = &r
-				mu.Unlock()
-			}()
-		}
-		wg.Wait()
-	}
-
-	for _, name := range p.Jobs() {
-		r := state[name]
-		if r == nil {
-			continue
-		}
-		if r.Live {
-			res.Live = append(res.Live, *r)
-		} else {
-			res.Jobs = append(res.Jobs, *r)
-		}
-	}
-	res.Duration = time.Since(started)
-	// A reuse with no live jobs has nothing left to run: the pass it reuses stands.
-	res.OK = len(state) > 0 || (o.Mode == plan.Reuse && len(p.Jobs()) == 0)
-	for _, r := range state {
-		if !r.OK {
-			res.OK = false
-		}
-	}
-	if err := runCtx.Err(); err != nil {
-		res.OK = false
-		if ctx.Err() == nil {
-			// Not the caller's cancel: limits.run, or a fatal job (machine busy, repeated memory kill).
-			if cause := context.Cause(runCtx); cause != nil && !errors.Is(cause, context.Canceled) {
-				return res, cause
-			}
-		}
-		return res, err
-	}
-	return res, nil
+	return res, err
 }
 
 func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobResult {
@@ -283,7 +188,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		lstart := time.Now()
 		var lwhy string
 		lctx, lcancel := o.Monitor.BoundLockWait(ctx)
+		resume := o.pause()
 		release, err := lock.Acquire(lctx, o.LockDir, job.Exclusive, me, o.Alive, func(s string) { lwhy = s; o.View.Waiting(job.Name, s) })
+		resume()
 		// Also on success: a lock taken just after the queue limit ran out is still a refusal.
 		if err = o.Monitor.LockWaitErr(ctx, lctx, err, lstart, lwhy); err != nil && release != nil {
 			release()
@@ -313,7 +220,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 	for attempt := 0; ; attempt++ {
 		// Observe and off never wait here. Enforce waits for room, and gives up with a *load.BusyError after
 		// limits.queue: the run is refused, not failed.
+		resume := o.pause()
 		slot, err := o.Monitor.Enter(ctx, job, o.Native, func(why string) { o.View.Waiting(job.Name, why) })
+		resume()
 		if err != nil {
 			var busy *load.BusyError
 			if errors.As(err, &busy) {
@@ -448,10 +357,22 @@ type executor interface {
 	finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error)
 }
 
-// jobEnv is the environment of a step: config env, then job env, then step env, then idem's own.
-func jobEnv(c *config.Config, job *config.Job, s config.Step, tree string) map[string]string {
+// pause starts a wait that a target's clock leaves out; the func it returns ends it.
+func (o Options) pause() func() {
+	if o.Pause == nil {
+		return func() {}
+	}
+	if resume := o.Pause(); resume != nil {
+		return resume
+	}
+	return func() {}
+}
+
+// jobEnv is the environment of a step: config env, then the target's env (nil outside a target), then job env,
+// then step env, then idem's own.
+func jobEnv(c *config.Config, target map[string]string, job *config.Job, s config.Step, tree string) map[string]string {
 	env := map[string]string{}
-	for _, m := range []map[string]string{c.Env, job.Env, s.Env} {
+	for _, m := range []map[string]string{c.Env, target, job.Env, s.Env} {
 		for k, v := range m {
 			env[k] = v
 		}
@@ -517,7 +438,7 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
-	for k, v := range jobEnv(n.o.Config, job, s, n.o.Tree) {
+	for k, v := range jobEnv(n.o.Config, n.o.Env, job, s, n.o.Tree) {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	if c := idemCPUs(n.o.Monitor, job.Name); c != "" {
@@ -576,6 +497,7 @@ type containerExec struct {
 	containers []string
 	lastRan    map[string]string // job → name of the last container that ran for it
 	ctx        context.Context
+	reads      atomic.Int64 // ReadFile containers so far, for unique names
 }
 
 func newContainerExec(ctx context.Context, o Options, res *Result) (*containerExec, error) {
@@ -681,7 +603,7 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 	}
 	spec := docker.RunSpec{
 		Name: c.containerName(job, i), Image: c.image, Workdir: "/work", Script: s.Run,
-		Env: jobEnv(c.o.Config, job, s, c.o.Tree), Network: job.Network, NetHolder: c.holder, Shm: job.Shm,
+		Env: jobEnv(c.o.Config, c.o.Env, job, s, c.o.Tree), Network: job.Network, NetHolder: c.holder, Shm: job.Shm,
 		Mounts: []docker.Mount{{Source: c.volume, Target: "/work", Volume: true}},
 		Labels: c.labels,
 	}
