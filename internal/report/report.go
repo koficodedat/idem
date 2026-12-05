@@ -204,7 +204,9 @@ func aggregate(name string, ls []metrics.Line) Job {
 }
 
 // grant adds one enforce line to the grant figures (4.8.4, 4.8.9). An unthrottled run has no CPU limit or was not
-// throttled, so a reduced run that was not throttled is in both sets, as the design words it.
+// throttled, so a reduced run that was not throttled is in both sets, as the design words it. A native line (a
+// native run or `idem lock`, which never has a grant, 4.8.7) counts in the learned-ask rows only: it says nothing
+// about a grant, so it is neither a reduced nor an unthrottled run.
 func grant(j *Job, l metrics.Line, red, unt, ratio *[]float64) {
 	p90 := l.CPUP90
 	if l.BeforeP90() {
@@ -218,6 +220,9 @@ func grant(j *Job, l metrics.Line, red, unt, ratio *[]float64) {
 		j.AskRows.Throttled++
 	case sched.RowMostly:
 		j.AskRows.Mostly++
+	}
+	if l.Native {
+		return
 	}
 	d := float64(l.DurMs) / 1000
 	if l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU {

@@ -162,7 +162,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask}
 	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), WeightCPU: ask.CPU, WeightMem: ask.Mem}
+		Mode: string(m.Mode), Native: native, WeightCPU: ask.CPU, WeightMem: ask.Mem}
 	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis}
 	var h *sched.Handle
 	var err error

@@ -211,6 +211,31 @@ func TestGrantFiguresUseEnforceLinesOnly(t *testing.T) {
 	}
 }
 
+// A native run or `idem lock` never has a grant, so its lines say nothing about one: they are left out of the
+// reduced against unthrottled comparison, and long native runs of the same job do not trip a signal. They are still
+// runs of the job, with their queue waits, and still a row of the learned-ask table (they feed the ask, §4.8.7).
+func TestNativeLinesStayOutOfTheGrantComparison(t *testing.T) {
+	ls := grantLines(10, 70, 0)
+	for i := 0; i < 10; i++ {
+		ls = append(ls, enforceJob(300, 0, 9, func(l *metrics.Line) { l.Native, l.QueueMs = true, 4000 }))
+	}
+	j := e2eOf(t, ls)
+	if len(j.Signals) != 0 || j.UnthrottledP50S != 0 || j.ReducedGrantRuns != 10 {
+		t.Errorf("native lines counted as unthrottled runs: signals %q, unthrottled p50 %v", j.Signals, j.UnthrottledP50S)
+	}
+	if j.Runs != 20 || j.QueueP90S != 4 || j.AskRows != (AskRows{Uncapped: 10, Mostly: 10}) {
+		t.Errorf("native lines are still runs: %+v", j)
+	}
+	// Short native runs do not trip the other signal either.
+	ls = grantLines(10, 70, 0)
+	for i := 0; i < 10; i++ {
+		ls = append(ls, enforceJob(10, 0, 9, func(l *metrics.Line) { l.Native = true }))
+	}
+	if j := e2eOf(t, ls); len(j.Signals) != 0 {
+		t.Errorf("short native lines: signals %q", j.Signals)
+	}
+}
+
 func TestAskRowsCountEachRowOfTheLearnedAskTable(t *testing.T) {
 	ls := []metrics.Line{
 		enforceJob(30, 0, 9, nil),                                      // no CPU limit

@@ -552,7 +552,8 @@ of samples above 90% of the grant (4.8.4), whether the job timed out (its timeou
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
 failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
 class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
-and the grant `enforce` would have applied, and the names of tests that failed in load-affected runs. No source,
+and the grant `enforce` would have applied, the names of tests that failed in load-affected runs, and a `native`
+mark on the line of a native run or `idem lock` (absent on older lines, which read as container lines). No source,
 logs or paths.
 
 `idem report [--since 7d] [--json]` prints per repo and job (a job's runs leave out its machine-busy, not-started and
@@ -561,7 +562,9 @@ overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate 
 left less than the floor, `ceiling × capacity − other < floor`, as in 4.8.5), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
 runs had a reduced grant and how many of those timed out, their median grant against ask, their p50 duration against the p50 of the job's
 unthrottled runs (no CPU limit, or not throttled), and how many runs fell in each row of the learned-ask table
-(4.8.4). `idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the
+(4.8.4). Native lines have no grant to compare (4.8.7): they count as runs, queue waits and learned-ask rows, but are
+neither reduced nor unthrottled runs. `idem load [--json] [--watch]` shows the live view: capacity, used, idem's
+share, other, the ceiling, the
 leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's floor.
 
 #### 4.8.10 What the report decides
@@ -581,7 +584,8 @@ leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's
 | Reduced grants are rare | Nothing to tune; leave the defaults. |
 
 Grants are tuned only from `enforce` weeks (observe records the grant it would have given, but nothing was capped,
-so durations say nothing about it). Compare at least 10 reduced-grant runs of a job with at least 10 unthrottled
+so durations say nothing about it), and only from container runs: a job's native runs never had a grant and stay
+out of the duration signals above. Compare at least 10 reduced-grant runs of a job with at least 10 unthrottled
 ones before changing a number, and change one number at a time. **Proposed.**
 
 Switch to `enforce` after at least 7 days of `observe` that include normal multi-repo, multi-agent days; set weights

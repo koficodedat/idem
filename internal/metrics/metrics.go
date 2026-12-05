@@ -46,6 +46,9 @@ type Line struct {
 	Job  string    `json:"job,omitempty"`
 	Idem string    `json:"idem,omitempty"`
 	Mode string    `json:"mode"` // scheduler mode: observe | enforce
+	// Native: a native run or `idem lock`, which never gets a grant (design §4.8.7). The report leaves such lines out
+	// of its grant comparison. Lines from before this mark read as container lines, as they did.
+	Native bool `json:"native,omitempty"`
 
 	// NotStarted: the run ended before the job started. Cancelled: a queue limit after a failure stopped it while it
 	// worked (design §4.8.5). Neither is a run of the job: the report leaves them out of its figures.

@@ -52,6 +52,24 @@ func TestReadSkipsBadAndNewerLinesAndOldOnes(t *testing.T) {
 	}
 }
 
+// The native mark is written only when set, and a line without it (an older idem's) reads as a container line.
+func TestNativeMarkIsOptional(t *testing.T) {
+	dir := t.TempDir()
+	_ = Append(dir, Line{V: Version, Kind: KindJob, Run: "n", Native: true, At: t0}, t0)
+	_ = Append(dir, Line{V: Version, Kind: KindJob, Run: "c", At: t0}, t0)
+	f, _ := os.OpenFile(filepath.Join(dir, "2026-12.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
+	fmt.Fprintln(f, `{"v":1,"at":"2026-12-03T12:00:00Z","kind":"job","run":"old","mode":"enforce"}`)
+	f.Close()
+	raw, _ := os.ReadFile(filepath.Join(dir, "2026-12.jsonl"))
+	if n := strings.Count(string(raw), `"native":true`); n != 1 || strings.Contains(string(raw), `"native":false`) {
+		t.Errorf("native written %d times:\n%s", n, raw)
+	}
+	got, _ := Read(dir, t0.Add(-time.Hour))
+	if len(got) != 3 || !got[0].Native || got[1].Native || got[2].Native {
+		t.Errorf("%+v", got)
+	}
+}
+
 func TestAppendPrunesMonthsPastRetention(t *testing.T) {
 	dir := t.TempDir()
 	for _, m := range []string{"2026-07", "2026-08", "2026-09", "2026-12"} {
