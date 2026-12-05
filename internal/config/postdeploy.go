@@ -15,6 +15,9 @@ import (
 // DefaultTargetTimeout bounds a whole post-deploy target when it sets no timeout (design §4.9).
 const DefaultTargetTimeout = 8 * time.Minute
 
+// maxTargetName keeps a success description (tree, name, version, seconds) within GitHub's 140 characters.
+const maxTargetName = 40
+
 // Target is one post-deploy target (design §4.9).
 type Target struct {
 	Name, On, URL string            // On: "pull_request" | "push"
@@ -166,6 +169,10 @@ func checkPlaceholders(field, v string, allowed []string, on string) error {
 }
 
 func validateTargets(c *Config) error {
+	// An ordinary run skips post-deploy jobs: with only those it would plan nothing, and pre-push would block.
+	if len(c.JobOrder) > 0 && !slices.ContainsFunc(c.JobOrder, func(n string) bool { return !c.Jobs[n].PostDeploy }) {
+		return errors.New("jobs: at least one job must not be post-deploy: an ordinary run would have nothing to run")
+	}
 	named := map[string]bool{}
 	legacy := map[string]string{} // legacy context: the target that posts it
 	for _, name := range c.TargetOrder {
@@ -197,6 +204,9 @@ func validateTarget(c *Config, t *Target) error {
 	at := "post-deploy." + t.Name
 	if !jobName.MatchString(t.Name) {
 		return fmt.Errorf("%s: target names use a-z, 0-9 and -", at)
+	}
+	if len(t.Name) > maxTargetName { // a-z, 0-9 and -: one byte each
+		return fmt.Errorf("%s: target names are at most %d characters, so the status description stays under GitHub's 140", at, maxTargetName)
 	}
 	if t.On != "pull_request" && t.On != "push" {
 		return fmt.Errorf("%s.on: %q is not pull_request or push", at, t.On)

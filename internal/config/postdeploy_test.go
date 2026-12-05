@@ -124,6 +124,8 @@ func TestPostDeployErrors(t *testing.T) {
 		{"url userinfo", pdTarget(pdJobs, "    on: push\n    url: https://u:pw@example.dev\n    steps:\n"+goodMatch), "post-deploy.alpha.url: "},
 		{"url empty host", pdTarget(pdJobs, "    on: push\n    url: https://\n    steps:\n"+goodMatch), "post-deploy.alpha.url: "},
 		{"url empty host with path", pdTarget(pdJobs, "    on: push\n    url: https:///x\n    steps:\n"+goodMatch), "post-deploy.alpha.url: "},
+		{"every job post-deploy", head + "jobs:\n  e2e-hosted: {post-deploy: true, steps: [{run: x}]}\npost-deploy:\n  alpha:\n    on: push\n    url: https://example.dev\n    steps:\n      - jobs: [e2e-hosted]\n" + goodMatch, "at least one job must not be post-deploy"},
+		{"long target name", head + pdJobs + "post-deploy:\n  " + strings.Repeat("a", 41) + ":\n" + ok + "      - jobs: [e2e-hosted]\n", "target names are at most 40 characters"},
 		{"bad name", head + pdJobs + "post-deploy:\n  Alpha_1:\n" + ok, "post-deploy.Alpha_1: "},
 		{"bad timeout", pdTarget(pdJobs, ok+"    timeout: soon\n"), "post-deploy.alpha.timeout: "},
 		{"step two keys", pdTarget(pdJobs, ok+"      - {run: x, jobs: [build]}\n"), "post-deploy.alpha.steps[1]: "},
@@ -145,6 +147,13 @@ func TestPostDeployErrors(t *testing.T) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestPostDeployTargetNameAtTheCap(t *testing.T) {
+	ok := "    on: push\n    url: https://example.dev\n    steps:\n" + goodMatch
+	if _, err := Parse([]byte(head + pdJobs + "post-deploy:\n  " + strings.Repeat("a", 40) + ":\n" + ok + "      - jobs: [e2e-hosted]\n")); err != nil {
+		t.Errorf("a 40-character name: %v", err)
 	}
 }
 
