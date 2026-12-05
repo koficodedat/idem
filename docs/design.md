@@ -540,9 +540,9 @@ of these:
 | Outcome | Status | Exit |
 |---|---|---|
 | every step passed | `success` | 0 |
-| a job or `run` step after the gate point failed, including a job's own `timeout` | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
+| a job named by a `jobs` step or a `run` step after the gate point failed, including a job's own `timeout` | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
 | a guard failed | nothing | 2 |
-| anything else that ends the attempt: a `wait`, an `install` or `build` job, a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
+| anything else that ends the attempt: a `wait`, an `install` or `build` job (also one a later `jobs` step pulled in through `needs`), a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
 | the scheduler refused (§4.8.5) or a resource failure (§4.8.6) | `error`, description `not tested: machine busy` | 3 |
 
 The *gate point* is the target's last `wait` or `match` step; a target always has one, as it has a `match`. What fails

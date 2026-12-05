@@ -406,6 +406,45 @@ func TestRunJobAfterGateIsFailure(t *testing.T) {
 	}
 }
 
+// A job the step did not name, pulled in through needs, says nothing about the site: error, not failure.
+func TestRunPulledInJobAfterGateIsError(t *testing.T) {
+	r := newRig(previewTarget())
+	r.jobs.result = func(names []string) (*runner.Result, error) {
+		if !slices.Equal(names, []string{"e2e-hosted"}) {
+			return &runner.Result{OK: true}, nil
+		}
+		return &runner.Result{Jobs: []runner.JobResult{
+			{Name: "build", Reason: "exit 1"},
+			{Name: "e2e-hosted", Skipped: true, Reason: "needs build"},
+		}}, nil
+	}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 2 || o.State != "error" {
+		t.Fatalf("outcome %+v", o)
+	}
+	if st := lastDesc(t, r.log); st.Reason != "build failed" {
+		t.Errorf("reason %q", st.Reason)
+	}
+}
+
+// When the named job itself failed, the failure lists it alone, not what it pulled in.
+func TestRunFailureListsOnlyNamedJobs(t *testing.T) {
+	r := newRig(previewTarget())
+	r.jobs.result = func(names []string) (*runner.Result, error) {
+		if !slices.Equal(names, []string{"e2e-hosted"}) {
+			return &runner.Result{OK: true}, nil
+		}
+		return &runner.Result{Jobs: []runner.JobResult{
+			{Name: "build", Reason: "exit 1"},
+			{Name: "e2e-hosted", Reason: "exit 1"},
+		}}, nil
+	}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 1 || o.State != "failure" || !slices.Equal(o.Failed, []string{"e2e-hosted"}) {
+		t.Fatalf("outcome %+v", o)
+	}
+}
+
 func TestRunRunStepFailures(t *testing.T) {
 	for _, c := range []struct {
 		name  string

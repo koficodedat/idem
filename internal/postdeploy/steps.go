@@ -268,10 +268,30 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 	}
 	failed := failedJobs(res, names)
 	if i < a.gate {
-		v := notTested(strings.Join(failed, ", ") + " failed")
+		v := notTested(clip(strings.Join(failed, ", "), maxFailedNames) + " failed")
 		return &v
 	}
-	return &verdict{exit: 1, state: "failure", failed: failed}
+	// After the gate point only a job the step named says something about the site. One it pulled in through
+	// needs (an install or build) does not: error, like before the gate point.
+	if named := namedIn(failed, names); len(named) > 0 {
+		return &verdict{exit: 1, state: "failure", failed: named}
+	}
+	v := notTested(clip(strings.Join(failed, ", "), maxFailedNames) + " failed")
+	return &v
+}
+
+// maxFailedNames bounds the job names in the reason of a job the step did not name.
+const maxFailedNames = 80
+
+// namedIn returns the jobs of failed that names lists, in failed's order.
+func namedIn(failed, names []string) []string {
+	var out []string
+	for _, f := range failed {
+		if slices.Contains(names, f) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // run runs a run step; it fails as "run".
