@@ -208,7 +208,12 @@ func trustedLogins(ctx context.Context, gh *github.Client, owner, repo string) (
 			return nil, fmt.Errorf("could not read who owns %s/%s, to know whose idem status to trust: %w", owner, repo, err)
 		}
 	}
-	return verify.Trusted(listed, owner, ownerType)
+	logins, err := verify.Trusted(listed, owner, ownerType)
+	if err != nil {
+		// verify's advice is for Actions; this command reads the environment of this shell.
+		return nil, fmt.Errorf("%s is an organization: export IDEM_TRUSTED=login1,login2 in this shell, naming the logins whose machines may post the idem status", owner)
+	}
+	return logins, nil
 }
 
 // statusPoster posts a commit status that links to a URL. *github.Client satisfies it.

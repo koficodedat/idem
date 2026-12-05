@@ -373,6 +373,9 @@ func TestPostDeployOrganizationWithoutTrustedLoginsRefuses(t *testing.T) {
 	if res.Outcome.Exit != 2 || !strings.Contains(res.Outcome.Reason, "IDEM_TRUSTED") || len(hub.sent()) != 0 {
 		t.Errorf("outcome %+v posts %v, want exit 2 naming IDEM_TRUSTED and no post", res.Outcome, hub.sent())
 	}
+	if r := res.Outcome.Reason; !strings.Contains(r, "export IDEM_TRUSTED=login1,login2") || strings.Contains(r, "repository variable") {
+		t.Errorf("reason %q: it must name the shell, not an Actions variable", r)
+	}
 	t.Setenv("IDEM_TRUSTED", "o")
 	if res, _ := a.PostDeploy(context.Background(), PostDeployOptions{Target: "preview"}); res == nil || res.Outcome.Exit != 0 {
 		t.Errorf("with IDEM_TRUSTED=o: %+v", res)
