@@ -40,6 +40,7 @@ type BusyError struct {
 	OtherHost, OtherVM sched.Pool
 	OtherBelowFloor    bool
 	inVM               bool // a container job: the VM's other load is named too
+	otherMem           bool // other load leaves too little memory, not too little CPU
 }
 
 func (e *BusyError) Error() string { return e.Facts() + ". Push again in a few minutes." }
@@ -57,8 +58,18 @@ func (e *BusyError) Facts() string {
 		if e.inVM {
 			fmt.Fprintf(&b, ", vm %.1f cores %.1f GiB", e.OtherVM.CPU, gibs(e.OtherVM.Mem))
 		}
-		fmt.Fprintf(&b, "; this job needs at least %s cores (asks %.1f)", sched.ShowFloor(e.Floor, 0), e.Ask.CPU)
-		if e.OtherBelowFloor {
+		switch {
+		case e.Floor <= 0: // admission refused before it worked out a floor (critical memory pressure, no reading)
+			fmt.Fprintf(&b, "; this job asks %.1f cores", e.Ask.CPU)
+		case e.Floor >= e.Ask.CPU-1e-9:
+			fmt.Fprintf(&b, "; this job needs %.1f cores", e.Ask.CPU)
+		default:
+			fmt.Fprintf(&b, "; this job needs at least %s cores (asks %.1f)", sched.ShowFloor(e.Floor, 0), e.Ask.CPU)
+		}
+		switch {
+		case e.OtherBelowFloor && e.otherMem:
+			fmt.Fprintf(&b, ", and other load alone leaves less than its %.1f GiB of memory, so no idem job ending lets it in", gibs(e.Ask.Mem))
+		case e.OtherBelowFloor:
 			b.WriteString(", and other load alone leaves less than that, so no idem job ending lets it in")
 		}
 	}
@@ -174,6 +185,7 @@ func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place,
 		seen = &seenAdmission{sm, leases, sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())}
 	}
 	busy.Ask, busy.Floor, busy.OtherBelowFloor, busy.inVM = ask, seen.d.Floor, seen.d.OtherBelowFloor, place == sched.InVM
+	busy.otherMem = seen.d.Kind == sched.KindOtherMem
 	busy.OtherHost, busy.OtherVM = sched.Other(seen.sm, seen.leases)
 }
 

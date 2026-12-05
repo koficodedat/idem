@@ -570,3 +570,28 @@ func TestRecoveredReducedAttemptIsNotAReducedFailure(t *testing.T) {
 		t.Errorf("run outcome %q, want gate", got)
 	}
 }
+
+// A refusal names only what admission knew: with no floor (a critical memory pressure refused the job before one was
+// worked out) it gives the ask alone, and a shortfall of memory is named as memory, not as the CPU floor.
+func TestBusyMessageNamesWhatItKnows(t *testing.T) {
+	noFloor := (&BusyError{Waited: time.Minute, Ask: sched.Pool{CPU: 9, Mem: 4 * gib}}).Error()
+	if strings.Contains(noFloor, "at least") || !strings.Contains(noFloor, "this job asks 9.0 cores") {
+		t.Errorf("%q", noFloor)
+	}
+	m := enforcing(t, func(context.Context) (sched.Sample, error) {
+		s := idle()
+		s.VM.Mem = 14 * gib // other containers leave less than 8 GiB under the VM's 14.45 GiB ceiling
+		return s, nil
+	})
+	m.Queue = 100 * time.Millisecond
+	big := &config.Job{Name: "big", Weight: &config.Weight{CPU: 1, Mem: 8 * gib}}
+	_, err := m.Enter(context.Background(), big, false, nil)
+	var busy *BusyError
+	if !errors.As(err, &busy) || !busy.OtherBelowFloor {
+		t.Fatalf("fixture: %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "less than that") || !strings.Contains(msg, "other load alone leaves less than its 8.0 GiB of memory") {
+		t.Errorf("%q", msg)
+	}
+}
