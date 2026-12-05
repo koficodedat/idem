@@ -15,8 +15,10 @@ import (
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/git"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/ui"
 )
 
@@ -351,4 +353,25 @@ func TestNonRootImageOwnsItsWorkspace(t *testing.T) {
 func readLog(t *testing.T, dir, job string) string {
 	b, _ := os.ReadFile(filepath.Join(dir, job+".log"))
 	return string(b)
+}
+
+// A container job in enforce sees IDEM_CPUS from its grant: 0.85 cores on a one-core machine is "1" (design §4.8.4).
+func TestContainerSeesIdemCPUsFromItsGrant(t *testing.T) {
+	o, _ := setup(t, "  unit:\n    weight: {cpu: 1, mem: 64m}\n    steps: [{run: 'echo \"cpus=${IDEM_CPUS-unset}\"'}]\n")
+	mon, _ := enforceMon(t, func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 1, Mem: 32 << 30}, VMCap: sched.Pool{CPU: 1, Mem: 16 << 30}, MemPressure: 2}, nil
+	}, 30*time.Second)
+	defer mon.Finish(load.RunEnd{OK: true})
+	o.Monitor = mon
+	res, err := Run(context.Background(), o)
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v", err, res)
+	}
+	b, _ := os.ReadFile(res.Jobs[0].LogPath)
+	if !strings.Contains(string(b), "cpus=1\n") {
+		t.Errorf("log:\n%s", b)
+	}
+	if a, _ := mon.Admission("unit"); a.Grant.CPU < 0.85-1e-9 || a.Grant.CPU > 0.85+1e-9 || !a.Limited {
+		t.Errorf("fixture: %+v", a)
+	}
 }

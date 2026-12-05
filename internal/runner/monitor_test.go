@@ -274,31 +274,6 @@ func TestObserveDoesNotRetryAMemoryKill(t *testing.T) {
 	}
 }
 
-func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return roomFor(8), nil }
-	enf, _ := enforceMon(t, take, 5*time.Second)
-	slot, err := enf.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 3.7, Mem: 1 << 30}}, true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer slot.Done(load.JobEnd{OK: true})
-	if got := idemCPUs(enf, "e2e"); got != "3" {
-		t.Errorf("IDEM_CPUS = %q, want 3 (whole cores)", got)
-	}
-	if got := idemCPUs(enf, "unknown"); got != "" {
-		t.Errorf("a job with no slot: %q", got)
-	}
-	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R"}
-	s2, _ := obs.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 3, Mem: 1 << 30}}, true, nil)
-	defer s2.Done(load.JobEnd{OK: true})
-	if got := idemCPUs(obs, "e2e"); got != "" {
-		t.Errorf("observe must not change what a job sees: %q", got)
-	}
-	if got := idemCPUs(nil, "e2e"); got != "" {
-		t.Errorf("nil monitor: %q", got)
-	}
-}
-
 func TestEnforceRefusesWhenAnExclusiveLockStaysHeld(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
 	mon, _ := enforceMon(t, take, 300*time.Millisecond)
@@ -323,5 +298,217 @@ func TestEnforceRefusesWhenAnExclusiveLockStaysHeld(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Errorf("waited %s", time.Since(start))
+	}
+}
+
+// funcExec runs each job's steps through a func of the job's name.
+type funcExec struct{ steps map[string]func() int }
+
+func (f *funcExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	if fn := f.steps[job.Name]; fn != nil {
+		return fn(), nil
+	}
+	return 0, nil
+}
+func (f *funcExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// The reported bug (design §4.8.5): the clock started at the run's first admission and ended the run while a later
+// job was still queued for the machine.
+func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	defer mon.Finish(load.RunEnd{OK: true})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 400ms}\n"+
+		"jobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &funcExec{steps: map[string]func() int{
+		"a": func() int {
+			// Another repo's job takes the whole machine while a runs, and keeps it past the run limit.
+			h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
+			if err != nil {
+				t.Error(err)
+				return 1
+			}
+			go func() { time.Sleep(700 * time.Millisecond); h.Release() }()
+			return 0
+		},
+		"b": func() int { time.Sleep(50 * time.Millisecond); return 0 },
+	}}
+	s := fakeSession(t, o, ex)
+	res, err := s.RunJobs(context.Background(), nil)
+	if err != nil || !res.OK {
+		t.Fatalf("b queued 0.7 s behind another repo with a 0.4 s run limit, and the queue was charged: %v %+v", err, res)
+	}
+}
+
+// In observe nothing waits for the machine, so the clock differs from before only in leaving out lock waits.
+func TestObserveLeavesLockWaitsOffTheClock(t *testing.T) {
+	mon := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil }}
+	defer mon.Finish(load.RunEnd{OK: true})
+	res, err := runHeldLock(t, mon)
+	if err != nil || !res.OK {
+		t.Fatalf("waited 0.7 s for a lock with a 0.4 s run limit, and the wait was charged: %v %+v", err, res)
+	}
+}
+
+// off is exactly as before: the clock starts when the session opens, so a lock wait counts.
+func TestOffModeClockIsUnchanged(t *testing.T) {
+	for name, mon := range map[string]*load.Monitor{"no monitor": nil, "mode off": {Mode: userconfig.Off}} {
+		res, err := runHeldLock(t, mon)
+		if !errors.Is(err, ErrRunDeadline) || res.OK {
+			t.Errorf("%s: the lock wait no longer counts: err = %v", name, err)
+		}
+	}
+}
+
+// runHeldLock runs one exclusive job, with limits.run 400ms, while another repo holds its lock for 700 ms.
+func runHeldLock(t *testing.T, mon *load.Monitor) (*Result, error) {
+	t.Helper()
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 400ms}\njobs: {e2e: {exclusive: e2e, steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, o.Alive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(700 * time.Millisecond); rel() }()
+	s := fakeSession(t, o, &countExec{})
+	return s.RunJobs(context.Background(), nil)
+}
+
+// grantSample is a 12-core host and VM with other cores of other load on the host (ceiling 10.2 cores).
+func grantSample(other float64) func(context.Context) (sched.Sample, error) {
+	return func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: other, Mem: 8 << 30},
+			VMCap: sched.Pool{CPU: 12, Mem: 16 << 30}, MemPressure: 2}, nil
+	}
+}
+
+// enterContainer admits a container job with a declared weight, and leaves its slot until the test ends.
+func enterContainer(t *testing.T, mon *load.Monitor, name string, cpu float64) {
+	t.Helper()
+	slot, err := mon.Enter(context.Background(), &config.Job{Name: name, Weight: &config.Weight{CPU: cpu, Mem: 1 << 30}}, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	t.Cleanup(func() { slot.Done(load.JobEnd{OK: true}) })
+}
+
+func TestIdemCPUsIsTheWholeGrant(t *testing.T) {
+	big, _ := enforceMon(t, grantSample(5.9), 5*time.Second)
+	enterContainer(t, big, "unit", 9)
+	if g := big.Grant("unit").CPU; g < 4.2-1e-9 || g > 4.3 {
+		t.Fatalf("fixture: grant %v, want 4.2 of 9", g)
+	}
+	if got := idemCPUs(big, "unit", false); got != "4" {
+		t.Errorf("granted 4.2 of 9: IDEM_CPUS = %q, want 4 (the grant, not the ask)", got)
+	}
+
+	small, _ := enforceMon(t, func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 1, Mem: 32 << 30}, VMCap: sched.Pool{CPU: 1, Mem: 16 << 30}, MemPressure: 2}, nil
+	}, 5*time.Second)
+	enterContainer(t, small, "lint", 1)
+	if g := small.Grant("lint").CPU; g < 0.85-1e-9 || g > 0.85+1e-9 {
+		t.Fatalf("fixture: grant %v, want 0.85", g)
+	}
+	if got := idemCPUs(small, "lint", false); got != "1" {
+		t.Errorf("granted 0.85: IDEM_CPUS = %q, want 1 (at least one)", got)
+	}
+}
+
+// nativeIdemCPUs runs one native step and returns the IDEM_CPUS it saw, or "unset".
+func nativeIdemCPUs(t *testing.T, mon *load.Monitor) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "cpus")
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {weight: {cpu: 3.7, mem: 1g}, steps: [{run: 'printf %s \"${IDEM_CPUS-unset}\" > \"$OUT\"'}]}}\n")
+	o.Monitor = mon
+	o.Config.Jobs["e2e"].Env = map[string]string{"OUT": out}
+	res, err := Run(context.Background(), o)
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v", err, res)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(8), nil }
+	enf, _ := enforceMon(t, take, 5*time.Second)
+	slot, err := enf.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 3.7, Mem: 1 << 30}}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slot.Done(load.JobEnd{OK: true})
+	if got := idemCPUs(enf, "e2e", true); got != "" {
+		t.Errorf("a native job must never see IDEM_CPUS (design §4.8.7): %q", got)
+	}
+	if got := idemCPUs(enf, "unknown", false); got != "" {
+		t.Errorf("a job with no slot: %q", got)
+	}
+	if got := idemCPUs(nil, "e2e", false); got != "" {
+		t.Errorf("nil monitor: %q", got)
+	}
+
+	// Review focus 2: the sample that reduces a grant in enforce changes nothing a job sees in observe.
+	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: grantSample(5.9), Now: time.Now}
+	enterContainer(t, obs, "unit", 9)
+	if got := idemCPUs(obs, "unit", false); got != "" {
+		t.Errorf("observe must not change what a job sees: %q", got)
+	}
+	if cpus, mem := obs.Limits("unit"); cpus != 0 || mem != 0 {
+		t.Errorf("observe limited the container: %v %d", cpus, mem)
+	}
+
+	// And a native step itself, in enforce, gets none.
+	enf2, _ := enforceMon(t, take, 5*time.Second)
+	if got := nativeIdemCPUs(t, enf2); got != "unset" {
+		t.Errorf("a native step saw IDEM_CPUS=%q in enforce", got)
+	}
+}
+
+// noteView records the view's notes.
+type noteView struct {
+	ui.Plain
+	mu    sync.Mutex
+	notes []string
+}
+
+func (v *noteView) Note(line string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.notes = append(v.notes, line)
+}
+
+func TestReducedGrantSaysSoAtStart(t *testing.T) {
+	run := func(mon *load.Monitor) []string {
+		t.Helper()
+		cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {unit: {weight: {cpu: 9, mem: 1g}, steps: [{run: x}]}}\n"))
+		v := &noteView{Plain: ui.Plain{W: io.Discard}}
+		o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+			View: v, Monitor: mon, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+		if r := runJob(context.Background(), o, &countExec{}, cfg.Jobs["unit"]); !r.OK {
+			t.Fatalf("%+v", r)
+		}
+		return v.notes
+	}
+	enf, _ := enforceMon(t, grantSample(3.2), 5*time.Second)
+	want := "unit: started with 7.0 of 9.0 cores (other load 3.2 cores)"
+	if notes := run(enf); len(notes) != 1 || notes[0] != want {
+		t.Errorf("notes %q, want [%q]", notes, want)
+	}
+	whole, _ := enforceMon(t, grantSample(0), 5*time.Second)
+	if notes := run(whole); len(notes) != 0 {
+		t.Errorf("a whole grant says nothing: %q", notes)
+	}
+	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: grantSample(3.2), Now: time.Now}
+	if notes := run(obs); len(notes) != 0 {
+		t.Errorf("observe says nothing a job would notice: %q", notes)
 	}
 }

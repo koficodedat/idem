@@ -28,8 +28,8 @@ type Session struct {
 	cleanup   func()
 	runCtx    context.Context // ends with the run clock or a fatal job
 	cancelRun context.CancelCauseFunc
-	stopClock func()
-	info      Result // the image a container session runs: Platform, Digest, Index
+	clock     *workClock // limits.run; nil when the session has none
+	info      Result     // the image a container session runs: Platform, Digest, Index
 
 	mu      sync.Mutex
 	state   map[string]*JobResult // every job decided in this session
@@ -67,9 +67,11 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
 	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
 	o.abort = s.cancelRun
-	o.startClock, s.stopClock = runClock(o, s.cancelRun)
-	if !o.Monitor.Enforcing() {
-		o.startClock()
+	s.clock = runClock(o, s.cancelRun)
+	if o.Monitor.Enabled() {
+		o.work = s.clock.Begin // each job's working time, from its first step to the release of its lease
+	} else {
+		s.clock.Begin() // off: from here, as before (design §4.8.5); never ended
 	}
 	s.o = o
 	if o.Native {
@@ -85,35 +87,14 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	return s, nil
 }
 
-// runClock returns the func that starts the run's limit (once) and the func that stops it. limits.run counts from
-// the first admission when jobs wait for room (enforce), from Open otherwise: time spent queued for the machine is
-// never part of it (design §4.8.3). A negative RunLimit means no clock.
-func runClock(o Options, cancel context.CancelCauseFunc) (start, stop func()) {
+// runClock is the run's limits.run clock: RunLimit when set, else the config's. A negative RunLimit means no clock
+// (nil): a post-deploy target has its own.
+func runClock(o Options, cancel context.CancelCauseFunc) *workClock {
 	limit := o.RunLimit
 	if limit == 0 {
 		limit = o.Config.Limits.Run
 	}
-	if limit < 0 {
-		return func() {}, func() {}
-	}
-	var once sync.Once
-	var mu sync.Mutex
-	var clock *time.Timer
-	start = func() {
-		once.Do(func() {
-			mu.Lock()
-			clock = time.AfterFunc(limit, func() { cancel(runDeadline{limit}) })
-			mu.Unlock()
-		})
-	}
-	stop = func() {
-		mu.Lock()
-		if clock != nil {
-			clock.Stop()
-		}
-		mu.Unlock()
-	}
-	return start, stop
+	return newWorkClock(limit, time.Now, cancel)
 }
 
 // Close removes the workspace and the containers (unless Keep) and stops the run clock. It is safe to call twice.
@@ -124,7 +105,7 @@ func (s *Session) Close() {
 		s.closed = true
 		s.mu.Unlock()
 		s.cancelRun(nil) // first: cleanup uses its own context
-		s.stopClock()
+		s.clock.stop()
 		s.cleanup()
 	})
 }

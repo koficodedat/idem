@@ -91,8 +91,10 @@ type Options struct {
 	// RunLimit replaces limits.run when positive. Negative means no run clock at all (a target has its own).
 	RunLimit time.Duration
 
-	startClock func()      // starts the limits.run clock (at the first admission in enforce mode)
-	abort      func(error) // ends the run with a cause
+	// work marks a job as working on the run clock until the func it returns is called (enforce and observe). nil in
+	// off, where the clock runs from Open as before, and when there is no clock.
+	work  func() (end func())
+	abort func(error) // ends the run with a cause
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -243,16 +245,19 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
-		if o.startClock != nil {
-			o.startClock()
-		}
 		if !started {
 			o.View.Started(job.Name)
 			started = true
 		}
+		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
+			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
+		}
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested = false, "", false, nil, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
+		// On the run clock from the first step to the release of the lease (design §4.8.5): waits for the lock or the
+		// machine are not.
+		endWork := o.beginWork()
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))
 			code, err := ex.step(jctx, job, attempt*1000+i, step, logf)
@@ -290,6 +295,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			r.Outputs = outs
 		}
 		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource})
+		endWork()
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
 		}
@@ -362,6 +368,17 @@ type executor interface {
 	finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error)
 }
 
+// beginWork puts a job on the run clock; the func it returns takes it off.
+func (o Options) beginWork() func() {
+	if o.work == nil {
+		return func() {}
+	}
+	if end := o.work(); end != nil {
+		return end
+	}
+	return func() {}
+}
+
 // pause starts a wait that a target's clock leaves out; the func it returns ends it.
 func (o Options) pause() func() {
 	if o.Pause == nil {
@@ -397,11 +414,11 @@ func (e *oomError) Error() string {
 	return "killed: out of memory"
 }
 
-// idemCPUs is the whole number of cores in a job's grant, exposed to its steps as IDEM_CPUS so a test runner's
-// worker count follows the grant (design §4.8.4). Empty unless the scheduler enforces: observe changes nothing a
-// job can see.
-func idemCPUs(m *load.Monitor, job string) string {
-	if !m.Enforcing() {
+// idemCPUs is the whole number of cores in a container job's grant, at least 1, exposed to its steps as IDEM_CPUS
+// so a test runner's worker count follows the grant (design §4.8.4). Empty unless the scheduler enforces (observe
+// changes nothing a job can see), and always empty for a native job, which has no grant (design §4.8.7).
+func idemCPUs(m *load.Monitor, job string, native bool) string {
+	if native || !m.Enforcing() {
 		return ""
 	}
 	w := m.Grant(job).CPU
@@ -446,9 +463,7 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 	for k, v := range jobEnv(n.o.Config, n.o.Env, job, s, n.o.Tree) {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	if c := idemCPUs(n.o.Monitor, job.Name); c != "" {
-		cmd.Env = append(cmd.Env, "IDEM_CPUS="+c)
-	}
+	// No IDEM_CPUS: a native step has no grant and no CPU quota (design §4.8.7).
 	err := cmd.Run()
 	if cmd.Process != nil {
 		reapGroup(cmd.Process.Pid)
@@ -625,7 +640,7 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 		spec.Env["SSL_CERT_FILE"] = "/etc/idem/ca.pem"
 	}
 	spec.CPUs, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
-	if n := idemCPUs(c.o.Monitor, job.Name); n != "" {
+	if n := idemCPUs(c.o.Monitor, job.Name, false); n != "" {
 		spec.Env["IDEM_CPUS"] = n
 	}
 	c.track(spec.Name)
