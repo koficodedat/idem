@@ -68,10 +68,12 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
 	o.abort = s.cancelRun
 	s.clock = runClock(o, s.cancelRun)
-	if o.Monitor.Enabled() {
+	if o.Monitor.Enforcing() {
 		o.work = s.clock.Begin // each job's working time, from its first step to the release of its lease
 	} else {
-		s.clock.Begin() // off: from here, as before (design §4.8.5); never ended
+		// off and observe: from here, as before (design §4.8.5); never ended. In observe nothing else bounds a wait
+		// for an exclusive lock, so the clock must.
+		s.clock.Begin()
 	}
 	s.o = o
 	if o.Native {

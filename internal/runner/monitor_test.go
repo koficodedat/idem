@@ -343,39 +343,50 @@ func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
 	}
 }
 
-// In observe nothing waits for the machine, so the clock differs from before only in leaving out lock waits.
-func TestObserveLeavesLockWaitsOffTheClock(t *testing.T) {
-	mon := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
-		Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil }}
+// In enforce a wait for an exclusive lock is off the clock: it is bounded by limits.queue instead (design §4.8.5).
+func TestEnforceLeavesLockWaitsOffTheClock(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 20*time.Second)
 	defer mon.Finish(load.RunEnd{OK: true})
-	res, err := runHeldLock(t, mon)
+	res, err := runHeldLock(t, mon, 500*time.Millisecond)
 	if err != nil || !res.OK {
-		t.Fatalf("waited 0.7 s for a lock with a 0.4 s run limit, and the wait was charged: %v %+v", err, res)
+		t.Fatalf("waited 0.5 s for a lock with a 0.2 s run limit, and the wait was charged: %v %+v", err, res)
 	}
 }
 
-// off is exactly as before: the clock starts when the session opens, so a lock wait counts.
-func TestOffModeClockIsUnchanged(t *testing.T) {
-	for name, mon := range map[string]*load.Monitor{"no monitor": nil, "mode off": {Mode: userconfig.Off}} {
-		res, err := runHeldLock(t, mon)
+// off and observe are exactly as before: the clock starts when the session opens, so a lock wait counts. In
+// observe nothing else bounds a lock wait, so a holder that never lets go must still end the run at limits.run.
+func TestOffAndObserveClockStartsAtOpen(t *testing.T) {
+	observe := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil }}
+	defer observe.Finish(load.RunEnd{})
+	for name, mon := range map[string]*load.Monitor{"no monitor": nil, "mode off": {Mode: userconfig.Off}, "observe": observe} {
+		res, err := runHeldLock(t, mon, 0)
 		if !errors.Is(err, ErrRunDeadline) || res.OK {
-			t.Errorf("%s: the lock wait no longer counts: err = %v", name, err)
+			t.Errorf("%s: a lock held for good did not end the run at limits.run: err = %v", name, err)
 		}
 	}
 }
 
-// runHeldLock runs one exclusive job, with limits.run 400ms, while another repo holds its lock for 700 ms.
-func runHeldLock(t *testing.T, mon *load.Monitor) (*Result, error) {
+// runHeldLock runs one exclusive job with limits.run 200ms while another repo holds its lock for hold, or, when hold
+// is 0, until the test ends. The run itself is given at most 5 s, so a run with no clock fails instead of hanging.
+func runHeldLock(t *testing.T, mon *load.Monitor, hold time.Duration) (*Result, error) {
 	t.Helper()
-	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 400ms}\njobs: {e2e: {exclusive: e2e, steps: [{run: x}]}}\n")
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {e2e: {exclusive: e2e, steps: [{run: x}]}}\n")
 	o.Monitor = mon
 	rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, o.Alive, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { time.Sleep(700 * time.Millisecond); rel() }()
+	if hold > 0 {
+		go func() { time.Sleep(hold); rel() }()
+	} else {
+		t.Cleanup(rel)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	s := fakeSession(t, o, &countExec{})
-	return s.RunJobs(context.Background(), nil)
+	return s.RunJobs(ctx, nil)
 }
 
 // grantSample is a 12-core host and VM with other cores of other load on the host (ceiling 10.2 cores).

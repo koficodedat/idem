@@ -6,10 +6,10 @@ import (
 	"time"
 )
 
-// workClock is limits.run (design §4.8.5): it counts only time in which at least one job of the run is working, from
-// the start of its first step to the release of its lease. Time in which every unfinished job is queued, for the
-// machine or for an exclusive lock, is left out: the clock pauses and resumes. So the run deadline can fall only
-// while a job is working.
+// workClock is limits.run (design §4.8.5). In enforce it counts only time in which at least one job of the run is
+// working, from the start of its first step to the release of its lease. Time in which every unfinished job is
+// queued, for the machine or for an exclusive lock, is left out: the clock pauses and resumes, so the run deadline
+// can fall only while a job is working. In off and observe the session begins it once at Open and never ends it.
 type workClock struct {
 	mu      sync.Mutex
 	now     func() time.Time

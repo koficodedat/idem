@@ -45,8 +45,9 @@ delays or limits a run. `scheduler: enforce` makes jobs wait for room (by defaul
 to its weight, refuses a run that waits past `limits.queue` with exit 3, and retries a memory kill once.
 Planned (design §4.8.3–4.8.5, not yet implemented): a container job whose whole CPU weight does not fit may start
 with fewer cores, but only when at least its floor (a quarter of its weight but at least 2 cores, never more than the weight) fits and its memory
-fits too; otherwise it waits as before. Native runs and `idem lock` always wait for their whole weight, and
-`limits.run` will count only time in which a job is working.
+fits too; otherwise it waits as before. Native runs and `idem lock` always wait for their whole weight, and in
+`enforce` `limits.run` will count only time in which a job is working (in `observe` and `off` it runs from the
+start of the run, as now).
 
 ```sh
 idem load             # capacity, what idem and everything else is using, who is running, the queue

@@ -91,8 +91,8 @@ type Options struct {
 	// RunLimit replaces limits.run when positive. Negative means no run clock at all (a target has its own).
 	RunLimit time.Duration
 
-	// work marks a job as working on the run clock until the func it returns is called (enforce and observe). nil in
-	// off, where the clock runs from Open as before, and when there is no clock.
+	// work marks a job as working on the run clock until the func it returns is called (enforce only). nil in off
+	// and observe, where the clock runs from Open as before.
 	work  func() (end func())
 	abort func(error) // ends the run with a cause
 }
@@ -255,8 +255,8 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested = false, "", false, nil, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
-		// On the run clock from the first step to the release of the lease (design §4.8.5): waits for the lock or the
-		// machine are not.
+		// In enforce, on the run clock from the first step to the release of the lease (design §4.8.5): waits for
+		// the lock or the machine are not.
 		endWork := o.beginWork()
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))

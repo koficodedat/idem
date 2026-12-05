@@ -143,7 +143,7 @@ jobs:
     uses: idem/secrets          # built-in: gitleaks over the pushed range (§4.6)
 
 limits:
-  run: 9m                       # time in which a job of the run is working (§4.8.5): queue waits, lock waits and the image pull are left out; default 9m
+  run: 9m                       # enforce: time in which a job of the run is working, queue and lock waits left out; off, observe: from the run's start (§4.8.5); the image pull is never in it; default 9m
   job: 5m                       # default per job; a job's `timeout` overrides (lock waits excluded)
   queue: 15m                    # optional: this repo's longest wait for the machine (§4.8.5), then exit 3; unset means the user config's queue (default 15m)
 ```
@@ -314,8 +314,8 @@ the live view, logs and locks, writes a run record marked native, never a pass r
 > was not oversized, so it waited. The run clock had started at the run's first admission, `limits.run` (9m) is
 > shorter than `limits.queue` (15m), and the run deadline cancelled the queued job: a failure was posted for a job
 > that never started, which 4.8.5 says must be exit 3. Changed: a job that does not fit whole may start with a
-> smaller CPU **grant** (4.8.3); the learned weight no longer comes from uncapped burst peaks (4.8.4); the run clock
-> counts only time in which a job of the run is working, a job still queued after `limits.queue` ends the run as
+> smaller CPU **grant** (4.8.3); the learned weight no longer comes from uncapped burst peaks (4.8.4); in `enforce` the
+> run clock counts only time in which a job of the run is working, a job still queued after `limits.queue` ends the run as
 > `machine-busy`, and a job that never started is never reported as failed (4.8.5). Unchanged: the 85% ceiling,
 > FIFO without backfill, the memory rules, the config keys. No `.idem.yml` change: a repo gets this by upgrading
 > idem.
@@ -487,7 +487,7 @@ ends the wait, the run is an ordinary failed run: it writes its run record (so t
 for the sha, §6.4), posts the failure status §7.1 requires (superseding an earlier success, so verify and
 `idem status` see it), and exits 1. The queued job is recorded as **not started** and is not named in `failed:`.
 
-**The run clock.** `limits.run` counts only time in which at least one job of the run is **working**: from the
+**The run clock.** In `enforce`, `limits.run` counts only time in which at least one job of the run is **working**: from the
 start of its first step's container (a native job's first step process) to the release of its lease. Time in
 which every unfinished job of the run is queued, for the machine or for an exclusive lock, is not counted: the
 clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
@@ -495,8 +495,10 @@ while a later job queued, so `limits.run` (9m) could end a run whose last job wa
 deadline can fall only while a job is working. It stops the working jobs, which are cancelled at the deadline (a
 failure, as before, 4.8.9); a job still queued at that moment is recorded as **not started** and is never named
 in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
-per wait. The rule holds in `enforce` and `observe` (where nothing waits for the machine, so it differs from
-before only in leaving out lock waits); `off` is unchanged. The image pull stays outside the clock (§4.2).
+per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
+counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
+only, and a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05). The image pull
+stays outside the clock in every mode (§4.2).
 
 #### 4.8.6 Failure classes
 
@@ -697,8 +699,8 @@ on the commit has posted `pending` since (or the statuses cannot be read), it po
 and exits 2, so a stale result never lands over a newer attempt. A `--url` run exits 0 when every step passes
 (and 1 or 2 as above), though it posts nothing.
 
-**Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits (the rule
-`limits.run` follows in §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
+**Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits in every
+mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
 `limits.run` does not apply to a target.
 
 **Status.** Context `idem/<target>`, with the target's URL, expanded, as `target_url`. Description, same grammar as §7.1:
