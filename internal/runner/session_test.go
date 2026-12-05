@@ -318,17 +318,25 @@ func TestRunScriptIsASyntheticJob(t *testing.T) {
 	}
 }
 
+// After Close nothing reaches the executor: a container step would start `docker run` on a removed volume, which
+// Docker recreates without labels, and nothing would clean either up.
 func TestCloseEndsTheSession(t *testing.T) {
-	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: 'true'}]}}\n")
-	s, err := Open(context.Background(), o)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ex := &countExec{files: map[string]string{"a": "x"}}
+	s := fakeSession(t, sessionOptions(t, sessionYAML), ex)
+	ctx := context.Background()
 	s.Close()
 	s.Close() // twice is safe
-	res, err := s.RunJobs(context.Background(), nil)
-	if err == nil || res.OK {
-		t.Errorf("a batch after Close: %v %+v", err, res)
+	if res, err := s.RunJobs(ctx, []string{"build"}); err == nil || (res != nil && res.OK) {
+		t.Errorf("RunJobs after Close: %v %+v", err, res)
+	}
+	if r := s.RunScript(ctx, "check", "true"); r.OK || !strings.Contains(r.Reason, "session closed") {
+		t.Errorf("RunScript after Close: %+v", r)
+	}
+	if _, err := s.ReadFile(ctx, "a"); err == nil || !strings.Contains(err.Error(), "session closed") {
+		t.Errorf("ReadFile after Close: %v", err)
+	}
+	if len(ex.jobs) != 0 || len(ex.reads) != 0 {
+		t.Errorf("the executor was called after Close: steps %v reads %v", ex.steps, ex.reads)
 	}
 }
 

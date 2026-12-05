@@ -18,7 +18,9 @@ import (
 )
 
 // Session is one workspace that serves several batches of jobs: a run is one session with one batch, a post-deploy
-// target one session with a batch per `jobs` step (design §4.9). Within a session a job runs at most once.
+// target one session with a batch per `jobs` step (design §4.9). Within a session a job runs at most once. Its calls
+// run one after another: Close in particular must not overlap a running call, since it removes the workspace that
+// call uses.
 type Session struct {
 	o         Options // with the run clock and abort wired in
 	ex        executor
@@ -31,7 +33,18 @@ type Session struct {
 	mu      sync.Mutex
 	state   map[string]*JobResult // every job decided in this session
 	scripts map[string]bool       // names RunScript has used
-	closed  sync.Once
+	closed  bool                  // set by Close: no later call reaches the executor
+	close   sync.Once
+}
+
+// errSessionClosed is what a call after Close returns. It never reaches the executor: a container step would start
+// `docker run` on the removed volume, which Docker would recreate without labels, and nothing would remove either.
+var errSessionClosed = errors.New("session closed")
+
+func (s *Session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 // Open pulls the network holder and builds the executor: in container mode, the workspace volume holding the
@@ -102,12 +115,15 @@ func runClock(o Options, cancel context.CancelCauseFunc) (start, stop func()) {
 }
 
 // Close removes the workspace and the containers (unless Keep) and stops the run clock. It is safe to call twice.
-// A batch started after Close fails at once ("run stopped").
+// RunJobs, RunScript and ReadFile called after Close return a "session closed" error without running anything.
 func (s *Session) Close() {
-	s.closed.Do(func() {
-		s.cleanup()
+	s.close.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.cancelRun(nil) // first: cleanup uses its own context
 		s.stopClock()
-		s.cancelRun(nil)
+		s.cleanup()
 	})
 }
 
@@ -143,6 +159,9 @@ func (s *Session) sync(c *call) {
 // listed again so the Result names it, and its dependents are skipped. Like Run, it returns an error only when the
 // batch could not start or was cut short.
 func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) {
+	if s.isClosed() {
+		return nil, errSessionClosed
+	}
 	started := time.Now()
 	o := s.o
 	p, err := plan.Build(o.Config, o.Mode, names)
@@ -234,6 +253,9 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 // timeout, through the same queue, locks, logs and view as a job. A name already used by a job of the config or
 // an earlier script gets a suffix ("-2"), so each has its own log and containers; the result carries it.
 func (s *Session) RunScript(ctx context.Context, name, script string) JobResult {
+	if s.isClosed() {
+		return JobResult{Name: name, Reason: errSessionClosed.Error()}
+	}
 	job := &config.Job{Name: s.scriptName(name), Network: true, Steps: []config.Step{{Run: script}}}
 	c := s.begin(ctx)
 	defer c.end()
@@ -266,6 +288,9 @@ func (s *Session) ReadFile(ctx context.Context, rel string) ([]byte, error) {
 	clean, err := workspacePath(rel)
 	if err != nil {
 		return nil, err
+	}
+	if s.isClosed() {
+		return nil, errSessionClosed
 	}
 	fr, ok := s.ex.(fileReader)
 	if !ok {
