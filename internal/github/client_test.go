@@ -207,3 +207,13 @@ func TestPullDecodesStateAndHead(t *testing.T) {
 		t.Fatalf("%+v, %v", p, err)
 	}
 }
+
+func TestPullDecodesBase(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"number":9,"state":"open","head":{"sha":"` + sha + `"},"base":{"ref":"main","repo":{"full_name":"o/r"}}}`))
+	})
+	p, err := c.Pull(context.Background(), "o", "r", 9)
+	if err != nil || p.Base.Ref != "main" || p.Base.Repo.FullName != "o/r" {
+		t.Fatalf("%+v, %v", p, err)
+	}
+}

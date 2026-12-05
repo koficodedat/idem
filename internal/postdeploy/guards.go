@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/verify"
@@ -99,16 +100,33 @@ func checkPullRequest(ctx context.Context, in GuardInput, head string) (int, err
 	if err != nil {
 		return 0, err
 	}
-	pr := 0
+	want := in.Owner + "/" + in.Repo
+	var matches []int
+	var seen []string
 	for _, p := range pulls {
-		if p.State == "open" && p.Head.Sha == head {
-			pr = p.Number
-			break
+		if p.State != "open" || p.Head.Sha != head {
+			continue
 		}
+		if p.Base.Ref != in.DefaultBranch || !strings.EqualFold(p.Base.Repo.FullName, want) {
+			seen = append(seen, fmt.Sprintf("#%d into %s:%s", p.Number, bound(p.Base.Repo.FullName), bound(p.Base.Ref)))
+			continue
+		}
+		matches = append(matches, p.Number)
 	}
-	if pr == 0 {
-		return 0, refuse("no open pull request in %s/%s has %s as its head: push this commit and run `gh pr create`. Targets use `origin` only, so a clone whose origin is a fork finds no pull request here", in.Owner, in.Repo, head)
+	if len(matches) > 1 {
+		var nums []string
+		for _, n := range matches {
+			nums = append(nums, fmt.Sprintf("#%d", n))
+		}
+		return 0, refuse("more than one open pull request into %s:%s has %s as its head (%s): close all but one, then run idem again", want, in.DefaultBranch, head, strings.Join(nums, ", "))
 	}
+	if len(matches) == 0 && len(seen) > 0 {
+		return 0, refuse("open pull requests have %s as their head, but none targets %s:%s (%s): retarget one to %s, or open a pull request into it with `gh pr create --base %s`", head, want, in.DefaultBranch, strings.Join(seen, ", "), in.DefaultBranch, in.DefaultBranch)
+	}
+	if len(matches) == 0 {
+		return 0, refuse("no open pull request in %s has %s as its head: push this commit and run `gh pr create`. Targets use `origin` only, so a clone whose origin is a fork finds no pull request here", want, head)
+	}
+	pr := matches[0]
 	base, err := originDefault(in)
 	if err != nil {
 		return 0, err
@@ -154,4 +172,12 @@ func Recheck(ctx context.Context, in GuardInput, s Subject) error {
 		return refuse("the head of pull request #%d moved from %s to %s during the run: run `idem run` on the new head, then run idem again", s.PR, s.Sha, p.Head.Sha)
 	}
 	return nil
+}
+
+// bound limits text from the API before it goes into a message.
+func bound(s string) string {
+	if len(s) > 40 {
+		return s[:40] + "..."
+	}
+	return s
 }

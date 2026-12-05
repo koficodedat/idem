@@ -238,6 +238,12 @@ type Pull struct {
 	Head           struct {
 		Sha string `json:"sha"`
 	} `json:"head"`
+	Base struct {
+		Ref  string `json:"ref"`
+		Repo struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"base"`
 }
 
 // PullsForCommit lists pull requests associated with a commit.

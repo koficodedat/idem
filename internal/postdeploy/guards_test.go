@@ -56,6 +56,8 @@ func (a *guardAPI) Pull(context.Context, string, string, int) (github.Pull, erro
 func openPull(n int, sha string) github.Pull {
 	p := github.Pull{Number: n, State: "open"}
 	p.Head.Sha = sha
+	p.Base.Ref = "main"
+	p.Base.Repo.FullName = "o/r"
 	return p
 }
 
@@ -133,8 +135,8 @@ func TestGuardNoOpenPR(t *testing.T) {
 
 func TestGuardClosedPRIgnored(t *testing.T) {
 	in, _, a := prInput()
-	a.pulls = []github.Pull{{Number: 7, State: "closed"}}
-	a.pulls[0].Head.Sha = shaA
+	a.pulls = []github.Pull{openPull(7, shaA)}
+	a.pulls[0].State = "closed"
 	_, err := CheckGuards(context.Background(), in)
 	wantGuard(t, err, "no open pull request")
 }
@@ -259,4 +261,44 @@ func TestGuardRecheckPush(t *testing.T) {
 	}
 	g.refs["origin/main"] = shaB
 	wantGuard(t, Recheck(context.Background(), in, s), "moved", "origin/main")
+}
+
+func TestGuardStackedPRRefused(t *testing.T) {
+	in, _, a := prInput()
+	a.pulls[0].Base.Ref = "release"
+	_, err := CheckGuards(context.Background(), in)
+	wantGuard(t, err, "release", "main", "#7")
+}
+
+func TestGuardOtherBaseRepoRefused(t *testing.T) {
+	in, _, a := prInput()
+	a.pulls[0].Base.Repo.FullName = "x/r"
+	_, err := CheckGuards(context.Background(), in)
+	wantGuard(t, err, "x/r", "o/r")
+}
+
+func TestGuardBaseRepoCaseInsensitive(t *testing.T) {
+	in, _, a := prInput()
+	a.pulls[0].Base.Repo.FullName = "O/R"
+	if _, err := CheckGuards(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGuardTwoMatchingPRsRefused(t *testing.T) {
+	in, _, a := prInput()
+	a.pulls = append(a.pulls, openPull(8, shaA))
+	_, err := CheckGuards(context.Background(), in)
+	wantGuard(t, err, "#7", "#8", "close all but one")
+}
+
+func TestGuardMatchAmongOthersPasses(t *testing.T) {
+	in, _, a := prInput()
+	stacked := openPull(5, shaA)
+	stacked.Base.Ref = "release"
+	a.pulls = []github.Pull{stacked, openPull(7, shaA), openPull(9, shaB)}
+	s, err := CheckGuards(context.Background(), in)
+	if err != nil || s.PR != 7 {
+		t.Fatalf("%+v, %v", s, err)
+	}
 }
