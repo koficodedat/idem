@@ -80,7 +80,7 @@ func ExecRun(ctx context.Context, name string, args ...string) ([]byte, error) {
 func Take(ctx context.Context) (sched.Sample, error) { return TakeWith(ctx, Options{}) }
 
 // TakeWith is Take with injectable inputs. It returns whatever it could read together with an error naming
-// every part it could not, so a caller can use the partial sample (observe) or refuse (enforce); sched.Decide
+// every part it could not, so a caller can use the partial sample (observe) or refuse (enforce); sched.Admission
 // itself refuses a sample whose capacities are missing.
 func TakeWith(ctx context.Context, o Options) (sched.Sample, error) {
 	var s sched.Sample

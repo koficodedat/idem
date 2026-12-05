@@ -29,6 +29,9 @@ type Store struct {
 	Alive lock.Alive
 	// Sample reads the machine. Nil means no reading, which Decide refuses on.
 	Sample func(context.Context) (Sample, error)
+	// Decorate, when set, rewrites a waiting reason before it is written to the ticket and passed to note, so
+	// `idem status` and the waiter say the same. It runs under the admit lock: it must be quick and must not take it.
+	Decorate func(why string) string
 
 	// Zero values mean the §4.8.3 defaults: admissions 3 s apart, a 5 s heartbeat, polling from 1 s to 5 s.
 	Spacing, Heartbeat, PollMin, PollMax time.Duration
@@ -426,6 +429,9 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	note := func(w waiting, floor float64) (*Handle, waiting, error) {
 		if floor > 0 {
 			t.floor = floor
+		}
+		if s.Decorate != nil {
+			w.why = s.Decorate(w.why)
 		}
 		if w.why != t.why {
 			t.why = w.why

@@ -90,12 +90,3 @@ func TestWritableChecksRealCreation(t *testing.T) {
 		t.Error("a path under a file is not writable")
 	}
 }
-
-func TestQueuedWhyEndsTheStatusLine(t *testing.T) {
-	if got := queuedWhy("host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)"); got != ": host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)" {
-		t.Errorf("%q", got)
-	}
-	if queuedWhy("") != "" {
-		t.Error("a ticket from an older idem has no reason")
-	}
-}

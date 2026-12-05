@@ -711,3 +711,18 @@ func TestNonHeadWaiterSaysWhoIsAheadWithJobAndAge(t *testing.T) {
 		t.Errorf("the ticket must carry the note: %q", inFile)
 	}
 }
+
+func TestOlderTicketFileReadsWithZeroValues(t *testing.T) {
+	s := fastStore(t.TempDir())
+	if err := os.MkdirAll(s.ticketDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"Holder":{"PID":%d,"RunID":"r9","Repo":"gamma","Sha":"abc","Since":"%s"}}`, os.Getpid(), time.Now().UTC().Format(time.RFC3339))
+	if err := os.WriteFile(s.ticketDir()+"/0000000001-aaaa", []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := s.Waiting()
+	if len(w) != 1 || w[0].Repo != "gamma" || w[0].Why != "" || w[0].AskCPU != 0 || w[0].Floor != 0 || w[0].Job != "" {
+		t.Errorf("%+v", w)
+	}
+}

@@ -241,7 +241,11 @@ func newStatus() *cobra.Command {
 				fmt.Fprintf(w, "latest full run: %s, %s%s\n", rep.Latest.At.Local().Format("2006-01-02 15:04"), map[bool]string{true: "passed", false: "failed"}[rep.Latest.OK], failedNote(rep.Latest.Failed))
 			}
 			for _, q := range rep.Queue {
-				fmt.Fprintf(w, "queued: %s @ %s is waiting for the machine, position %d%s (idem load shows who has it)\n", q.Repo, short7(q.Sha), q.Position, queuedWhy(q.Why))
+				if q.Why != "" {
+					fmt.Fprintf(w, "queued: %s (idem load shows who has it)\n", q.Why)
+					continue
+				}
+				fmt.Fprintf(w, "queued: %s @ %s is waiting for the machine, position %d (idem load shows who has it)\n", q.Repo, short7(q.Sha), q.Position)
 			}
 			switch {
 			case rep.GHState == "":
@@ -255,14 +259,6 @@ func newStatus() *cobra.Command {
 	c.Flags().BoolVar(&asJSON, "json", false, "print JSON")
 	c.Flags().StringVar(&compare, "compare", "", "compare output checksums with another machine's pass record file")
 	return c
-}
-
-// queuedWhy is a waiter's reason as the tail of its status line.
-func queuedWhy(why string) string {
-	if why == "" {
-		return ""
-	}
-	return ": " + why
 }
 
 func reusedNote(p *record.Pass) string {

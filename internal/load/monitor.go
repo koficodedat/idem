@@ -352,7 +352,7 @@ func (m *Monitor) pollOnce() {
 		return out
 	}
 	if m.Take != nil {
-		sm, _ := m.Take(ctx) // partial readings are kept; Decide names what is missing
+		sm, _ := m.Take(ctx) // partial readings are kept; Admission names what is missing
 		m.mu.Lock()
 		m.last, m.haveLast = sm, true
 		m.mu.Unlock()

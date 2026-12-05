@@ -109,8 +109,11 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 		}
 		return d
 	}
-	h, err := m.Store.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
-		why += m.freeNote(why, place, ask)
+	// The free figure goes through the store so the ticket, and so `idem status`, carries it too. freeNote takes
+	// m.mu, and nothing holds m.mu while taking the admit lock, so the lock order is safe.
+	st := m.Store
+	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
+	h, err := st.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
 		last = why
 		if wait != nil {
 			wait(why)

@@ -397,7 +397,9 @@ func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
 	defer ahead.Cancel()
 	got := make(chan string, 1)
 	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		_, _ = m.Enter(ctx, e2e, false, func(w string) {
 			select {
 			case got <- w:
@@ -406,7 +408,20 @@ func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
 		})
 	}()
 	why := <-got
+	var inFile string
+	for i := 0; i < 200 && !strings.Contains(inFile, "; 2.2 cores free"); i++ {
+		for _, w := range m.Store.Waiting() {
+			if w.RunID == "R1" {
+				inFile = w.Why
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancel()
+	<-finished
+	if !strings.Contains(inFile, "; 2.2 cores free, needs at least 2.3") {
+		t.Errorf("idem status reads the ticket, which must carry the free figure: %q", inFile)
+	}
 	if !strings.HasPrefix(why, "queued behind gamma unit") || !strings.Contains(why, "; 2.2 cores free, needs at least 2.3") {
 		t.Errorf("%q", why)
 	}
