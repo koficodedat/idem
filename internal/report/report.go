@@ -32,7 +32,13 @@ type Repo struct {
 	// CancelledDeadlineRate is the share of runs that limits.run cut short.
 	CancelledDeadlineRate float64 `json:"cancelledDeadlineRate"`
 	LoadAffectedRunRate   float64 `json:"loadAffectedRunRate"`
-	Jobs                  []Job   `json:"jobs"`
+	// MachineBusyRate is the share of runs refused for room (enforce, limits.queue). OtherBelowFloorBusy counts the
+	// refused job lines where other load alone left less than the floor: those are not idem's to fix (4.8.10).
+	MachineBusyRate     float64 `json:"machineBusyRate"`
+	OtherBelowFloorBusy int     `json:"otherBelowFloorBusy"`
+	// JobsNotStarted sums the jobs the run ended before they started. They are neither failures nor busy runs.
+	JobsNotStarted int   `json:"jobsNotStarted,omitempty"`
+	Jobs           []Job `json:"jobs"`
 }
 
 // Job is one job's figures over the period.
@@ -48,7 +54,31 @@ type Job struct {
 	OverlapRate      float64 `json:"overlapRate"`      // another idem job was running when it started
 	LoadAffectedRate float64 `json:"loadAffectedRate"` // of this job's runs
 	WouldDelayRate   float64 `json:"wouldDelayRate"`   // the ceiling would have made it wait
+
+	// Grant figures come from enforce lines only (4.8.10). A reduced run has 0 < grant < ask.
+	ReducedGrantRuns int `json:"reducedGrantRuns"`
+	// GrantToAskMedian is the median of grant over ask for the reduced runs.
+	GrantToAskMedian float64 `json:"grantToAskMedian"`
+	ReducedP50S      float64 `json:"reducedP50S"`
+	// UnthrottledP50S is the p50 duration of runs with no CPU limit or not throttled.
+	UnthrottledP50S float64  `json:"unthrottledP50S"`
+	AskRows         AskRows  `json:"askRows"`
+	Signals         []string `json:"signals,omitempty"`
 }
+
+// AskRows counts runs in each row of the learned-ask table (4.8.4).
+type AskRows struct {
+	Uncapped  int `json:"uncapped"`
+	Throttled int `json:"throttled"`
+	Mostly    int `json:"mostly"`
+}
+
+// Tuning signals (4.8.10) and how many runs of each kind they need.
+const (
+	minSignalRuns   = 10
+	signalAskLarger = "ask larger than needed: lower the 1.25 step or pin a smaller weight"
+	signalFloorLow  = "floor too low for this job: raise 25% to 50%"
+)
 
 // Build aggregates lines at or after since. until is when the report was made.
 func Build(lines []metrics.Line, since, until time.Time) Report {
@@ -83,9 +113,12 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 	for _, name := range names {
 		rp := Repo{Name: name, RunCount: len(runs[name]), Jobs: []Job{}}
 		if n := len(runs[name]); n > 0 {
-			var dead, load int
+			var dead, load, busy int
 			for _, l := range runs[name] {
+				rp.JobsNotStarted += l.JobsNotStarted
 				switch l.Outcome {
+				case sched.OutcomeBusy:
+					busy++
 				case sched.OutcomeCancelledDead:
 					dead++
 				case sched.OutcomeLoadAffected:
@@ -94,6 +127,7 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 			}
 			rp.CancelledDeadlineRate = float64(dead) / float64(n)
 			rp.LoadAffectedRunRate = float64(load) / float64(n)
+			rp.MachineBusyRate = float64(busy) / float64(n)
 		}
 		var jn []string
 		for k := range jobs {
@@ -103,7 +137,13 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 		}
 		sort.Strings(jn)
 		for _, j := range jn {
-			rp.Jobs = append(rp.Jobs, aggregate(j, jobs[jobKey{name, j}]))
+			ls := jobs[jobKey{name, j}]
+			for _, l := range ls {
+				if l.Outcome == sched.OutcomeBusy && l.OtherBelowFloor {
+					rp.OtherBelowFloorBusy++
+				}
+			}
+			rp.Jobs = append(rp.Jobs, aggregate(j, ls))
 		}
 		r.Repos = append(r.Repos, rp)
 	}
@@ -114,10 +154,17 @@ func aggregate(name string, ls []metrics.Line) Job {
 	j := Job{Name: name, Runs: len(ls)}
 	var dur, queue, cpu, mem []float64
 	var overlap, loadAff, delay int
+	var red, unt, ratio []float64
 	for _, l := range ls {
-		dur = append(dur, float64(l.DurMs)/1000)
+		// A machine-busy line is a refusal: the job never ran, so it has no duration, peak or grant.
+		if l.Outcome != sched.OutcomeBusy {
+			dur = append(dur, float64(l.DurMs)/1000)
+		}
+		if l.Mode == "enforce" && l.Outcome != sched.OutcomeBusy {
+			grant(&j, l, &red, &unt, &ratio)
+		}
 		queue = append(queue, float64(l.QueueMs)/1000)
-		if l.PeakCPU > 0 || l.PeakMem > 0 {
+		if l.Outcome != sched.OutcomeBusy && (l.PeakCPU > 0 || l.PeakMem > 0) {
 			cpu = append(cpu, l.PeakCPU)
 			mem = append(mem, float64(l.PeakMem))
 		}
@@ -136,7 +183,49 @@ func aggregate(name string, ls []metrics.Line) Job {
 	j.PeakCPUP90, j.PeakMemP90 = percentile(cpu, 90), int64(percentile(mem, 90))
 	n := float64(len(ls))
 	j.OverlapRate, j.LoadAffectedRate, j.WouldDelayRate = float64(overlap)/n, float64(loadAff)/n, float64(delay)/n
+	j.ReducedGrantRuns = len(red)
+	j.GrantToAskMedian, j.ReducedP50S, j.UnthrottledP50S = percentile(ratio, 50), percentile(red, 50), percentile(unt, 50)
+	j.Signals = signals(j.ReducedGrantRuns, len(unt), j.ReducedP50S, j.UnthrottledP50S)
 	return j
+}
+
+// grant adds one enforce line to the grant figures (4.8.4, 4.8.9). An unthrottled run has no CPU limit or was not
+// throttled, so a reduced run that was not throttled is in both sets, as the design words it.
+func grant(j *Job, l metrics.Line, red, unt, ratio *[]float64) {
+	p90 := l.CPUP90
+	if p90 == 0 {
+		p90 = l.PeakCPU // a line from before the p90 was recorded
+	}
+	row := sched.ClassifyRun(sched.RunCPU{P90: p90, Grant: l.GrantCPU, OverShare: l.CPUOverShare})
+	switch row {
+	case sched.RowUncapped:
+		j.AskRows.Uncapped++
+	case sched.RowThrottled:
+		j.AskRows.Throttled++
+	case sched.RowMostly:
+		j.AskRows.Mostly++
+	}
+	d := float64(l.DurMs) / 1000
+	if l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU {
+		*red, *ratio = append(*red, d), append(*ratio, l.GrantCPU/l.WeightCPU)
+	}
+	if l.GrantCPU == 0 || row == sched.RowUncapped {
+		*unt = append(*unt, d)
+	}
+}
+
+// signals applies the 4.8.10 rows on durations. It needs at least 10 runs of each kind.
+func signals(reduced, unthrottled int, redP50, untP50 float64) []string {
+	if reduced < minSignalRuns || unthrottled < minSignalRuns || untP50 <= 0 {
+		return nil
+	}
+	switch {
+	case redP50 <= 1.25*untP50:
+		return []string{signalAskLarger}
+	case redP50 > 2*untP50:
+		return []string{signalFloorLow}
+	}
+	return nil
 }
 
 // percentile is the nearest-rank percentile; v is not modified. 0 for no data.
@@ -181,11 +270,27 @@ func (r Report) Text() string {
 		return b.String()
 	}
 	for _, rp := range r.Repos {
-		fmt.Fprintf(&b, "\n%s · %d runs · cancelled at the deadline %s · load-affected %s\n", rp.Name, rp.RunCount, pct(rp.CancelledDeadlineRate), pct(rp.LoadAffectedRunRate))
-		fmt.Fprintf(&b, "  %-14s %5s %9s %9s %9s %9s %8s %8s %8s %8s\n", "job", "runs", "p50 s", "p90 s", "queue p90", "peak mem", "peak cpu", "overlap", "load-aff", "delayed")
+		fmt.Fprintf(&b, "\n%s · %d runs · cancelled at the deadline %s · load-affected %s", rp.Name, rp.RunCount, pct(rp.CancelledDeadlineRate), pct(rp.LoadAffectedRunRate))
+		if rp.MachineBusyRate > 0 {
+			fmt.Fprintf(&b, " · machine-busy %s (%d with other load alone under the floor)", pct(rp.MachineBusyRate), rp.OtherBelowFloorBusy)
+		}
+		if rp.JobsNotStarted > 0 {
+			fmt.Fprintf(&b, " · %d jobs not started", rp.JobsNotStarted)
+		}
+		b.WriteString("\n")
+		fmt.Fprintf(&b, "  %-14s %5s %9s %9s %9s %9s %8s %8s %8s %8s %8s\n", "job", "runs", "p50 s", "p90 s", "queue p90", "peak mem", "peak cpu", "overlap", "load-aff", "delayed", "reduced")
 		for _, j := range rp.Jobs {
-			fmt.Fprintf(&b, "  %-14s %5d %9.0f %9.0f %9.0f %9s %8.1f %8s %8s %8s\n", j.Name, j.Runs, j.DurationP50S, j.DurationP90S, j.QueueP90S,
-				gib(j.PeakMemP90), j.PeakCPUP90, pct(j.OverlapRate), pct(j.LoadAffectedRate), pct(j.WouldDelayRate))
+			fmt.Fprintf(&b, "  %-14s %5d %9.0f %9.0f %9.0f %9s %8.1f %8s %8s %8s %8d\n", j.Name, j.Runs, j.DurationP50S, j.DurationP90S, j.QueueP90S,
+				gib(j.PeakMemP90), j.PeakCPUP90, pct(j.OverlapRate), pct(j.LoadAffectedRate), pct(j.WouldDelayRate), j.ReducedGrantRuns)
+		}
+		for _, j := range rp.Jobs {
+			if j.ReducedGrantRuns > 0 {
+				fmt.Fprintf(&b, "  %s %s: %d reduced runs, grant %.0f%% of ask (median), p50 %.0f s against %.0f s unthrottled; ask rows %d/%d/%d\n",
+					rp.Name, j.Name, j.ReducedGrantRuns, j.GrantToAskMedian*100, j.ReducedP50S, j.UnthrottledP50S, j.AskRows.Uncapped, j.AskRows.Throttled, j.AskRows.Mostly)
+			}
+			for _, s := range j.Signals {
+				fmt.Fprintf(&b, "  signal %s %s: %s\n", rp.Name, j.Name, s)
+			}
 		}
 	}
 	return b.String()
