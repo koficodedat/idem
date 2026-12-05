@@ -304,3 +304,26 @@ func TestTempFilesAreNotRuns(t *testing.T) {
 		t.Error("record whose name doesn't match its id accepted")
 	}
 }
+
+func TestJobRecCarriesAskGrantAndQueue(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	r := Run{ID: NewRunID(now), Sha: shaA, Mode: ModeContainer, OK: true, At: now,
+		Jobs: []JobRec{{Name: "e2e", Ms: 5, OK: true, AskCPU: 9, GrantCPU: 4.2, OtherCPU: 3.1, QueueMs: 2500}, {Name: "lint", OK: true}}}
+	if err := s.WriteRun(r); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.Runs(shaA)
+	if err != nil || len(runs) != 1 {
+		t.Fatal(runs, err)
+	}
+	if j := runs[0].Jobs[0]; j.AskCPU != 9 || j.GrantCPU != 4.2 || j.OtherCPU != 3.1 || j.QueueMs != 2500 {
+		t.Errorf("%+v", j)
+	}
+	raw, _ := os.ReadFile(filepath.Join(s.Dir, "runs", shaA, r.ID+".json"))
+	if !strings.Contains(string(raw), `"askCpu": 9`) || !strings.Contains(string(raw), `"grantCpu": 4.2`) {
+		t.Errorf("%s", raw)
+	}
+	if strings.Count(string(raw), "askCpu") != 1 {
+		t.Errorf("a job with nothing to say must not write the fields: %s", raw)
+	}
+}

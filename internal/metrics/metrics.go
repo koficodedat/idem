@@ -47,6 +47,14 @@ type Line struct {
 	Idem string    `json:"idem,omitempty"`
 	Mode string    `json:"mode"` // scheduler mode: observe | enforce
 
+	// NotStarted: the run ended before the job started. Cancelled: a queue limit after a failure stopped it while it
+	// worked (design §4.8.5). Neither is a run of the job: the report leaves them out of its figures.
+	NotStarted bool `json:"notStarted,omitempty"`
+	Cancelled  bool `json:"cancelled,omitempty"`
+	// TimedOut: the job's timeout or the run deadline stopped it while it worked. The report needs it for reduced-grant
+	// runs (design §4.8.10).
+	TimedOut bool `json:"timedOut,omitempty"`
+
 	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)
 	DurMs   int64  `json:"durMs"`
@@ -54,9 +62,26 @@ type Line struct {
 	// What the work used (container stats peak, or the process tree for native).
 	PeakCPU float64 `json:"peakCpu,omitempty"` // cores
 	PeakMem int64   `json:"peakMem,omitempty"` // bytes
-	// What it was admitted for.
+	// CPUMean and CPUP90 are the mean and p90 of the job's CPU samples (cores); CPUOverShare is the share of samples
+	// above 90% of GrantCPU (0 without a grant). The learned CPU ask uses them, not the peak.
+	CPUMean      float64 `json:"cpuMean,omitempty"`
+	CPUP90       float64 `json:"cpuP90,omitempty"`
+	CPUOverShare float64 `json:"cpuOver,omitempty"`
+	// What the job asked for. The names are older than grants and kept: an older idem's lines read the same.
 	WeightCPU float64 `json:"weightCpu,omitempty"`
 	WeightMem int64   `json:"weightMem,omitempty"`
+	// GrantCPU is the container's CPU limit (0 = none: observe, native, or a guessed weight). FloorCPU is the least
+	// CPU the job could start with. WouldGrantCPU is, in observe, what enforce would have granted.
+	GrantCPU      float64 `json:"grantCpu,omitempty"`
+	FloorCPU      float64 `json:"floorCpu,omitempty"`
+	WouldGrantCPU float64 `json:"wouldGrantCpu,omitempty"`
+	// The pools' capacities when the job was admitted.
+	HostCapCPU float64 `json:"hostCapCpu,omitempty"`
+	VMCapCPU   float64 `json:"vmCapCpu,omitempty"`
+	HostCapMem int64   `json:"hostCapMem,omitempty"`
+	VMCapMem   int64   `json:"vmCapMem,omitempty"`
+	// OtherBelowFloor says other load alone left less than the floor (or the memory ask) under the ceiling.
+	OtherBelowFloor bool `json:"otherBelowFloor,omitempty"`
 
 	// The machine when the job was admitted (or started, in observe): fractions of capacity, 0..1.
 	HostCPU         float64 `json:"hostCpu,omitempty"`
@@ -73,6 +98,8 @@ type Line struct {
 	// Run lines only.
 	JobsPassed int `json:"jobsPassed,omitempty"`
 	JobsTotal  int `json:"jobsTotal,omitempty"`
+	// JobsNotStarted counts jobs that never started because the run ended first.
+	JobsNotStarted int `json:"jobsNotStarted,omitempty"`
 }
 
 func file(dir string, t time.Time) string {
@@ -200,3 +227,7 @@ func readLine(br *bufio.Reader, max int) ([]byte, error) {
 		return bytes.TrimRight(line, "\r\n"), err
 	}
 }
+
+// BeforeP90 reports whether the line is from an idem older than the CPU p90: it recorded no p90, mean or grant, so
+// its peak is the best figure it has for how much CPU the job used.
+func (l Line) BeforeP90() bool { return l.CPUP90 == 0 && l.CPUMean == 0 && l.GrantCPU == 0 }

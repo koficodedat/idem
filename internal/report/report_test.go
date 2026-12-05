@@ -129,3 +129,272 @@ func TestParseSince(t *testing.T) {
 		}
 	}
 }
+
+// enforceJob is an enforce-mode job line with a grant, ask and duration.
+func enforceJob(durS int, grant, ask float64, mod func(*metrics.Line)) metrics.Line {
+	return job("gamma", "e2e", durS, func(l *metrics.Line) {
+		l.Mode = "enforce"
+		l.GrantCPU, l.WeightCPU = grant, ask
+		if mod != nil {
+			mod(l)
+		}
+	})
+}
+
+// grantLines is n reduced, mostly throttled runs (grant 4.5 of 9, redS seconds) and m unthrottled ones (30 s).
+func grantLines(n int, redS int, m int) []metrics.Line {
+	var ls []metrics.Line
+	for i := 0; i < n; i++ {
+		ls = append(ls, enforceJob(redS, 4.5, 9, func(l *metrics.Line) { l.CPUP90, l.CPUOverShare = 4.5, 0.8 })) // throttled
+	}
+	for i := 0; i < m; i++ {
+		ls = append(ls, enforceJob(30, 0, 9, nil))
+	}
+	return ls
+}
+
+func e2eOf(t *testing.T, ls []metrics.Line) Job {
+	t.Helper()
+	r := Build(ls, t0.Add(-time.Hour), t0)
+	for _, j := range r.Repos[0].Jobs {
+		if j.Name == "e2e" {
+			return j
+		}
+	}
+	t.Fatal("no e2e job")
+	return Job{}
+}
+
+func hasSignal(j Job, sub string) bool {
+	for _, s := range j.Signals {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestReducedGrantFigures(t *testing.T) {
+	j := e2eOf(t, grantLines(10, 70, 10))
+	if j.ReducedGrantRuns != 10 || j.GrantToAskMedian != 0.5 || j.ReducedP50S != 70 || j.UnthrottledP50S != 30 {
+		t.Errorf("%+v", j)
+	}
+	if !hasSignal(j, "floor too low for this job: raise 25% to 50%") || len(j.Signals) != 1 {
+		t.Errorf("signals %q", j.Signals)
+	}
+}
+
+func TestAskLargerSignalAndTheTenRunMinimum(t *testing.T) {
+	j := e2eOf(t, grantLines(10, 36, 10)) // 36 s is exactly 1.2 x 30 s
+	if !hasSignal(j, "ask larger than needed: lower the 1.25 step or pin a smaller weight") || len(j.Signals) != 1 {
+		t.Errorf("signals %q", j.Signals)
+	}
+	if j = e2eOf(t, grantLines(9, 70, 10)); len(j.Signals) != 0 || j.ReducedGrantRuns != 9 {
+		t.Errorf("9 reduced runs: %+v", j)
+	}
+	if j = e2eOf(t, grantLines(10, 70, 9)); len(j.Signals) != 0 {
+		t.Errorf("9 unthrottled runs: %q", j.Signals)
+	}
+	if j = e2eOf(t, grantLines(10, 45, 10)); len(j.Signals) != 0 { // between 1.25x and 2x: nothing to tune
+		t.Errorf("middle: %q", j.Signals)
+	}
+}
+
+func TestGrantFiguresUseEnforceLinesOnly(t *testing.T) {
+	ls := grantLines(10, 70, 10)
+	for i := 0; i < 10; i++ { // observe lines carry a grant too (the one enforce would give) but nothing was capped
+		ls = append(ls, enforceJob(500, 4.5, 9, func(l *metrics.Line) { l.Mode = "observe" }))
+	}
+	j := e2eOf(t, ls)
+	if j.ReducedGrantRuns != 10 || j.ReducedP50S != 70 || j.UnthrottledP50S != 30 || j.AskRows != (AskRows{Uncapped: 10, Mostly: 10}) {
+		t.Errorf("%+v", j)
+	}
+}
+
+func TestAskRowsCountEachRowOfTheLearnedAskTable(t *testing.T) {
+	ls := []metrics.Line{
+		enforceJob(30, 0, 9, nil),                                      // no CPU limit
+		enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.CPUP90 = 2 }), // not throttled
+		enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.CPUP90 = 4.4 }),
+		enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.CPUP90 = 4.5; l.CPUOverShare = 0.6 }),
+		enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.CPUP90 = 4.5; l.CPUOverShare = 0.9 }),
+	}
+	j := e2eOf(t, ls)
+	if j.AskRows.Uncapped != 2 || j.AskRows.Throttled != 1 || j.AskRows.Mostly != 2 {
+		t.Errorf("%+v", j.AskRows)
+	}
+}
+
+// A new line with a p90 of 0 and some CPU (a mean) keeps its p90; only a line from before the p90 falls back to the
+// peak.
+func TestZeroP90OfANewLineIsNotReplacedByThePeak(t *testing.T) {
+	ls := []metrics.Line{enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.PeakCPU, l.CPUMean, l.CPUP90 = 9, 0.05, 0 })}
+	if j := e2eOf(t, ls); j.AskRows.Uncapped != 1 || j.AskRows.Throttled+j.AskRows.Mostly != 0 {
+		t.Errorf("%+v", j.AskRows)
+	}
+}
+
+func TestMachineBusyRateAndOtherBelowFloor(t *testing.T) {
+	busy := func(below bool) metrics.Line {
+		return enforceJob(0, 0, 9, func(l *metrics.Line) { l.Outcome = "machine-busy"; l.QueueMs = 900000; l.OtherBelowFloor = below })
+	}
+	ls := []metrics.Line{busy(true), busy(false), busy(true), enforceJob(30, 0, 9, nil)}
+	run := func(out string) metrics.Line {
+		return metrics.Line{V: 1, At: t0, Kind: metrics.KindRun, Repo: "gamma", Outcome: out}
+	}
+	ls = append(ls, run("machine-busy"), run("pass"), run("load-affected"), run("cancelled-deadline"))
+	rp := Build(ls, t0.Add(-time.Hour), t0).Repos[0]
+	if rp.MachineBusyRate != 0.25 || rp.OtherBelowFloorBusy != 2 {
+		t.Errorf("%+v", rp)
+	}
+	// A refusal never ran: it is not a duration of 0 s, and a refusal or deadline run is not load-affected.
+	j := rp.Jobs[0]
+	if j.DurationP50S != 30 || rp.LoadAffectedRunRate != 0.25 || rp.CancelledDeadlineRate != 0.25 {
+		t.Errorf("%+v %+v", j, rp)
+	}
+}
+
+func TestNotStartedJobsAreCountedApartFromFailures(t *testing.T) {
+	ls := []metrics.Line{
+		{V: 1, At: t0, Kind: metrics.KindRun, Repo: "gamma", Outcome: "cancelled-deadline", JobsTotal: 4, JobsPassed: 1, JobsNotStarted: 2},
+		{V: 1, At: t0, Kind: metrics.KindRun, Repo: "gamma", Outcome: "pass", JobsTotal: 1, JobsPassed: 1},
+	}
+	rp := Build(ls, t0.Add(-time.Hour), t0).Repos[0]
+	if rp.JobsNotStarted != 2 || rp.LoadAffectedRunRate != 0 || rp.MachineBusyRate != 0 {
+		t.Errorf("%+v", rp)
+	}
+	if !strings.Contains(Build(ls, t0.Add(-time.Hour), t0).Text(), "2 jobs not started") {
+		t.Error("text does not say it")
+	}
+}
+
+func TestOldLinesGiveTheOldReport(t *testing.T) {
+	b, _ := json.Marshal(Build([]metrics.Line{job("gamma", "e2e", 10, nil)}, t0.Add(-time.Hour), t0))
+	if strings.Contains(string(b), "signals") || strings.Contains(string(b), "jobsNotStarted") {
+		t.Errorf("%s", b)
+	}
+	j := e2eOf(t, []metrics.Line{job("gamma", "e2e", 10, nil)})
+	if j.ReducedGrantRuns != 0 || j.AskRows != (AskRows{}) {
+		t.Errorf("%+v", j)
+	}
+}
+
+func TestTextShowsReducedColumnAndSignals(t *testing.T) {
+	txt := Build(grantLines(10, 70, 10), t0.Add(-time.Hour), t0).Text()
+	for _, want := range []string{"reduced", "floor too low for this job: raise 25% to 50%", "gamma e2e"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("missing %q in:\n%s", want, txt)
+		}
+	}
+}
+
+func TestAReducedRunThatWasNotThrottledIsAlsoUnthrottled(t *testing.T) {
+	var ls []metrics.Line
+	for i := 0; i < 10; i++ { // reduced grant, but the job never used it up
+		ls = append(ls, enforceJob(30, 4.5, 9, func(l *metrics.Line) { l.CPUP90 = 2 }))
+	}
+	j := e2eOf(t, ls)
+	if j.ReducedGrantRuns != 10 || j.UnthrottledP50S != 30 || j.AskRows.Uncapped != 10 {
+		t.Errorf("%+v", j)
+	}
+}
+
+// A job line for a job the run stopped before it started, or that a queue limit cancelled, is not a run of the
+// job: it has no duration to compare, no grant to learn from and no peak.
+func TestNotStartedAndCancelledJobLinesAreLeftOutOfTheFigures(t *testing.T) {
+	ls := grantLines(10, 70, 10)
+	for i := 0; i < 4; i++ { // would pull ReducedP50S down to 5 s and the unthrottled count up if counted
+		ls = append(ls, enforceJob(5, 4.5, 9, func(l *metrics.Line) { l.NotStarted = true; l.PeakCPU = 9 }))
+		ls = append(ls, enforceJob(0, 4.5, 9, func(l *metrics.Line) { l.Cancelled = true; l.PeakMem = 1 << 30 }))
+	}
+	ls = append(ls, metrics.Line{V: 1, At: t0, Kind: metrics.KindRun, Repo: "gamma", Outcome: "gate", JobsNotStarted: 3})
+	r := Build(ls, t0.Add(-time.Hour), t0)
+	j := e2eOf(t, ls)
+	if j.ReducedGrantRuns != 10 || j.ReducedP50S != 70 || j.AskRows != (AskRows{Uncapped: 10, Mostly: 10}) ||
+		j.PeakCPUP90 != 0 || j.PeakMemP90 != 0 || j.DurationP50S != 30 {
+		t.Errorf("%+v", j)
+	}
+	if rp := r.Repos[0]; rp.JobsNotStarted != 3 || rp.JobsCancelled != 4 {
+		t.Errorf("%+v", rp)
+	}
+}
+
+func TestSignalBoundariesAreExact(t *testing.T) {
+	lines := func(redS, untS int) []metrics.Line {
+		var ls []metrics.Line
+		for i := 0; i < 10; i++ {
+			ls = append(ls, enforceJob(redS, 4.5, 9, func(l *metrics.Line) { l.CPUP90, l.CPUOverShare = 4.5, 0.8 }), enforceJob(untS, 0, 9, nil))
+		}
+		return ls
+	}
+	if j := e2eOf(t, lines(60, 30)); len(j.Signals) != 0 { // exactly 2x is not "more than 2x"
+		t.Errorf("2x: %q", j.Signals)
+	}
+	if j := e2eOf(t, lines(50, 40)); !hasSignal(j, "ask larger") { // exactly 1.25x is "at most"
+		t.Errorf("1.25x: %q", j.Signals)
+	}
+	if j := e2eOf(t, lines(51, 40)); len(j.Signals) != 0 { // just over 1.25x
+		t.Errorf("over 1.25x: %q", j.Signals)
+	}
+}
+
+// A machine-busy line, and a job the run stopped before it started or cancelled, are not runs of the job: they are
+// left out of the run count and of the run-based rates. One load-affected run that overlapped another job is 1 run,
+// 100% load-affected and 100% overlap.
+func TestRunsAndRatesCountOnlyRunsOfTheJob(t *testing.T) {
+	ls := []metrics.Line{
+		job("gamma", "e2e", 30, func(l *metrics.Line) { l.Outcome = "load-affected"; l.Leases = 1 }),
+		job("gamma", "e2e", 0, func(l *metrics.Line) { l.NotStarted = true; l.Outcome = "load-affected" }),
+		job("gamma", "e2e", 0, func(l *metrics.Line) { l.Cancelled = true; l.Leases = 0 }),
+		job("gamma", "e2e", 0, func(l *metrics.Line) { l.Outcome = "machine-busy"; l.QueueMs = 900_000 }),
+	}
+	j := e2eOf(t, ls)
+	if j.Runs != 1 || j.LoadAffectedRate != 1 || j.OverlapRate != 1 || j.WouldDelayRate != 0 {
+		t.Errorf("%+v", j)
+	}
+	if j.QueueP90S != 900 { // queue waits still count every line: a refusal waited too
+		t.Errorf("queue p90 %v", j.QueueP90S)
+	}
+	// No run at all: no rate, and the JSON still encodes.
+	only := e2eOf(t, ls[1:])
+	if only.Runs != 0 || only.LoadAffectedRate != 0 || only.OverlapRate != 0 {
+		t.Errorf("%+v", only)
+	}
+	if _, err := json.Marshal(Build(ls[1:], t0.Add(-time.Hour), t0)); err != nil {
+		t.Error(err)
+	}
+}
+
+// Design §4.8.10: reduced-grant runs that time out point to a floor too low, even when their durations stay under
+// 2 x the unthrottled p50. The report counts them.
+func TestReducedRunTimeoutsSignalTheFloor(t *testing.T) {
+	ls := grantLines(10, 50, 10) // 50 s against 30 s: between 1.25x and 2x, nothing to tune by duration
+	if j := e2eOf(t, ls); len(j.Signals) != 0 {
+		t.Fatalf("fixture: %q", j.Signals)
+	}
+	ls[0].TimedOut = true
+	j := e2eOf(t, ls)
+	if !hasSignal(j, signalFloorLow) || len(j.Signals) != 1 || j.ReducedTimeouts != 1 {
+		t.Errorf("%+v", j)
+	}
+	// Under 1.25x a timeout still says the floor, never that the ask is larger than needed.
+	ls = grantLines(10, 36, 10)
+	ls[0].TimedOut = true
+	if j := e2eOf(t, ls); !hasSignal(j, signalFloorLow) || len(j.Signals) != 1 {
+		t.Errorf("signals %q", j.Signals)
+	}
+	// An unthrottled run that timed out says nothing about the floor.
+	ls = grantLines(10, 50, 10)
+	ls[len(ls)-1].TimedOut = true
+	if j := e2eOf(t, ls); len(j.Signals) != 0 || j.ReducedTimeouts != 0 {
+		t.Errorf("%+v", j)
+	}
+}
+
+// Design §4.8.9: the learned-ask rows are counted per job whether or not any run had a reduced grant.
+func TestTextShowsAskRowsWithoutReducedRuns(t *testing.T) {
+	txt := Build(grantLines(0, 0, 3), t0.Add(-time.Hour), t0).Text()
+	if !strings.Contains(txt, "gamma e2e: ask rows 3/0/0") {
+		t.Errorf("no ask rows in:\n%s", txt)
+	}
+}

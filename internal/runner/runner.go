@@ -91,8 +91,18 @@ type Options struct {
 	// RunLimit replaces limits.run when positive. Negative means no run clock at all (a target has its own).
 	RunLimit time.Duration
 
-	startClock func()      // starts the limits.run clock (at the first admission in enforce mode)
-	abort      func(error) // ends the run with a cause
+	// work marks a job as working on the run clock until the func it returns is called (enforce only). nil in off
+	// and observe, where the clock runs from Open as before.
+	work  func() (end func())
+	abort func(error) // ends the run with a cause
+	// ended reports whether the run has ended (its clock, a fatal job, Close); failures counts the jobs of the
+	// session that finished and failed. nil means never and none.
+	ended    func() bool
+	cause    func() error // why the run ended, once ended reports true
+	failures func() int
+	// failing tells the session a job has failed as soon as its steps decide it, before idem has finished with the
+	// job (artifacts, outputs, its lease): a queue limit that runs out meanwhile must already count it.
+	failing func(job string)
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -120,7 +130,16 @@ type JobResult struct {
 	// NotTested says idem could not run or follow the job's command: no log file, a lock or queue error, Docker
 	// failing to start a container, outputs it could not hash. Such a job failed without testing anything.
 	NotTested bool
+	// NotStarted: the run ended while the job waited for a lock or the machine, or before its first step (design
+	// §4.8.5). It implies NotTested. Cancelled: another job's queue limit ended the run, after a job had failed,
+	// while this one worked. Neither is a failure of the job: Failed leaves both out. A job working when limits.run
+	// ends the run is a failure (a timeout), as before. Enforce and observe only; off is as before.
+	NotStarted bool
+	Cancelled  bool
 }
+
+// failed reports whether the job failed: not passed, not skipped, not started, and not cancelled.
+func (j JobResult) failed() bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
 
 // Result is a run's outcome.
 type Result struct {
@@ -136,22 +155,41 @@ type Result struct {
 	Index    string
 }
 
-// Failed lists failed (not skipped) jobs in config order.
+// Failed lists the failed jobs in config order: not skipped, not started and not cancelled. A job working when the run
+// deadline fell is failed.
 func (r *Result) Failed(order []string) []string {
-	bad := map[string]bool{}
+	return r.pick(order, JobResult.failed)
+}
+
+// NotStarted lists the jobs that never started because the run ended first, in config order.
+func (r *Result) NotStarted(order []string) []string {
+	return r.pick(order, func(j JobResult) bool { return j.NotStarted })
+}
+
+// Cancelled lists the jobs a queue limit after a failure stopped while they worked, in config order.
+func (r *Result) Cancelled(order []string) []string {
+	return r.pick(order, func(j JobResult) bool { return j.Cancelled })
+}
+
+func (r *Result) pick(order []string, keep func(JobResult) bool) []string {
+	in := map[string]bool{}
 	for _, j := range append(append([]JobResult{}, r.Jobs...), r.Live...) {
-		if !j.OK && !j.Skipped {
-			bad[j.Name] = true
+		if keep(j) {
+			in[j.Name] = true
 		}
 	}
 	var out []string
 	for _, n := range order {
-		if bad[n] {
+		if in[n] {
 			out = append(out, n)
 		}
 	}
 	return out
 }
+
+// ErrQueueAfterFailure is what errors.Is matches when the queue limit ended a wait after a job of the run had
+// already failed (design §4.8.5). The run is an ordinary failed run, not machine-busy.
+var ErrQueueAfterFailure = errors.New("queue limit reached after a job failed")
 
 // Run executes the plan. It returns an error only when the run could not start or was cut short; job failures
 // are in the Result.
@@ -201,15 +239,17 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		lcancel()
 		if err != nil {
 			var busy *load.BusyError
-			if errors.As(err, &busy) {
-				r.Reason, r.Fatal = busy.Error(), busy
-				if o.abort != nil {
-					o.abort(busy)
-				}
-			} else {
+			switch {
+			case errors.As(err, &busy):
+				o.refuse(&r, busy)
+			case ctx.Err() != nil && o.Monitor.Enabled():
+				// The run ended while the job waited for the lock.
+				r.Reason, r.NotStarted = "run stopped: "+context.Cause(ctx).Error(), true
+			default:
 				r.Reason = "while waiting for the " + job.Exclusive + " lock: " + err.Error()
 			}
 			r.NotTested = true
+			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
@@ -229,28 +269,48 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		resume()
 		if err != nil {
 			var busy *load.BusyError
-			if errors.As(err, &busy) {
-				r.Reason, r.Fatal = busy.Error(), busy
-				if o.abort != nil {
-					o.abort(busy)
+			switch {
+			case attempt > 0:
+				// A memory-kill retry the run's end kept from starting: the job ran once and was killed, and its
+				// reason says so. It is not a job that never started.
+				if errors.As(err, &busy) {
+					o.refuse(&r, busy)
+					r.NotStarted = false
 				}
-			} else {
-				r.Reason = "run stopped: " + err.Error()
+			case errors.As(err, &busy):
+				o.refuse(&r, busy)
+				r.NotTested = true
+			default:
+				// Enter fails only when the run ended while the job waited for the machine.
+				r.Reason, r.NotStarted, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), true, true
 			}
-			r.NotTested = true
 			r.Duration = time.Since(start)
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
-		if o.startClock != nil {
-			o.startClock()
+		// In enforce, on the run clock from here to the release of the lease (design §4.8.5); waits for the lock or
+		// the machine are not. A run that ended meanwhile, or whose time was already used up, never starts the job:
+		// it is not started, not cancelled after it started.
+		endWork := o.beginWork()
+		if attempt == 0 && o.Monitor.Enabled() && o.hasEnded(ctx) {
+			endWork()
+			slot.Done(load.JobEnd{NotStarted: true})
+			r.Reason, r.NotStarted, r.NotTested = "run stopped: "+o.endCause(ctx).Error(), true, true
+			r.Duration = time.Since(start)
+			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
+			o.View.Done(viewJob(r, nil))
+			return r
 		}
 		if !started {
 			o.View.Started(job.Name)
 			started = true
 		}
-		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested = false, "", false, nil, false
+		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
+			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
+		}
+		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
+		stopped, timedOut := false, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		jctx, cancel := context.WithTimeout(ctx, timeout)
 		for i, step := range job.Steps {
@@ -259,9 +319,11 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			var oom *oomError
 			switch {
 			case jctx.Err() != nil && ctx.Err() == nil:
-				r.Reason = fmt.Sprintf("timed out after %s", timeout)
+				r.Reason, timedOut = fmt.Sprintf("timed out after %s", timeout), true
 			case ctx.Err() != nil:
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
+				r.Cancelled, stopped = o.stoppedBy(ctx)
+				timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline)
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case err != nil: // idem or Docker failed, not the command
@@ -276,6 +338,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		cancel()
 		if r.Reason == "" {
 			r.OK = true
+		} else if ctx.Err() == nil && o.failing != nil && !(r.Resource && o.Monitor.Enforcing()) {
+			// A failure, final (a memory kill in enforce is retried or refused): it counts from now (design §4.8.5).
+			o.failing(job.Name)
 		}
 		r.Duration = time.Since(start)
 		if r.Reason != "" {
@@ -285,11 +350,21 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			fmt.Fprintf(logf, "[idem] after the job: %v\n", err)
 			if r.OK {
 				r.OK, r.Reason, r.NotTested = false, err.Error(), true
+				if ctx.Err() != nil {
+					// The run ended while idem finished with the job: the end stops it, as it stops a working step.
+					if r.Cancelled, stopped = o.stoppedBy(ctx); r.Cancelled {
+						r.Reason, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), false
+					}
+				} else if o.failing != nil {
+					// A failure of the job's own, final: it counts from now, before the lease is released (§4.8.5).
+					o.failing(job.Name)
+				}
 			}
 		} else {
 			r.Outputs = outs
 		}
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource})
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut})
+		endWork()
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
 		}
@@ -320,8 +395,8 @@ func stepText(s config.Step) string {
 }
 
 func viewJob(r JobResult, logTail []string) ui.Job {
-	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Live: r.Live, Duration: r.Duration, Reason: r.Reason}
-	if !r.OK && !r.Skipped {
+	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Stopped: r.NotStarted || r.Cancelled, Live: r.Live, Duration: r.Duration, Reason: r.Reason}
+	if !r.OK && !r.Skipped && !j.Stopped {
 		j.LogTail, j.LogPath = logTail, r.LogPath
 	}
 	var keys []string
@@ -362,6 +437,85 @@ type executor interface {
 	finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error)
 }
 
+// refuse ends the run for a job that waited limits.queue (design §4.8.5). With no failed job yet it is machine-busy:
+// the run is refused (exit 3) and the job carries the *load.BusyError as Fatal. When a job of the session already
+// finished and failed, the run is an ordinary failed run instead: the cause is ErrQueueAfterFailure, which is not a
+// refusal. Either way this job never started.
+func (o Options) refuse(r *JobResult, busy *load.BusyError) {
+	var cause error = busy
+	if n := o.failedJobs(); n > 0 {
+		cause = &queueAfterFailure{failed: n, job: r.Name, busy: busy}
+	} else {
+		r.Fatal = busy
+	}
+	r.Reason, r.NotStarted = cause.Error(), true
+	if o.abort != nil {
+		o.abort(cause)
+	}
+}
+
+func (o Options) failedJobs() int {
+	if o.failures == nil {
+		return 0
+	}
+	return o.failures()
+}
+
+// stoppedBy says how the run's end, which has come, stops a job that was working. cancelled: another job's queue
+// limit ended the run after a job had failed, so this job is cancelled, not failed (design §4.8.5); the run deadline
+// is a real timeout of the working job, and a failure as before. stopped: the job's metrics line carries the
+// cancelled mark, for that or a refusal. A job a refusal stops stays failed in the result (the run exits 3 and
+// nothing is posted), but a cut-short run is not a sample.
+func (o Options) stoppedBy(ctx context.Context) (cancelled, stopped bool) {
+	cause := context.Cause(ctx)
+	cancelled = o.Monitor.Enabled() && errors.Is(cause, ErrQueueAfterFailure)
+	return cancelled, cancelled || (o.Monitor.Enabled() && load.IsRefusal(cause))
+}
+
+// hasEnded reports whether the run ended: ctx is done, or the session's run is (its clock ends the run before ctx
+// hears of it).
+func (o Options) hasEnded(ctx context.Context) bool {
+	return ctx.Err() != nil || (o.ended != nil && o.ended())
+}
+
+// endCause is why the run ended, for a job that never started.
+func (o Options) endCause(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if o.cause != nil {
+		if err := o.cause(); err != nil {
+			return err
+		}
+	}
+	return context.Canceled
+}
+
+// queueAfterFailure is the cause of a run whose queue limit ran out after a job had failed. It does not unwrap to
+// the *load.BusyError, so load.IsRefusal is false and the run exits 1, not 3.
+type queueAfterFailure struct {
+	failed int
+	job    string
+	busy   *load.BusyError
+}
+
+func (e *queueAfterFailure) Error() string {
+	return fmt.Sprintf("%d job(s) failed; %s never started: %s", e.failed, e.job, e.busy.Facts())
+}
+
+func (e *queueAfterFailure) Is(target error) bool { return target == ErrQueueAfterFailure }
+
+// beginWork puts a job on the run clock; the func it returns takes it off.
+func (o Options) beginWork() func() {
+	if o.work == nil {
+		return func() {}
+	}
+	if end := o.work(); end != nil {
+		return end
+	}
+	return func() {}
+}
+
 // pause starts a wait that a target's clock leaves out; the func it returns ends it.
 func (o Options) pause() func() {
 	if o.Pause == nil {
@@ -397,14 +551,14 @@ func (e *oomError) Error() string {
 	return "killed: out of memory"
 }
 
-// idemCPUs is the whole number of cores a job was admitted for, exposed to its steps as IDEM_CPUS so a test runner's
-// worker count follows the weight (design §4.8.4). Empty unless the scheduler enforces: observe changes nothing a
-// job can see.
-func idemCPUs(m *load.Monitor, job string) string {
-	if !m.Enforcing() {
+// idemCPUs is the whole number of cores in a container job's grant, at least 1, exposed to its steps as IDEM_CPUS
+// so a test runner's worker count follows the grant (design §4.8.4). Empty unless the scheduler enforces (observe
+// changes nothing a job can see), and always empty for a native job, which has no grant (design §4.8.7).
+func idemCPUs(m *load.Monitor, job string, native bool) string {
+	if native || !m.Enforcing() {
 		return ""
 	}
-	w := m.Weight(job).CPU
+	w := m.Grant(job).CPU
 	if w <= 0 {
 		return ""
 	}
@@ -446,9 +600,7 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 	for k, v := range jobEnv(n.o.Config, n.o.Env, job, s, n.o.Tree) {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	if c := idemCPUs(n.o.Monitor, job.Name); c != "" {
-		cmd.Env = append(cmd.Env, "IDEM_CPUS="+c)
-	}
+	// No IDEM_CPUS: a native step has no grant and no CPU quota (design §4.8.7).
 	err := cmd.Run()
 	if cmd.Process != nil {
 		reapGroup(cmd.Process.Pid)
@@ -625,7 +777,7 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 		spec.Env["SSL_CERT_FILE"] = "/etc/idem/ca.pem"
 	}
 	spec.CPUs, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
-	if n := idemCPUs(c.o.Monitor, job.Name); n != "" {
+	if n := idemCPUs(c.o.Monitor, job.Name, false); n != "" {
 		spec.Env["IDEM_CPUS"] = n
 	}
 	c.track(spec.Name)

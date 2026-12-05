@@ -85,11 +85,14 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 				a.View.Note("idem: could not post the failure status: " + perr.Error())
 			}
 		}
-		msg := "idem: FAILED in " + res.Duration.Round(100*time.Millisecond).String() + "; the push is cancelled"
+		msg := "idem: FAILED in " + res.Duration.Round(100*time.Millisecond).String()
 		if err != nil {
-			msg = "idem: " + err.Error() + "; the push is cancelled"
+			msg = "idem: " + err.Error()
 		}
-		a.View.Footer(msg)
+		if s := Stopped(res, out.Config.JobOrder); s != "" {
+			msg += "; " + s
+		}
+		a.View.Footer(msg + "; the push is cancelled")
 		return HookFailed
 	}
 	foot := "idem: passed in " + res.Duration.Round(100*time.Millisecond).String()

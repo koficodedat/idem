@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,8 +49,12 @@ type Monitor struct {
 	mu       sync.Mutex
 	slots    map[string]*Slot
 	peaks    map[string]sched.Pool // finished jobs' peaks
-	boost    map[string]float64    // weight multipliers after a memory kill
+	boost    map[string]float64    // memory multipliers after a memory kill
+	admitted map[string]Admitted   // finished jobs' admissions
 	busy     bool                  // the host was over the ceiling at some sample during this run
+	// reduced says, per job, whether its last attempt ran with a reduced grant and failed. A later attempt replaces
+	// an earlier one's: a memory-kill retry that passes leaves no reduced failure.
+	reduced  map[string]bool
 	last     sched.Sample
 	haveLast bool
 	pollCtx  context.Context
@@ -75,6 +81,41 @@ func (m *Monitor) ceiling() float64 {
 // Enabled reports whether the monitor does anything.
 func (m *Monitor) Enabled() bool { return m != nil && m.Mode != userconfig.Off }
 
+// Admitted is what a job asked for, what it got and the state of the machine when it started (design §4.8.9).
+type Admitted struct {
+	Ask, Grant sched.Pool
+	// Floor is the least CPU the job could start with, and OtherCPU the host's other load in cores. In observe both
+	// are what enforce would have used.
+	Floor, OtherCPU float64
+	QueueMs         int64
+	// Native is a native run or `idem lock` (no grant). Guessed is a weight from no declaration and no history.
+	Native, Guessed bool
+	// Limited says the container ran under a CPU limit equal to Grant: enforce, a container, a known weight.
+	Limited bool
+}
+
+// Reduced reports whether the job started with less CPU than it asked for: its container ran under a CPU limit
+// below the ask. A grant below the ask limits nothing when the container stays uncapped (a guessed weight).
+func (a Admitted) Reduced() bool { return a.Limited && a.Grant.CPU < a.Ask.CPU-1e-9 }
+
+// Admission is what job was admitted for, also after it is done, for the run's records. False when it never had a
+// slot. Safe on a nil Monitor.
+func (m *Monitor) Admission(job string) (Admitted, bool) {
+	if m == nil {
+		return Admitted{}, false
+	}
+	m.mu.Lock()
+	s := m.slots[job]
+	a, ok := m.admitted[job]
+	m.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.adm, true
+	}
+	return a, ok
+}
+
 // Slot is one job's lease and measurements.
 type Slot struct {
 	m      *Monitor
@@ -82,7 +123,10 @@ type Slot struct {
 	native bool
 	h      *sched.Handle
 	start  time.Time
-	weight sched.Pool
+	ask    sched.Pool // what the job wants
+	grant  sched.Pool // what it was admitted for: the ask in observe, and for a native run
+	dec    sched.Decision
+	adm    Admitted // guarded by mu
 
 	guessed bool
 	entry   metrics.Line // the machine at admission
@@ -92,6 +136,7 @@ type Slot struct {
 	fillMu   sync.Mutex // held for a whole fill, so Done can wait for one in progress
 	mu       sync.Mutex
 	peak     sched.Pool
+	cpus     []float64 // every CPU sample, in cores
 	sawBusy  bool
 	finished bool
 }
@@ -109,25 +154,27 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	if !m.Enabled() {
 		return nil, nil
 	}
-	weight, basis := m.weightFor(job)
+	ask, basis := m.weightFor(job)
 	place := sched.InVM
 	if native {
 		place = sched.OnHost
 	}
-	s := &Slot{m: m, job: job.Name, native: native, weight: weight}
+	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask}
 	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), WeightCPU: weight.CPU, WeightMem: weight.Mem}
+		Mode: string(m.Mode), WeightCPU: ask.CPU, WeightMem: ask.Mem}
+	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis}
 	var h *sched.Handle
 	var err error
 	if m.Enforcing() {
 		var queued time.Duration
-		h, queued, s.vmCap, err = m.admit(ctx, job.Name, place, weight, wait)
+		h, queued, s.vmCap, s.dec, err = m.admit(ctx, job.Name, place, ask, wait)
 		if err != nil {
 			var busy *BusyError
 			if errors.As(err, &busy) {
 				l := s.entry
 				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
+				l.FloorCPU, l.OtherBelowFloor = busy.Floor, busy.OtherBelowFloor
 				_ = metrics.Append(m.MetricsDir, l, l.At)
 				return nil, err
 			}
@@ -138,7 +185,16 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 			return nil, nil
 		}
 		s.entry.QueueMs = queued.Milliseconds()
-	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, weight); err != nil {
+		s.grant = s.dec.Grant
+		if s.grant == (sched.Pool{}) {
+			s.grant = ask
+		}
+		s.adm.Grant, s.adm.Floor, s.adm.OtherCPU, s.adm.QueueMs = s.grant, s.dec.Floor, s.dec.OtherCPU, s.entry.QueueMs
+		s.entry.FloorCPU, s.entry.OtherBelowFloor = s.dec.Floor, s.dec.OtherBelowFloor
+		if !native && !s.guessed {
+			s.adm.Limited, s.entry.GrantCPU = true, s.grant.CPU
+		}
+	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, ask); err != nil {
 		return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
 	}
 	s.start = m.now()
@@ -192,10 +248,20 @@ func (s *Slot) fill(sm sched.Sample) {
 		e.OtherMem = float64(hostO.Mem) / float64(sm.HostCap.Mem)
 		s.noteBusy(e.HostCPU, e.HostMem)
 	}
-	if ok, why := sched.Decide(sm, leases, s.weight, place, s.m.ceiling()*100, s.m.now()); !ok {
-		e.WouldDelay = why
+	e.HostCapCPU, e.HostCapMem, e.VMCapCPU, e.VMCapMem = sm.HostCap.CPU, sm.HostCap.Mem, sm.VMCap.CPU, sm.VMCap.Mem
+	d := sched.Admission(sm, leases, s.ask, place, s.m.ceiling()*100, s.m.now())
+	if !d.OK {
+		e.WouldDelay = d.Why
 	}
 	s.mu.Lock()
+	if !s.m.Enforcing() { // in enforce the admission's own decision was recorded at Enter
+		// Observe never limits anything: it records only what enforce would have granted.
+		e.FloorCPU, e.OtherBelowFloor = d.Floor, d.OtherBelowFloor
+		if d.OK {
+			e.WouldGrantCPU = d.Grant.CPU
+		}
+		s.adm.Floor, s.adm.OtherCPU = d.Floor, d.OtherCPU
+	}
 	s.entry, s.filled = e, true // published together
 	s.mu.Unlock()
 }
@@ -230,20 +296,54 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 
 func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
-	var hist []sched.Pool
+	var runs []sched.RunCPU
+	var mems []int64
 	for _, l := range lines {
-		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && (l.PeakCPU > 0 || l.PeakMem > 0) {
-			hist = append(hist, sched.Pool{CPU: l.PeakCPU, Mem: l.PeakMem})
+		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && !l.Cancelled && !l.NotStarted && (l.PeakCPU > 0 || l.PeakMem > 0) {
+			runs = append(runs, m.runCPU(l))
+			mems = append(mems, l.PeakMem)
 		}
 	}
-	w := sched.LearnWeight(hist, DefaultWeight)
+	w := sched.Pool{CPU: sched.LearnCPUAsk(runs, DefaultWeight.CPU), Mem: sched.LearnMem(mems, DefaultWeight.Mem)}
 	if w.CPU < minWeight.CPU {
 		w.CPU = minWeight.CPU
 	}
 	if w.Mem < minWeight.Mem {
 		w.Mem = minWeight.Mem
 	}
-	return w, len(hist) > 0
+	return w, len(runs) > 0
+}
+
+// runCPU reads one metrics line as a run's CPU. A line from an idem older than grants has no p90 and no grant: it
+// is an uncapped run with its peak as the p90.
+func (m *Monitor) runCPU(l metrics.Line) sched.RunCPU {
+	if l.BeforeP90() {
+		return sched.RunCPU{P90: l.PeakCPU}
+	}
+	r := sched.RunCPU{P90: l.CPUP90, Grant: l.GrantCPU, OverShare: l.CPUOverShare}
+	pool := l.VMCapCPU
+	if l.HostCapCPU > 0 && (pool == 0 || l.HostCapCPU < pool) {
+		pool = l.HostCapCPU
+	}
+	r.Cap = m.ceiling() * pool
+	return r
+}
+
+// cpuStats is the mean, the nearest-rank p90 and the share of samples above sched.ThrottleAt of grant (0 when
+// grant is 0, no limit).
+func cpuStats(samples []float64, grant float64) (mean, p90, over float64) {
+	if len(samples) == 0 {
+		return 0, 0, 0
+	}
+	var sum float64
+	var n int
+	for _, c := range samples {
+		sum += c
+		if grant > 0 && c > sched.ThrottleAt*grant {
+			n++
+		}
+	}
+	return sum / float64(len(samples)), sched.P90(samples), float64(n) / float64(len(samples))
 }
 
 // minWeight keeps a learned weight (and so a container limit) from becoming something Docker rejects.
@@ -294,7 +394,7 @@ func (m *Monitor) pollOnce() {
 		return out
 	}
 	if m.Take != nil {
-		sm, _ := m.Take(ctx) // partial readings are kept; Decide names what is missing
+		sm, _ := m.Take(ctx) // partial readings are kept; Admission names what is missing
 		m.mu.Lock()
 		m.last, m.haveLast = sm, true
 		m.mu.Unlock()
@@ -324,6 +424,7 @@ func (m *Monitor) pollOnce() {
 
 func (s *Slot) measured(use sched.Pool) {
 	s.mu.Lock()
+	s.cpus = append(s.cpus, use.CPU)
 	if use.CPU > s.peak.CPU {
 		s.peak.CPU = use.CPU
 	}
@@ -341,6 +442,11 @@ type JobEnd struct {
 	OK bool
 	// Resource is an OOM kill or an out-of-space error.
 	Resource bool
+	// NotStarted and Cancelled mark a job the run stopped (design §4.8.5). The line carries the mark and the job
+	// does not turn the run load-affected.
+	NotStarted, Cancelled bool
+	// TimedOut: the job's timeout or the run deadline stopped it while it worked (design §4.8.10).
+	TimedOut bool
 }
 
 // Done releases the lease and writes the job's metrics line. Safe on a nil Slot.
@@ -358,8 +464,8 @@ func (s *Slot) Done(e JobEnd) {
 	s.fillMu.Lock()   // a fill that began before finished was set completes first
 	s.fillMu.Unlock() //nolint:staticcheck // barrier only
 	s.mu.Lock()
-	peak, busy := s.peak, s.sawBusy
-	l := s.entry
+	peak, busy, cpus := s.peak, s.sawBusy, s.cpus
+	l, adm := s.entry, s.adm
 	s.mu.Unlock()
 	if s.h != nil {
 		s.h.Release()
@@ -370,11 +476,25 @@ func (s *Slot) Done(e JobEnd) {
 		s.m.peaks = map[string]sched.Pool{}
 	}
 	s.m.peaks[s.job] = peak
+	if s.m.admitted == nil {
+		s.m.admitted = map[string]Admitted{}
+	}
+	s.m.admitted[s.job] = adm
 	s.m.mu.Unlock()
 	l.At = s.m.now()
 	l.DurMs = l.At.Sub(s.start).Milliseconds()
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
-	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy})
+	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
+	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
+	l.NotStarted, l.Cancelled, l.TimedOut = e.NotStarted, e.Cancelled, e.TimedOut
+	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
+	s.m.mu.Lock()
+	if s.m.reduced == nil {
+		s.m.reduced = map[string]bool{}
+	}
+	s.m.reduced[s.job] = reduced && !e.OK
+	s.m.mu.Unlock()
+	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }
 
@@ -396,7 +516,9 @@ type RunEnd struct {
 	Resource    bool
 	Passed      int
 	Total       int
-	Duration    time.Duration
+	// NotStarted counts jobs that never started because the run ended first.
+	NotStarted int
+	Duration   time.Duration
 }
 
 // Stop ends sampling without writing anything (a run that never started). Idempotent; safe on a nil Monitor.
@@ -426,11 +548,11 @@ func (m *Monitor) Finish(e RunEnd) string {
 	}
 	m.Stop()
 	m.mu.Lock()
-	busy := m.busy
+	busy, reduced := m.busy, slices.Contains(slices.Collect(maps.Values(m.reduced)), true)
 	m.mu.Unlock()
-	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy})
+	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
-		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, At: m.now()}
+		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)
 	return out
 }

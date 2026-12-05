@@ -28,11 +28,12 @@ type Session struct {
 	cleanup   func()
 	runCtx    context.Context // ends with the run clock or a fatal job
 	cancelRun context.CancelCauseFunc
-	stopClock func()
-	info      Result // the image a container session runs: Platform, Digest, Index
+	clock     *workClock // limits.run; nil when the session has none
+	info      Result     // the image a container session runs: Platform, Digest, Index
 
 	mu      sync.Mutex
 	state   map[string]*JobResult // every job decided in this session
+	failing map[string]bool       // jobs whose steps failed, before their result is stored
 	scripts map[string]bool       // names RunScript has used
 	polls   map[string]string     // RunScriptPoll: the name asked for → the name used
 	closed  bool                  // set by Close: no later call reaches the executor
@@ -42,6 +43,37 @@ type Session struct {
 // errSessionClosed is what a call after Close returns. It never reaches the executor: a container step would start
 // `docker run` on the removed volume, which Docker would recreate without labels, and nothing would remove either.
 var errSessionClosed = errors.New("session closed")
+
+// failures counts the jobs of the session that failed. A job that never started, or was cancelled, never counts:
+// only a real failure turns a queue limit into a failed run (design §4.8.5).
+func (s *Session) failures() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.state {
+		if r.failed() {
+			n++
+		}
+	}
+	for name := range s.failing {
+		if s.state[name] == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// markFailing counts job as failed from now, before runJob has finished with it and stored its result. Only a job of
+// the config counts: a RunScript or RunScriptPoll attempt (a wait or match check failing until the site is ready, a
+// run step) is not a job of the run, and its name never is a config job's (scriptName).
+func (s *Session) markFailing(job string) {
+	if s.o.Config.Jobs[job] == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failing[job] = true
+}
 
 func (s *Session) isClosed() bool {
 	s.mu.Lock()
@@ -64,12 +96,19 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 			return nil, &PreconditionError{err}
 		}
 	}
-	s := &Session{state: map[string]*JobResult{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
+	s := &Session{state: map[string]*JobResult{}, failing: map[string]bool{}, scripts: map[string]bool{}, polls: map[string]string{}, cleanup: func() {}}
 	s.runCtx, s.cancelRun = context.WithCancelCause(ctx)
 	o.abort = s.cancelRun
-	o.startClock, s.stopClock = runClock(o, s.cancelRun)
-	if !o.Monitor.Enforcing() {
-		o.startClock()
+	o.ended = func() bool { return s.runCtx.Err() != nil }
+	o.cause = func() error { return context.Cause(s.runCtx) }
+	o.failures, o.failing = s.failures, s.markFailing
+	s.clock = runClock(o, s.cancelRun)
+	if o.Monitor.Enforcing() {
+		o.work = s.clock.Begin // each job's working time, from its first step to the release of its lease
+	} else {
+		// off and observe: from here, as before (design §4.8.5); never ended. In observe nothing else bounds a wait
+		// for an exclusive lock, so the clock must.
+		s.clock.Begin()
 	}
 	s.o = o
 	if o.Native {
@@ -85,35 +124,14 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	return s, nil
 }
 
-// runClock returns the func that starts the run's limit (once) and the func that stops it. limits.run counts from
-// the first admission when jobs wait for room (enforce), from Open otherwise: time spent queued for the machine is
-// never part of it (design §4.8.3). A negative RunLimit means no clock.
-func runClock(o Options, cancel context.CancelCauseFunc) (start, stop func()) {
+// runClock is the run's limits.run clock: RunLimit when set, else the config's. A negative RunLimit means no clock
+// (nil): a post-deploy target has its own.
+func runClock(o Options, cancel context.CancelCauseFunc) *workClock {
 	limit := o.RunLimit
 	if limit == 0 {
 		limit = o.Config.Limits.Run
 	}
-	if limit < 0 {
-		return func() {}, func() {}
-	}
-	var once sync.Once
-	var mu sync.Mutex
-	var clock *time.Timer
-	start = func() {
-		once.Do(func() {
-			mu.Lock()
-			clock = time.AfterFunc(limit, func() { cancel(runDeadline{limit}) })
-			mu.Unlock()
-		})
-	}
-	stop = func() {
-		mu.Lock()
-		if clock != nil {
-			clock.Stop()
-		}
-		mu.Unlock()
-	}
-	return start, stop
+	return newWorkClock(limit, time.Now, cancel)
 }
 
 // Close removes the workspace and the containers (unless Keep) and stops the run clock. It is safe to call twice.
@@ -124,7 +142,7 @@ func (s *Session) Close() {
 		s.closed = true
 		s.mu.Unlock()
 		s.cancelRun(nil) // first: cleanup uses its own context
-		s.stopClock()
+		s.clock.stop()
 		s.cleanup()
 	})
 }
@@ -148,6 +166,17 @@ func (s *Session) begin(ctx context.Context) *call {
 func (c *call) end() {
 	c.stop()
 	c.cancel(nil)
+}
+
+// ended is why the batch's run ended (the session's run first: the batch hears of it a moment later), or nil.
+func (s *Session) ended(c *call) error {
+	if s.runCtx.Err() != nil {
+		return context.Cause(s.runCtx)
+	}
+	if c.ctx.Err() != nil {
+		return context.Cause(c.ctx)
+	}
+	return nil
 }
 
 func (s *Session) sync(c *call) {
@@ -195,6 +224,15 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 			}
 			s.mu.Unlock()
 			ran[name] = true
+			if cause := s.ended(c); cause != nil && o.Monitor.Enabled() {
+				// The run already ended: the job never starts, and never enters the queue (design §4.8.5).
+				r := &JobResult{Name: name, Live: job.Live, NotStarted: true, NotTested: true, Reason: "run stopped: " + cause.Error()}
+				s.mu.Lock()
+				s.state[name] = r
+				s.mu.Unlock()
+				o.View.Done(viewJob(*r, nil))
+				continue
+			}
 			if blocked != "" {
 				r := &JobResult{Name: name, Live: job.Live, Skipped: true, Reason: "needs " + blocked}
 				s.mu.Lock()

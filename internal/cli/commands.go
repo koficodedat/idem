@@ -17,6 +17,7 @@ import (
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/status"
 )
 
@@ -87,6 +88,9 @@ func newRun() *cobra.Command {
 			res := out.Result
 			ok := res.OK && runErr == nil
 			verdict := fmt.Sprintf("idem: %s in %s", map[bool]string{true: "passed", false: "FAILED"}[ok], res.Duration.Round(1e8))
+			if s := app.Stopped(res, out.Config.JobOrder); s != "" {
+				verdict += "; " + s // not started or cancelled: never named as failed (design §4.8.5)
+			}
 			if native {
 				verdict += " (native: no pass record, no status)"
 			}
@@ -177,6 +181,24 @@ type statusReport struct {
 	Queue []load.WaiterView `json:"queue,omitempty"`
 }
 
+// queuedLine is the status line of a queued job: which job and commit, then why it waits. Two commits can wait for
+// the same reason. The position is given unless the reason already says it ("queued behind ..., position 2").
+func queuedLine(q load.WaiterView) string {
+	who := q.Repo
+	if q.Job != "" {
+		who += " " + q.Job
+	}
+	who += " @ " + short7(q.Sha)
+	switch {
+	case q.Why == "":
+		return fmt.Sprintf("queued: %s is waiting for the machine, position %d (idem load shows who has it)", who, q.Position)
+	case strings.HasPrefix(q.Why, sched.QueuedPrefix):
+		return fmt.Sprintf("queued: %s: %s (idem load shows who has it)", who, q.Why)
+	default:
+		return fmt.Sprintf("queued: %s, position %d: %s (idem load shows who has it)", who, q.Position, q.Why)
+	}
+}
+
 func short7(sha string) string {
 	if len(sha) > 7 {
 		return sha[:7]
@@ -241,7 +263,7 @@ func newStatus() *cobra.Command {
 				fmt.Fprintf(w, "latest full run: %s, %s%s\n", rep.Latest.At.Local().Format("2006-01-02 15:04"), map[bool]string{true: "passed", false: "failed"}[rep.Latest.OK], failedNote(rep.Latest.Failed))
 			}
 			for _, q := range rep.Queue {
-				fmt.Fprintf(w, "queued: %s @ %s is waiting for the machine, position %d (idem load shows who has it)\n", q.Repo, short7(q.Sha), q.Position)
+				fmt.Fprintln(w, queuedLine(q))
 			}
 			switch {
 			case rep.GHState == "":

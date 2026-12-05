@@ -1,15 +1,19 @@
 package app
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/metrics"
+	"github.com/koficodedat/idem/internal/runner"
 	"github.com/koficodedat/idem/internal/sched"
 )
 
@@ -84,5 +88,84 @@ func TestEnforceRefusesABusyMachineWithExit3AndNoRecord(t *testing.T) {
 	code, out = e.idemRun("scheduler: observe\n", "--native")
 	if code != 0 {
 		t.Errorf("observe: exit %d\n%s", code, out)
+	}
+}
+
+// Design §4.8.5: when the queue limit ends a wait after a job already failed, the run is an ordinary failed run. It
+// writes its record (so the failure blocks attest) and exits 1; the job that never started is not named as failed.
+func TestQueueLimitAfterAFailedJobRecordsAFailure(t *testing.T) {
+	e := setupEnv(t, nil, true)
+	e.commit("limits.txt")
+	// a asks for more than any machine has, so it is admitted only with no other lease held; it fails. b then waits
+	// for a lock another repo holds past limits.queue. The machine reading is a fake, so the host's own load and
+	// memory pressure cannot decide whether a is admitted.
+	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte("version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  index: "+fakeDigest+"\n  platforms: {linux/arm64: "+fakeDigest+"}\nlimits: {queue: 500ms}\n"+
+		"jobs:\n  a: {weight: {cpu: 256, mem: 64m}, steps: [{run: 'exit 1'}]}\n  b: {exclusive: shared, steps: [{run: 'true'}]}\n"), 0o644)
+	e.mustGit("add", ".idem.yml")
+	e.mustGit("commit", "-q", "-m", "a fails, b waits")
+	head := e.mustGit("rev-parse", "HEAD")
+
+	rel, err := lock.Acquire(context.Background(), filepath.Join(e.stateDir(), "locks"), "shared",
+		lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, func(lock.Holder) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+
+	cfgDir := filepath.Join(filepath.Dir(e.work), "config")
+	_ = os.MkdirAll(filepath.Join(cfgDir, "idem"), 0o755)
+	if err := os.WriteFile(filepath.Join(cfgDir, "idem", "config.yml"), []byte("scheduler: enforce\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Dir(e.stateDir()))
+	var out strings.Builder
+	a, err := Open(e.work, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.sample = func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: 1, Mem: 4 << 30}}, nil
+	}
+	oc, err := a.Run(context.Background(), RunOptions{Sha: head, Native: true, Parallel: 1})
+	if oc == nil || oc.Result == nil || load.IsRefusal(err) || err == nil || !strings.Contains(err.Error(), "b never started") {
+		t.Fatalf("outcome %+v, err %v: want an ordinary failure naming the job that never started", oc, err)
+	}
+	runs, err := e.store().Runs(head)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs %v %v", runs, err)
+	}
+	if r := runs[0]; r.OK || !reflect.DeepEqual(r.Failed, []string{"a"}) || !reflect.DeepEqual(r.NotStarted, []string{"b"}) {
+		t.Errorf("record ok=%v failed=%v notStarted=%v", r.OK, r.Failed, r.NotStarted)
+	}
+	ls, _ := metrics.Read(filepath.Join(e.stateDir(), "metrics"), time.Now().Add(-time.Hour))
+	var run *metrics.Line
+	for i := range ls {
+		if ls[i].Kind == metrics.KindRun {
+			run = &ls[i]
+		}
+	}
+	if run == nil || run.Outcome == sched.OutcomeBusy || run.Outcome == sched.OutcomePass || run.JobsNotStarted != 1 {
+		t.Errorf("run line %+v", run)
+	}
+}
+
+// The last line names the jobs the run's end stopped, apart from the failed ones (design §4.8.5).
+func TestStoppedNamesNotStartedAndCancelledJobs(t *testing.T) {
+	res := &runner.Result{Jobs: []runner.JobResult{
+		{Name: "a", Reason: "exit code 1"},
+		{Name: "c", Cancelled: true},
+		{Name: "b", NotStarted: true, NotTested: true},
+		{Name: "d", OK: true},
+	}}
+	order := []string{"a", "b", "c", "d"}
+	if got := Stopped(res, order); got != "not started: b; cancelled: c" {
+		t.Errorf("%q", got)
+	}
+	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a"}) {
+		t.Errorf("failed %v", got)
+	}
+	if got := Stopped(&runner.Result{Jobs: []runner.JobResult{{Name: "a"}}}, order); got != "" {
+		t.Errorf("%q", got)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -183,7 +184,9 @@ func TestWaitingForRoomIsNotPartOfTheRunLimit(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
 	h, _ := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
-	go func() { time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
+	released := make(chan struct{})
+	t.Cleanup(func() { <-released })                                                       // the lease's heartbeat writes until Release returns: wait, before TempDir's cleanup
+	go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
 	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 500ms}\njobs: {a: {steps: [{run: 'sleep 0.1'}]}}\n"
 	res, err := runNative(t, yaml, mon, 2)
 	if err != nil || !res.OK {
@@ -274,31 +277,6 @@ func TestObserveDoesNotRetryAMemoryKill(t *testing.T) {
 	}
 }
 
-func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return roomFor(8), nil }
-	enf, _ := enforceMon(t, take, 5*time.Second)
-	slot, err := enf.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 3.7, Mem: 1 << 30}}, true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer slot.Done(load.JobEnd{OK: true})
-	if got := idemCPUs(enf, "e2e"); got != "3" {
-		t.Errorf("IDEM_CPUS = %q, want 3 (whole cores)", got)
-	}
-	if got := idemCPUs(enf, "unknown"); got != "" {
-		t.Errorf("a job with no slot: %q", got)
-	}
-	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R"}
-	s2, _ := obs.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 3, Mem: 1 << 30}}, true, nil)
-	defer s2.Done(load.JobEnd{OK: true})
-	if got := idemCPUs(obs, "e2e"); got != "" {
-		t.Errorf("observe must not change what a job sees: %q", got)
-	}
-	if got := idemCPUs(nil, "e2e"); got != "" {
-		t.Errorf("nil monitor: %q", got)
-	}
-}
-
 func TestEnforceRefusesWhenAnExclusiveLockStaysHeld(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
 	mon, _ := enforceMon(t, take, 300*time.Millisecond)
@@ -323,5 +301,814 @@ func TestEnforceRefusesWhenAnExclusiveLockStaysHeld(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Errorf("waited %s", time.Since(start))
+	}
+}
+
+// funcExec runs each job's steps through a func of the job's name.
+type funcExec struct{ steps map[string]func() int }
+
+func (f *funcExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	if fn := f.steps[job.Name]; fn != nil {
+		return fn(), nil
+	}
+	return 0, nil
+}
+func (f *funcExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// The reported bug (design §4.8.5): the clock started at the run's first admission and ended the run while a later
+// job was still queued for the machine.
+func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	defer mon.Finish(load.RunEnd{OK: true})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 400ms}\n"+
+		"jobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &funcExec{steps: map[string]func() int{
+		"a": func() int {
+			// Another repo's job takes the whole machine while a runs, and keeps it past the run limit.
+			h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
+			if err != nil {
+				t.Error(err)
+				return 1
+			}
+			released := make(chan struct{})
+			t.Cleanup(func() { <-released }) // the heartbeat writes until Release returns: wait, before TempDir's cleanup
+			go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }()
+			return 0
+		},
+		"b": func() int { time.Sleep(50 * time.Millisecond); return 0 },
+	}}
+	s := fakeSession(t, o, ex)
+	res, err := s.RunJobs(context.Background(), nil)
+	if err != nil || !res.OK {
+		t.Fatalf("b queued 0.7 s behind another repo with a 0.4 s run limit, and the queue was charged: %v %+v", err, res)
+	}
+}
+
+// In enforce a wait for an exclusive lock is off the clock: it is bounded by limits.queue instead (design §4.8.5).
+func TestEnforceLeavesLockWaitsOffTheClock(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	defer mon.Finish(load.RunEnd{OK: true})
+	res, err := runHeldLock(t, mon, 500*time.Millisecond)
+	if err != nil || !res.OK {
+		t.Fatalf("waited 0.5 s for a lock with a 0.2 s run limit, and the wait was charged: %v %+v", err, res)
+	}
+}
+
+// off and observe are exactly as before: the clock starts when the session opens, so a lock wait counts. In
+// observe nothing else bounds a lock wait, so a holder that never lets go must still end the run at limits.run.
+func TestOffAndObserveClockStartsAtOpen(t *testing.T) {
+	observe := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil }}
+	defer observe.Finish(load.RunEnd{})
+	for name, mon := range map[string]*load.Monitor{"no monitor": nil, "mode off": {Mode: userconfig.Off}, "observe": observe} {
+		res, err := runHeldLock(t, mon, 0)
+		if !errors.Is(err, ErrRunDeadline) || res.OK {
+			t.Errorf("%s: a lock held for good did not end the run at limits.run: err = %v", name, err)
+		}
+	}
+}
+
+// runHeldLock runs one exclusive job with limits.run 200ms while another repo holds its lock for hold, or, when hold
+// is 0, until the test ends. The run itself is given at most 5 s, so a run with no clock fails instead of hanging.
+func runHeldLock(t *testing.T, mon *load.Monitor, hold time.Duration) (*Result, error) {
+	t.Helper()
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {e2e: {exclusive: e2e, steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, o.Alive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hold > 0 {
+		released := make(chan struct{})
+		t.Cleanup(func() { <-released }) // the lock file goes when rel returns: wait, before TempDir's cleanup
+		go func() { defer close(released); time.Sleep(hold); rel() }()
+	} else {
+		t.Cleanup(rel)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s := fakeSession(t, o, &countExec{})
+	return s.RunJobs(ctx, nil)
+}
+
+// grantSample is a 12-core host and VM with other cores of other load on the host (ceiling 10.2 cores).
+func grantSample(other float64) func(context.Context) (sched.Sample, error) {
+	return func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: other, Mem: 8 << 30},
+			VMCap: sched.Pool{CPU: 12, Mem: 16 << 30}, MemPressure: 2}, nil
+	}
+}
+
+// enterContainer admits a container job with a declared weight, and leaves its slot until the test ends.
+func enterContainer(t *testing.T, mon *load.Monitor, name string, cpu float64) {
+	t.Helper()
+	slot, err := mon.Enter(context.Background(), &config.Job{Name: name, Weight: &config.Weight{CPU: cpu, Mem: 1 << 30}}, false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	t.Cleanup(func() { slot.Done(load.JobEnd{OK: true}) })
+}
+
+func TestIdemCPUsIsTheWholeGrant(t *testing.T) {
+	big, _ := enforceMon(t, grantSample(5.9), 5*time.Second)
+	enterContainer(t, big, "unit", 9)
+	if g := big.Grant("unit").CPU; g < 4.2-1e-9 || g > 4.3 {
+		t.Fatalf("fixture: grant %v, want 4.2 of 9", g)
+	}
+	if got := idemCPUs(big, "unit", false); got != "4" {
+		t.Errorf("granted 4.2 of 9: IDEM_CPUS = %q, want 4 (the grant, not the ask)", got)
+	}
+
+	small, _ := enforceMon(t, func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 1, Mem: 32 << 30}, VMCap: sched.Pool{CPU: 1, Mem: 16 << 30}, MemPressure: 2}, nil
+	}, 5*time.Second)
+	enterContainer(t, small, "lint", 1)
+	if g := small.Grant("lint").CPU; g < 0.85-1e-9 || g > 0.85+1e-9 {
+		t.Fatalf("fixture: grant %v, want 0.85", g)
+	}
+	if got := idemCPUs(small, "lint", false); got != "1" {
+		t.Errorf("granted 0.85: IDEM_CPUS = %q, want 1 (at least one)", got)
+	}
+}
+
+// nativeIdemCPUs runs one native step and returns the IDEM_CPUS it saw, or "unset".
+func nativeIdemCPUs(t *testing.T, mon *load.Monitor) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "cpus")
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {weight: {cpu: 3.7, mem: 1g}, steps: [{run: 'printf %s \"${IDEM_CPUS-unset}\" > \"$OUT\"'}]}}\n")
+	o.Monitor = mon
+	o.Config.Jobs["e2e"].Env = map[string]string{"OUT": out}
+	res, err := Run(context.Background(), o)
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v", err, res)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(8), nil }
+	enf, _ := enforceMon(t, take, 5*time.Second)
+	slot, err := enf.Enter(context.Background(), &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 3.7, Mem: 1 << 30}}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slot.Done(load.JobEnd{OK: true})
+	if got := idemCPUs(enf, "e2e", true); got != "" {
+		t.Errorf("a native job must never see IDEM_CPUS (design §4.8.7): %q", got)
+	}
+	if got := idemCPUs(enf, "unknown", false); got != "" {
+		t.Errorf("a job with no slot: %q", got)
+	}
+	if got := idemCPUs(nil, "e2e", false); got != "" {
+		t.Errorf("nil monitor: %q", got)
+	}
+
+	// Review focus 2: the sample that reduces a grant in enforce changes nothing a job sees in observe.
+	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: grantSample(5.9), Now: time.Now}
+	enterContainer(t, obs, "unit", 9)
+	if got := idemCPUs(obs, "unit", false); got != "" {
+		t.Errorf("observe must not change what a job sees: %q", got)
+	}
+	if cpus, mem := obs.Limits("unit"); cpus != 0 || mem != 0 {
+		t.Errorf("observe limited the container: %v %d", cpus, mem)
+	}
+
+	// And a native step itself, in enforce, gets none.
+	enf2, _ := enforceMon(t, take, 5*time.Second)
+	if got := nativeIdemCPUs(t, enf2); got != "unset" {
+		t.Errorf("a native step saw IDEM_CPUS=%q in enforce", got)
+	}
+}
+
+// noteView records the view's notes.
+type noteView struct {
+	ui.Plain
+	mu    sync.Mutex
+	notes []string
+}
+
+func (v *noteView) Note(line string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.notes = append(v.notes, line)
+}
+
+func TestReducedGrantSaysSoAtStart(t *testing.T) {
+	run := func(mon *load.Monitor) []string {
+		t.Helper()
+		cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {unit: {weight: {cpu: 9, mem: 1g}, steps: [{run: x}]}}\n"))
+		v := &noteView{Plain: ui.Plain{W: io.Discard}}
+		o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+			View: v, Monitor: mon, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+		if r := runJob(context.Background(), o, &countExec{}, cfg.Jobs["unit"]); !r.OK {
+			t.Fatalf("%+v", r)
+		}
+		return v.notes
+	}
+	enf, _ := enforceMon(t, grantSample(3.2), 5*time.Second)
+	want := "unit: started with 7.0 of 9.0 cores (other load 3.2 cores)"
+	if notes := run(enf); len(notes) != 1 || notes[0] != want {
+		t.Errorf("notes %q, want [%q]", notes, want)
+	}
+	whole, _ := enforceMon(t, grantSample(0), 5*time.Second)
+	if notes := run(whole); len(notes) != 0 {
+		t.Errorf("a whole grant says nothing: %q", notes)
+	}
+	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+		Poll: 10 * time.Millisecond, Take: grantSample(3.2), Now: time.Now}
+	if notes := run(obs); len(notes) != 0 {
+		t.Errorf("observe says nothing a job would notice: %q", notes)
+	}
+}
+
+// blockExec blocks the steps of the jobs in block until the run stops them; other jobs exit with fail[job] (0 when
+// unset). It counts each job's steps.
+type blockExec struct {
+	block map[string]bool
+	fail  map[string]int
+	mu    sync.Mutex
+	steps map[string]int
+}
+
+func (f *blockExec) step(ctx context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	f.mu.Lock()
+	if f.steps == nil {
+		f.steps = map[string]int{}
+	}
+	f.steps[job.Name]++
+	f.mu.Unlock()
+	if f.block[job.Name] {
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
+	}
+	return f.fail[job.Name], nil
+}
+
+func (f *blockExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+func (f *blockExec) ran(job string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.steps[job]
+}
+
+func jobNamed(res *Result, name string) JobResult {
+	for _, j := range append(append([]JobResult{}, res.Jobs...), res.Live...) {
+		if j.Name == name {
+			return j
+		}
+	}
+	return JobResult{}
+}
+
+// Design §4.8.5: the deadline stops the working job, a failure (a real timeout) named in failed:. The queued one
+// never started and is not named.
+func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 300ms}\n"+
+		"jobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &blockExec{block: map[string]bool{"a": true, "b": true}} // whichever gets the one slot works until stopped
+	s := fakeSession(t, o, ex)
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrRunDeadline) || res.OK {
+		t.Fatalf("err = %v, ok = %v", err, res.OK)
+	}
+	order := o.Config.JobOrder
+	failed, notStarted := res.Failed(order), res.NotStarted(order)
+	if len(failed) != 1 || len(notStarted) != 1 || failed[0] == notStarted[0] {
+		t.Fatalf("failed %v, not started %v: want one of each", failed, notStarted)
+	}
+	if c := res.Cancelled(order); len(c) != 0 {
+		t.Errorf("cancelled %v: the deadline fails the working job, it does not cancel it", c)
+	}
+	if w := jobNamed(res, failed[0]); !strings.Contains(w.Reason, "run exceeded 300ms") {
+		t.Errorf("working job %+v: want the timeout as its cause", w)
+	}
+	q := jobNamed(res, notStarted[0])
+	if !q.NotTested || q.OK || ex.ran(q.Name) != 0 {
+		t.Errorf("queued job %+v ran %d steps", q, ex.ran(q.Name))
+	}
+}
+
+// roleExec gives each job a role by the order in which its first step starts: the first fails after start runs,
+// the second works until the run stops it, any later one passes.
+type roleExec struct {
+	start func()
+	mu    sync.Mutex
+	order []string
+}
+
+func (f *roleExec) step(ctx context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	f.mu.Lock()
+	f.order = append(f.order, job.Name)
+	n := len(f.order)
+	f.mu.Unlock()
+	switch n {
+	case 1:
+		f.start()
+		return 1, nil
+	case 2:
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
+	}
+	return 0, nil
+}
+
+func (f *roleExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// Design §4.8.5: a job already failed when the queue limit ends a wait. The run is an ordinary failed run (exit 1),
+// not machine-busy. The queued job is not started and the job still working is cancelled: neither is failed.
+func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
+	// Room for 6 cores: the first job gets its 4, the second only the 2 left (a reduced grant), so a cancelled job
+	// whose line lost its mark would also turn the run load-affected.
+	take := func(context.Context) (sched.Sample, error) {
+		r := roomFor(6)
+		r.VMCap = r.HostCap // container jobs load the Docker VM pool too
+		return r, nil
+	}
+	// Long enough for two admissions that race for the admit lock; the third job's own wait then runs it out.
+	mon, _ := enforceMon(t, take, 2*time.Second)
+	t.Cleanup(mon.Stop)
+	// Two jobs start (two at a time); the third waits for one of them, then for the machine.
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n  b: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n  c: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &roleExec{start: func() {
+		// Another repo takes the room the first job leaves, and keeps it.
+		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 4})
+		if err != nil {
+			t.Error(err)
+		} else {
+			t.Cleanup(h.Release)
+		}
+	}}
+	s := fakeSession(t, o, ex)
+	s.o.Native = false // admitted as container jobs, so the grants can be reduced; the fake executor runs the steps
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrQueueAfterFailure) || load.IsRefusal(err) {
+		t.Fatalf("err = %v (refusal %v), want an ordinary failure", err, load.IsRefusal(err))
+	}
+	ex.mu.Lock()
+	started := append([]string(nil), ex.order...)
+	ex.mu.Unlock()
+	if len(started) != 2 {
+		t.Fatalf("started %v, want two jobs", started)
+	}
+	queued := "abc"
+	for _, n := range started {
+		queued = strings.ReplaceAll(queued, n, "")
+	}
+	if !strings.HasPrefix(err.Error(), "1 job(s) failed; "+queued+" never started: machine busy") {
+		t.Errorf("message %q", err.Error())
+	}
+	// A run that failed on its code gets no advice to push again, and the footer's own "; ..." joins cleanly.
+	if strings.Contains(err.Error(), "Push again") || strings.HasSuffix(err.Error(), ".") {
+		t.Errorf("message %q: no advice, no trailing period", err.Error())
+	}
+	order := o.Config.JobOrder
+	if f, ns, c := res.Failed(order), res.NotStarted(order), res.Cancelled(order); !reflect.DeepEqual(f, started[:1]) ||
+		!reflect.DeepEqual(ns, []string{queued}) || !reflect.DeepEqual(c, started[1:]) {
+		t.Errorf("failed %v, not started %v, cancelled %v (started %v)", f, ns, c, started)
+	}
+	if q := jobNamed(res, queued); !q.NotTested || q.Fatal != nil {
+		t.Errorf("%+v: not started, and no fatal refusal", q)
+	}
+	// The job lines say so too, and the cancelled job's reduced grant does not make the run load-affected.
+	if out := mon.Finish(load.RunEnd{OK: false, Total: 3, NotStarted: 1}); out != sched.OutcomeGate {
+		t.Errorf("run outcome %q, want gate", out)
+	}
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	for _, l := range ls {
+		if l.Kind != metrics.KindJob {
+			continue
+		}
+		cancelled := l.Job == started[1]
+		if l.Cancelled != cancelled || l.NotStarted {
+			t.Errorf("job %s line: cancelled %v, notStarted %v (cancelled job is %s)", l.Job, l.Cancelled, l.NotStarted, started[1])
+		}
+		if cancelled && !(l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU) {
+			t.Errorf("fixture: the cancelled job's grant %v of %v is not reduced", l.GrantCPU, l.WeightCPU)
+		}
+	}
+}
+
+// Machine-busy is unchanged when no job failed: a job still working when another's queue runs out is stopped, and
+// the run is refused.
+func TestBusyWhileAnotherJobStillWorksIsMachineBusy(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 300*time.Millisecond)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &blockExec{block: map[string]bool{"a": true, "b": true}}
+	s := fakeSession(t, o, ex)
+	start := time.Now()
+	res, err := s.RunJobs(context.Background(), nil)
+	if !load.IsRefusal(err) || errors.Is(err, ErrQueueAfterFailure) {
+		t.Fatalf("err = %v, want machine busy", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the working job was not stopped: the run took %s", took)
+	}
+	order := o.Config.JobOrder
+	// Nothing is recorded for a refused run; the stopped job is not "cancelled", which is only for the queue limit
+	// after a failure.
+	f, ns := res.Failed(order), res.NotStarted(order)
+	if len(f) != 1 || len(ns) != 1 || len(res.Cancelled(order)) != 0 {
+		t.Fatalf("failed %v, not started %v, cancelled %v", f, ns, res.Cancelled(order))
+	}
+	// The stopped job's metrics line is marked, so it is not a short run of the job (it is no gate or load-affected
+	// run either). The result still lists it as failed.
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	n := 0
+	for _, l := range ls {
+		if l.Kind == metrics.KindJob && l.Job == f[0] {
+			n++
+			if !l.Cancelled || l.NotStarted {
+				t.Errorf("job %s line: cancelled %v, notStarted %v, want a cancelled mark", l.Job, l.Cancelled, l.NotStarted)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d lines for the stopped job %s: %+v", n, f[0], ls)
+	}
+}
+
+// A later phase after the run ended never starts: it never enters the queue and its step never runs.
+func TestJobsAfterTheRunEndedNeverStart(t *testing.T) {
+	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 300ms}\n" +
+		"jobs:\n  a: {steps: [{run: x}]}\n  c: {steps: [{run: x}]}\n  b: {needs: [c], steps: [{run: x}]}\n"
+	observe := func(t *testing.T) *load.Monitor {
+		return &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
+			Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return roomFor(4), nil }}
+	}
+	enforce := func(t *testing.T) *load.Monitor {
+		m, _ := enforceMon(t, func(context.Context) (sched.Sample, error) { return roomFor(4), nil }, 20*time.Second)
+		return m
+	}
+	for name, mk := range map[string]func(*testing.T) *load.Monitor{"observe": observe, "enforce": enforce} {
+		t.Run(name, func(t *testing.T) {
+			mon := mk(t)
+			o := sessionOptions(t, yaml)
+			o.Monitor = mon
+			ex := &blockExec{block: map[string]bool{"a": true}}
+			s := fakeSession(t, o, ex)
+			res, err := s.RunJobs(context.Background(), nil)
+			mon.Finish(load.RunEnd{})
+			if !errors.Is(err, ErrRunDeadline) {
+				t.Fatalf("err = %v", err)
+			}
+			order := o.Config.JobOrder
+			// c normally passes before the deadline; on a slow machine its admission may outlast it (then it is not
+			// started too). b, in the next phase, never starts either way.
+			ns, f := res.NotStarted(order), res.Failed(order)
+			if !slices.Contains(ns, "b") || !reflect.DeepEqual(f, []string{"a"}) || len(res.Cancelled(order)) != 0 {
+				t.Errorf("not started %v, failed %v, cancelled %v", ns, f, res.Cancelled(order))
+			}
+			if ex.ran("b") != 0 {
+				t.Errorf("b's step ran after the run ended")
+			}
+			ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+			for _, l := range ls {
+				if l.Job == "b" {
+					t.Errorf("b took a lease after the run ended: %+v", l)
+				}
+			}
+		})
+	}
+}
+
+// A job admitted after the run's time is used up (the timer fired just as the last working job ended) never
+// starts: it is not started, not cancelled after starting, and its step never runs.
+func TestJobAdmittedAfterTheTimeIsUsedUpIsNotStarted(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 5*time.Second)
+	t.Cleanup(mon.Stop)
+	cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	f := newFake()
+	clock := newWorkClock(time.Hour, f.now, cancel)
+	end := clock.Begin()
+	f.at(time.Hour) // the whole limit used by an earlier job...
+	end()           // ...which ended just before its timer fired: the run is still on
+	if ctx.Err() != nil {
+		t.Fatal("fixture: the run ended with nothing working")
+	}
+	o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+		View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {},
+		work: clock.Begin, ended: func() bool { return ctx.Err() != nil }}
+	ex := &countExec{}
+	r := runJob(ctx, o, ex, cfg.Jobs["a"])
+	if !r.NotStarted || r.Cancelled || r.OK || !r.NotTested {
+		t.Errorf("%+v: want not started", r)
+	}
+	if ex.steps["a"] != 0 {
+		t.Errorf("the step ran %d times after the time was used up", ex.steps["a"])
+	}
+	if !errors.Is(context.Cause(ctx), ErrRunDeadline) {
+		t.Errorf("cause %v", context.Cause(ctx))
+	}
+	// The job's line is marked, and the run is not load-affected by a job that never started.
+	if out := mon.Finish(load.RunEnd{OK: false, Total: 1, NotStarted: 1}); out == sched.OutcomeLoadAffected {
+		t.Errorf("run outcome %q", out)
+	}
+	var jobLines int
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	for _, l := range ls {
+		if l.Kind == metrics.KindJob {
+			jobLines++
+			if l.Job != "a" || !l.NotStarted || l.Cancelled {
+				t.Errorf("line %+v: want a not started, not cancelled", l)
+			}
+		}
+	}
+	if jobLines != 1 {
+		t.Errorf("%d job lines, want 1", jobLines)
+	}
+}
+
+// failingFinishExec fails the first job whose step runs, and holds that job's finish (copying artifacts, say) until
+// the run ends; any other job passes.
+type failingFinishExec struct {
+	mu    sync.Mutex
+	first string
+}
+
+func (f *failingFinishExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.first == "" {
+		f.first = job.Name
+	}
+	if f.first == job.Name {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (f *failingFinishExec) finish(ctx context.Context, job *config.Job, ok bool) (map[string]string, error) {
+	if !ok {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return nil, nil
+}
+
+// Design §4.8.5: a job that failed counts from the moment its steps fail, not from when idem has finished with it.
+// The other job's queue limit runs out while the failed job still holds its lease (copying its artifacts): that is
+// a failed run, not machine-busy, so the failure is recorded and posted.
+func TestFailureStillFinishingCountsForTheQueueLimit(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 500*time.Millisecond)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	ex := &failingFinishExec{}
+	s := fakeSession(t, o, ex)
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrQueueAfterFailure) || load.IsRefusal(err) {
+		t.Fatalf("err = %v (refusal %v): the failure was dropped as machine-busy", err, load.IsRefusal(err))
+	}
+	ex.mu.Lock()
+	first := ex.first
+	ex.mu.Unlock()
+	other := map[string]string{"a": "b", "b": "a"}[first]
+	order := o.Config.JobOrder
+	if f, ns := res.Failed(order), res.NotStarted(order); !reflect.DeepEqual(f, []string{first}) || !reflect.DeepEqual(ns, []string{other}) {
+		t.Errorf("failed %v, not started %v", f, ns)
+	}
+}
+
+// oomThenEndExec is killed for memory once, and the run ends while idem finishes with that attempt: the retry is
+// still waiting for the machine when the run ends.
+type oomThenEndExec struct{ end context.CancelCauseFunc }
+
+func (f *oomThenEndExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	return 137, &oomError{limit: 1 << 30}
+}
+
+func (f *oomThenEndExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	f.end(errors.New("the run ended"))
+	return nil, nil
+}
+
+// A memory-kill retry that the run's end keeps from starting is not a job that never started: it ran once and was
+// killed, and says so.
+func TestMemoryRetryCutShortIsNotNotStarted(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 5*time.Second)
+	defer mon.Finish(load.RunEnd{})
+	cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+		View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+	r := runJob(ctx, o, &oomThenEndExec{end: cancel}, cfg.Jobs["a"])
+	if r.NotStarted || r.OK || !r.Resource || !strings.Contains(r.Reason, "out of memory") {
+		t.Errorf("%+v: want the first attempt's memory kill, not a job that never started", r)
+	}
+}
+
+// pollFailExec fails every attempt of a polled script named wait-*, as a check does until the site is ready; jobs pass.
+type pollFailExec struct{}
+
+func (pollFailExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
+	if strings.HasPrefix(job.Name, "wait") {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (pollFailExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// A failed poll or run-step attempt is not a job of the run: it never turns a later machine-busy refusal (exit 3)
+// into a failed run (design §4.8.5).
+func TestFailedPollAttemptIsNotAFailedJob(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 150*time.Millisecond)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  a: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	s := fakeSession(t, o, pollFailExec{})
+	if r := s.RunScriptPoll(context.Background(), "wait", "check"); r.OK {
+		t.Fatalf("fixture: the poll attempt passed: %+v", r)
+	}
+	if r := s.RunScript(context.Background(), "wait-run", "check"); r.OK {
+		t.Fatalf("fixture: the run step passed: %+v", r)
+	}
+	if n := s.failures(); n != 0 {
+		t.Errorf("failures() = %d after failed script attempts, want 0", n)
+	}
+	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	if _, err := s.RunJobs(context.Background(), nil); !load.IsRefusal(err) || errors.Is(err, ErrQueueAfterFailure) {
+		t.Errorf("err = %v: a failed poll attempt turned machine-busy into a failed run", err)
+	}
+}
+
+// The live view marks a job the run stopped as stopped, not failed, and gives it no log tail.
+func TestViewJobMarksStoppedJobs(t *testing.T) {
+	for _, r := range []JobResult{{Name: "a", NotStarted: true, Reason: "run stopped"}, {Name: "a", Cancelled: true, Reason: "run stopped"}} {
+		if j := viewJob(r, []string{"noise"}); !j.Stopped || j.LogTail != nil || j.LogPath != "" {
+			t.Errorf("%+v: %+v", r, j)
+		}
+	}
+	if j := viewJob(JobResult{Name: "a", Reason: "exit code 1", LogPath: "/x"}, []string{"boom"}); j.Stopped || len(j.LogTail) != 1 || j.LogPath != "/x" {
+		t.Errorf("a failed job: %+v", j)
+	}
+}
+
+// finishFailExec passes every step. Its finish (outputs that cannot be hashed, say) first calls end, when set, and
+// then fails.
+type finishFailExec struct{ end func() }
+
+func (finishFailExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	return 0, nil
+}
+
+func (f finishFailExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	if f.end != nil {
+		f.end()
+	}
+	return nil, errors.New("hashing outputs failed")
+}
+
+// Design §4.8.5: a job whose steps passed but whose outputs could not be hashed failed, and counts for a queue limit
+// from then, as a failed step does. A job the run's end stopped while idem finished with it does not count: after the
+// queue limit ended a run in which a job had failed it is cancelled; a refusal marks its line; the run deadline keeps
+// it a failure, as it does a working job.
+func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
+	cases := []struct {
+		name                         string
+		cause                        error // ends the run during finish; nil: the run goes on
+		wantMarked, wantCancelled    bool
+		wantLineCancelled, wantError bool
+	}{
+		{name: "run goes on", wantMarked: true, wantError: true},
+		{name: "queue limit after a failure", cause: &queueAfterFailure{failed: 1, job: "b", busy: &load.BusyError{}},
+			wantCancelled: true, wantLineCancelled: true},
+		{name: "machine busy", cause: &load.BusyError{}, wantLineCancelled: true, wantError: true},
+		{name: "run deadline", cause: runDeadline{time.Minute}, wantError: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+			mon, _ := enforceMon(t, take, 5*time.Second)
+			cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			var mu sync.Mutex
+			var marked []string
+			o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+				View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {},
+				failing: func(job string) { mu.Lock(); marked = append(marked, job); mu.Unlock() }}
+			ex := finishFailExec{}
+			if c.cause != nil {
+				ex.end = func() { cancel(c.cause) }
+			}
+			r := runJob(ctx, o, ex, cfg.Jobs["a"])
+			mon.Finish(load.RunEnd{})
+			mu.Lock()
+			got := slices.Equal(marked, []string{"a"})
+			mu.Unlock()
+			if got != c.wantMarked {
+				t.Errorf("marked failing %v, want %v", marked, c.wantMarked)
+			}
+			if r.OK || r.Cancelled != c.wantCancelled || r.failed() != c.wantError {
+				t.Errorf("%+v: want cancelled %v, failed %v", r, c.wantCancelled, c.wantError)
+			}
+			// A cancelled job is not one idem could not run, as for a step the run's end stopped: a post-deploy step
+			// takes its reason from the first job that could not run.
+			if r.NotTested == c.wantCancelled {
+				t.Errorf("%+v: not tested %v, want %v", r, r.NotTested, !c.wantCancelled)
+			}
+			ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+			n := 0
+			for _, l := range ls {
+				if l.Kind == metrics.KindJob {
+					n++
+					if l.Cancelled != c.wantLineCancelled {
+						t.Errorf("line cancelled %v, want %v", l.Cancelled, c.wantLineCancelled)
+					}
+				}
+			}
+			if n != 1 {
+				t.Errorf("%d job lines", n)
+			}
+		})
+	}
+}
+
+// Design §4.8.10: the report needs to know which runs timed out. A job stopped by its own timeout or by the run
+// deadline carries the mark on its metrics line; one that failed by itself does not.
+func TestTimedOutJobLineIsMarked(t *testing.T) {
+	cases := []struct {
+		name  string
+		yaml  string
+		end   error // ends the run during the step; nil: it goes on
+		block bool
+		want  bool
+	}{
+		{name: "job timeout", yaml: "{a: {timeout: 50ms, steps: [{run: x}]}}", block: true, want: true},
+		{name: "run deadline", yaml: "{a: {steps: [{run: x}]}}", end: runDeadline{time.Minute}, block: true, want: true},
+		{name: "exit code", yaml: "{a: {steps: [{run: x}]}}"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+			mon, _ := enforceMon(t, take, 5*time.Second)
+			cfg, err := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: " + c.yaml + "\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			if c.end != nil {
+				time.AfterFunc(50*time.Millisecond, func() { cancel(c.end) })
+			}
+			o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
+				View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+			ex := &blockExec{block: map[string]bool{"a": c.block}, fail: map[string]int{"a": 1}}
+			if r := runJob(ctx, o, ex, cfg.Jobs["a"]); r.OK {
+				t.Fatalf("fixture: %+v passed", r)
+			}
+			mon.Finish(load.RunEnd{})
+			ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+			for _, l := range ls {
+				if l.Kind == metrics.KindJob && l.TimedOut != c.want {
+					t.Errorf("line timed out %v, want %v", l.TimedOut, c.want)
+				}
+			}
+		})
 	}
 }

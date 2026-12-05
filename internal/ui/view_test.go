@@ -39,6 +39,18 @@ idem: FAILED in 70.0s
 	}
 }
 
+// A job the run stopped (never started, or cancelled) is not shown as failed and shows no log.
+func TestStoppedJobIsNeitherFailedNorGivenALog(t *testing.T) {
+	var buf bytes.Buffer
+	v := New(&buf)
+	v.Done(Job{Name: "b", Stopped: true, Reason: "run stopped: queue limit", LogTail: []string{"noise"}, LogPath: "/x/b.log"})
+	v.Close()
+	want := "  – b                0.0s  (run stopped: queue limit)\n"
+	if buf.String() != want {
+		t.Errorf("got:\n%s\nwant:\n%s", buf.String(), want)
+	}
+}
+
 func TestTTYPrintsDoneLinesAndClearsSpinner(t *testing.T) {
 	var buf bytes.Buffer
 	v := newTTY(&buf, false)

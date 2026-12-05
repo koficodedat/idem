@@ -143,7 +143,7 @@ jobs:
     uses: idem/secrets          # built-in: gitleaks over the pushed range (§4.6)
 
 limits:
-  run: 9m                       # time in which a job of the run is working (§4.8.5): queue waits, lock waits and the image pull are left out; default 9m
+  run: 9m                       # enforce: time in which a job of the run is working, queue and lock waits left out; off, observe: from the run's start (§4.8.5); the image pull is never in it; default 9m
   job: 5m                       # default per job; a job's `timeout` overrides (lock waits excluded)
   queue: 15m                    # optional: this repo's longest wait for the machine (§4.8.5), then exit 3; unset means the user config's queue (default 15m)
 ```
@@ -314,8 +314,8 @@ the live view, logs and locks, writes a run record marked native, never a pass r
 > was not oversized, so it waited. The run clock had started at the run's first admission, `limits.run` (9m) is
 > shorter than `limits.queue` (15m), and the run deadline cancelled the queued job: a failure was posted for a job
 > that never started, which 4.8.5 says must be exit 3. Changed: a job that does not fit whole may start with a
-> smaller CPU **grant** (4.8.3); the learned weight no longer comes from uncapped burst peaks (4.8.4); the run clock
-> counts only time in which a job of the run is working, a job still queued after `limits.queue` ends the run as
+> smaller CPU **grant** (4.8.3); the learned weight no longer comes from uncapped burst peaks (4.8.4); in `enforce` the
+> run clock counts only time in which a job of the run is working, a job still queued after `limits.queue` ends the run as
 > `machine-busy`, and a job that never started is never reported as failed (4.8.5). Unchanged: the 85% ceiling,
 > FIFO without backfill, the memory rules, the config keys. No `.idem.yml` change: a repo gets this by upgrading
 > idem.
@@ -485,18 +485,21 @@ is unchanged.
 `machine-busy` applies only when **no job of the run has failed**. If a job already failed when the queue limit
 ends the wait, the run is an ordinary failed run: it writes its run record (so the failure blocks `idem attest`
 for the sha, §6.4), posts the failure status §7.1 requires (superseding an earlier success, so verify and
-`idem status` see it), and exits 1. The queued job is recorded as **not started** and is not named in `failed:`.
+`idem status` see it), and exits 1. The queued job is recorded as **not started** and is not named in `failed:`;
+a job still working, which the run stops, is recorded as **cancelled** and is not named either.
 
-**The run clock.** `limits.run` counts only time in which at least one job of the run is **working**: from the
+**The run clock.** In `enforce`, `limits.run` counts only time in which at least one job of the run is **working**: from the
 start of its first step's container (a native job's first step process) to the release of its lease. Time in
 which every unfinished job of the run is queued, for the machine or for an exclusive lock, is not counted: the
 clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
 while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. Now the run
-deadline can fall only while a job is working. It stops the working jobs, which are cancelled at the deadline (a
-failure, as before, 4.8.9); a job still queued at that moment is recorded as **not started** and is never named
-in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
-per wait. The rule holds in `enforce` and `observe` (where nothing waits for the machine, so it differs from
-before only in leaving out lock waits); `off` is unchanged. The image pull stays outside the clock (§4.2).
+deadline can fall only while a job is working. It stops the working jobs: a job stopped at the deadline is a failure,
+as before (4.8.9), not a cancelled job; a job still queued at that moment is recorded as **not started** and is
+never named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
+per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
+counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`
+only, and a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05). The image pull
+stays outside the clock in every mode (§4.2).
 
 #### 4.8.6 Failure classes
 
@@ -544,16 +547,18 @@ There is no telemetry and no central hub: nothing leaves the machine but the com
 machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in observe and enforce (off writes nothing),
 one line per job per run, kept 90 days with a size cap. **Proposed.** A line holds: time, repo name, sha, job, mode,
 queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
-of samples above 90% of the grant (4.8.4), host load (1 minute) at start and end, other load, pool
+of samples above 90% of the grant (4.8.4), whether the job timed out (its timeout or the run deadline), host load (1 minute) at start and end, other load, pool
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
-failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started), in `observe` the delay
+failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
+class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
 and the grant `enforce` would have applied, and the names of tests that failed in load-affected runs. No source,
 logs or paths.
 
-`idem report [--since 7d] [--json]` prints per repo and job: p50 and p90 duration, queue wait, peak CPU and memory,
+`idem report [--since 7d] [--json]` prints per repo and job (a job's runs leave out its machine-busy, not-started and
+cancelled lines, which still count for its queue wait): p50 and p90 duration, queue wait, peak CPU and memory,
 overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate (and how often other load alone
 left less than the floor, `ceiling × capacity − other < floor`, as in 4.8.5), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
-runs had a reduced grant, their median grant against ask, their p50 duration against the p50 of the job's
+runs had a reduced grant and how many of those timed out, their median grant against ask, their p50 duration against the p50 of the job's
 unthrottled runs (no CPU limit, or not throttled), and how many runs fell in each row of the learned-ask table
 (4.8.4). `idem load [--json] [--watch]` shows the live view: capacity, used, idem's share, other, the ceiling, the
 leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's floor.
@@ -697,8 +702,8 @@ on the commit has posted `pending` since (or the statuses cannot be read), it po
 and exits 2, so a stale result never lands over a newer attempt. A `--url` run exits 0 when every step passes
 (and 1 or 2 as above), though it posts nothing.
 
-**Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits (the rule
-`limits.run` follows in §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
+**Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits in every
+mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
 `limits.run` does not apply to a target.
 
 **Status.** Context `idem/<target>`, with the target's URL, expanded, as `target_url`. Description, same grammar as §7.1:
@@ -857,7 +862,8 @@ failure: idem/1 tree=<40 hex> failed: e2e,audit
 the pass record. Success is posted by the hook or `idem attest`. Failure is posted by any full container run (pre-push
 or `idem run`) on a sha that already exists on the GitHub remote, so a later failure — a newer advisory, or
 another machine on the other platform — supersedes an earlier success as the newest status, and verify sees it.
-A job that never started because its run ended while it queued (§4.8.5) is not named in `failed:`.
+A job that never started because its run ended while it queued (§4.8.5) is not named in `failed:`, nor is one
+cancelled because a queue limit ended its run after a job had failed.
 A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`). Post-deploy targets post their own contexts, `idem/<target>` (§4.9); this section's `idem` is unchanged.
 
 ### 7.2 After posting

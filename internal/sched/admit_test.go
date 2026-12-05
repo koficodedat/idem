@@ -1,7 +1,6 @@
 package sched
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -26,7 +25,7 @@ func base() Sample {
 }
 
 func lease(admitted time.Time, weight, measured Pool, place Place) Lease {
-	return Lease{ID: "l1", Repo: "gamma", Sha: "3f1c2ab", Job: "e2e", Place: place, Weight: weight, Admitted: admitted, Measured: measured}
+	return Lease{ID: "l1", Repo: "gamma", Sha: "3f1c2ab", Job: "e2e", Place: place, Ask: weight, Grant: weight, Weight: weight, Admitted: admitted, Measured: measured}
 }
 
 func TestOther(t *testing.T) {
@@ -67,71 +66,4 @@ func TestOther(t *testing.T) {
 func near(a, b Pool) bool {
 	d := a.CPU - b.CPU
 	return d > -1e-9 && d < 1e-9 && a.Mem == b.Mem
-}
-
-func TestDecide(t *testing.T) {
-	young := t0.Add(-10 * time.Second) // inside the 30 s ramp
-	old := t0.Add(-40 * time.Second)   // past it
-	for _, tc := range []struct {
-		name    string
-		mut     func(*Sample)
-		leases  []Lease
-		want    Pool
-		place   Place
-		ceiling float64
-		wantOK  bool
-		wantWhy string // substring of the reason ("" for none expected)
-	}{
-		{"empty machine fits", nil, nil, Pool{4, 4 * gib}, InVM, 85, true, ""},
-		{"the unrelated container leaves room for 4 GiB", nil, nil, Pool{1, 4 * gib}, InVM, 85, true, ""},
-		{"the unrelated container's 8 GiB leaves too little for 8 GiB more",
-			nil, nil, Pool{1, 8 * gib}, InVM, 85, false, "vm mem"},
-		{"vm cpu full", func(s *Sample) { s.VM.CPU = 8 }, nil, Pool{4, gib}, InVM, 85, false, "vm cpu"},
-		{"host cpu full", func(s *Sample) { s.Host.CPU = 9 }, nil, Pool{2, gib}, InVM, 85, false, "host cpu"},
-		{"host memory low on free pages", func(s *Sample) { s.Host.Mem = 26 * gib }, nil, Pool{1, 2 * gib}, InVM, 85, false, "host mem"},
-		{"a native job ignores a full VM", func(s *Sample) { s.VM.CPU = 11 }, nil, Pool{2, gib}, OnHost, 85, true, ""},
-		{"a native job still needs host room", func(s *Sample) { s.Host.CPU = 10 }, nil, Pool{2, gib}, OnHost, 85, false, "host cpu"},
-		{"kernel pressure level 2 does not block", func(s *Sample) { s.MemPressure = 2 }, nil, Pool{1, gib}, InVM, 85, true, ""},
-		{"kernel pressure level 4 blocks", func(s *Sample) { s.MemPressure = 4 }, nil, Pool{1, gib}, InVM, 85, false, "host memory pressure"},
-		{"heavy swap-out blocks", func(s *Sample) { s.SwapOutBytesPerSec = 200 << 20 }, nil, Pool{1, gib}, InVM, 85, false, "host swap"},
-		{"ramp: a young lease's weight counts before its load shows",
-			func(s *Sample) { s.VM.CPU = 3; s.Host.CPU = 3 },
-			[]Lease{lease(young, Pool{4, 4 * gib}, Pool{CPU: 0.5, Mem: gib / 2}, InVM)},
-			Pool{4, gib}, InVM, 85, false, "vm cpu"},
-		{"ramp over: the same lease counts only what it measures",
-			func(s *Sample) { s.VM.CPU = 3; s.Host.CPU = 3 },
-			[]Lease{lease(old, Pool{4, 4 * gib}, Pool{CPU: 0.5, Mem: gib / 2}, InVM)},
-			Pool{4, gib}, InVM, 85, true, ""},
-		{"a lease above its weight during ramp adds nothing extra",
-			func(s *Sample) { s.VM.CPU = 3; s.Host.CPU = 3 },
-			[]Lease{lease(young, Pool{1, gib}, Pool{CPU: 3, Mem: 2 * gib}, InVM)},
-			Pool{4, gib}, InVM, 85, true, ""},
-		{"oversized job alone is admitted and says so", nil, nil, Pool{11, gib}, InVM, 85, true, "exceeds the ceiling"},
-		{"oversized job waits while any lease is held", nil,
-			[]Lease{lease(old, Pool{1, gib}, Pool{CPU: 0.2, Mem: gib / 4}, InVM)},
-			Pool{11, gib}, InVM, 85, false, "vm cpu"},
-		{"oversized job is still blocked by critical pressure",
-			func(s *Sample) { s.MemPressure = 4 }, nil, Pool{11, gib}, InVM, 85, false, "host memory pressure"},
-		{"ceiling 100 allows filling the pool", func(s *Sample) { s.VM.CPU = 8 }, nil, Pool{4, gib}, InVM, 100, true, ""},
-		{"no capacity reading", func(s *Sample) { s.HostCap = Pool{} }, nil, Pool{1, gib}, InVM, 85, false, "no capacity reading"},
-		{"no VM capacity reading blocks a container job", func(s *Sample) { s.VMCap = Pool{} }, nil, Pool{1, gib}, InVM, 85, false, "no capacity reading"},
-		{"no VM capacity reading does not block a native job", func(s *Sample) { s.VMCap = Pool{} }, nil, Pool{1, gib}, OnHost, 85, true, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := base()
-			if tc.mut != nil {
-				tc.mut(&s)
-			}
-			ok, why := Decide(s, tc.leases, tc.want, tc.place, tc.ceiling, t0)
-			if ok != tc.wantOK {
-				t.Fatalf("ok = %v (%q), want %v", ok, why, tc.wantOK)
-			}
-			if tc.wantWhy != "" && !strings.Contains(why, tc.wantWhy) {
-				t.Errorf("why = %q, want containing %q", why, tc.wantWhy)
-			}
-			if tc.wantWhy == "" && why != "" {
-				t.Errorf("why = %q, want empty for an admission", why)
-			}
-		})
-	}
 }

@@ -31,6 +31,16 @@ type JobRec struct {
 	// What the job's containers peaked at (run records only; scheduler §4.8): cores and bytes.
 	PeakCPU float64 `json:"peakCpu,omitempty"`
 	PeakMem int64   `json:"peakMem,omitempty"`
+	// What the job asked for and was granted (cores; the grant only when it ran under a CPU limit), the other load
+	// in cores when it started, and how long it waited for the machine.
+	AskCPU   float64 `json:"askCpu,omitempty"`
+	GrantCPU float64 `json:"grantCpu,omitempty"`
+	OtherCPU float64 `json:"otherCpu,omitempty"`
+	QueueMs  int64   `json:"queueMs,omitempty"`
+	// NotStarted: the run ended before the job started (design §4.8.5). Cancelled: a queue limit after a failure
+	// ended the run while it worked. Neither is a failure of the job.
+	NotStarted bool `json:"notStarted,omitempty"`
+	Cancelled  bool `json:"cancelled,omitempty"`
 }
 
 // Pass is a pass record (design §6.2): the reproducible part of a green full container run.
@@ -64,6 +74,10 @@ type Run struct {
 	Jobs    []JobRec  `json:"jobs"`
 	Live    []JobRec  `json:"live"`
 	Failed  []string  `json:"failed,omitempty"`
+	// Jobs that never started, and jobs a queue limit after a failure cancelled while working (design §4.8.5).
+	// Never in Failed.
+	NotStarted []string `json:"notStarted,omitempty"`
+	Cancelled  []string `json:"cancelled,omitempty"`
 	// The key of the pass this run produced or reused (container runs): attestation needs this exact pass.
 	Tree     string `json:"tree,omitempty"`
 	Platform string `json:"platform,omitempty"`

@@ -28,6 +28,7 @@ import (
 	"github.com/koficodedat/idem/internal/postdeploy"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/secrets"
 	"github.com/koficodedat/idem/internal/status"
 	"github.com/koficodedat/idem/internal/ui"
@@ -54,6 +55,8 @@ type App struct {
 	repoGit postdeploy.Git
 	// hosted fetches the hosted site for a post-deploy target; nil means the real fetcher. Tests replace it.
 	hosted postdeploy.Hosted
+	// sample reads the machine for the scheduler; nil means the real reading. Tests replace it.
+	sample func(context.Context) (sched.Sample, error)
 }
 
 // Open finds the repository at dir and sets up the shared state.
@@ -194,23 +197,28 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		return nil, runErr
 	}
 	out.Result = res
+	notStarted := res.NotStarted(c.JobOrder)
 	if load.IsRefusal(runErr) {
 		// The machine, not the code, ended this run: nothing is recorded or posted (design §4.8.5), so a later
-		// pass or another machine's status stands. Only the measurement log hears of it.
+		// pass or another machine's status stands. Only the measurement log hears of it. A queue limit reached
+		// after a job had failed is not a refusal: that run is recorded and posted as the failure it is.
 		var resErr *load.ResourceError
-		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live),
+			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
+	// Failed never names a job that did not start, or one a queue limit after a failure cancelled: those are listed
+	// as not started or cancelled (design §4.8.5, §7.1). A job working at the run deadline is failed.
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
-		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder)}
+		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder), NotStarted: notStarted, Cancelled: res.Cancelled(c.JobOrder)}
 	if o.Native {
 		rec.Mode = record.ModeNative
 	}
 	for _, j := range res.Jobs {
-		rec.Jobs = append(rec.Jobs, withPeak(jobRec(j), mon))
+		rec.Jobs = append(rec.Jobs, withSched(jobRec(j), mon))
 	}
 	for _, j := range res.Live {
-		rec.Live = append(rec.Live, withPeak(jobRec(j), mon))
+		rec.Live = append(rec.Live, withSched(jobRec(j), mon))
 	}
 	if runner.IsPrecondition(runErr) {
 		return out, runErr // nothing ran: no record, nothing to post
@@ -224,7 +232,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 			resource = resource || j.Resource
 		}
 		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
-			Total: len(res.Jobs) + len(res.Live), Duration: res.Duration})
+			Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		rec.HostBusy = mon.HostBusy()
 	}
 	if !o.Native {
@@ -260,16 +268,34 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	return out, runErr
 }
 
-// withPeak adds what the job's containers peaked at. Only run records carry it: a pass record is the
-// reproducible part of a run (design §6.2).
-func withPeak(j record.JobRec, mon *load.Monitor) record.JobRec {
+// withSched adds what the job's containers peaked at and what the scheduler gave it. Only run records carry it: a
+// pass record is the reproducible part of a run (design §6.2).
+func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 	p := mon.Peak(j.Name)
 	j.PeakCPU, j.PeakMem = p.CPU, p.Mem
+	if a, ok := mon.Admission(j.Name); ok {
+		j.AskCPU, j.OtherCPU, j.QueueMs = a.Ask.CPU, a.OtherCPU, a.QueueMs
+		if a.Limited {
+			j.GrantCPU = a.Grant.CPU
+		}
+	}
 	return j
 }
 
 func jobRec(j runner.JobResult) record.JobRec {
-	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs}
+	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled}
+}
+
+// Stopped names the jobs that are neither passed nor failed, for the last line: "not started: b; cancelled: c", or "".
+func Stopped(res *runner.Result, order []string) string {
+	var parts []string
+	if ns := res.NotStarted(order); len(ns) > 0 {
+		parts = append(parts, "not started: "+strings.Join(ns, ", "))
+	}
+	if c := res.Cancelled(order); len(c) > 0 {
+		parts = append(parts, "cancelled: "+strings.Join(c, ", "))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func holderAlive(d *docker.CLI) lock.Alive {

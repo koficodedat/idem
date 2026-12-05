@@ -33,76 +33,25 @@ func Other(s Sample, leases []Lease) (host, vm Pool) {
 	return host, vm
 }
 
+// held is what a lease was granted and counts at during its ramp.
+func held(l Lease) Pool { return l.Grant }
+
 // inUse is what each pool carries for the admission decision: what is measured, plus, for leases still inside the
-// ramp window, the part of their weight that has not shown up yet.
+// ramp window, the part of what they hold that has not shown up yet. A young lease so counts at
+// max(measured, held).
 func inUse(s Sample, leases []Lease, now time.Time) (host, vm Pool) {
 	host, vm = s.Host, s.VM
 	for _, l := range leases {
 		if now.Sub(l.Admitted) >= RampWindow {
 			continue
 		}
-		unseen := l.Weight.sub(l.Measured)
+		unseen := held(l).sub(l.Measured)
 		host = host.add(unseen)
 		if l.Place == InVM {
 			vm = vm.add(unseen)
 		}
 	}
 	return host, vm
-}
-
-// Decide says whether a job of weight want fits now, at ceiling percent of each pool it loads (both for a
-// container job, the host only for a native one). A refusal's reason names the pool and the dimension. A job whose
-// weight alone exceeds the ceiling is admitted only when no other lease is held, and the reason says so.
-func Decide(s Sample, leases []Lease, want Pool, place Place, ceiling float64, now time.Time) (ok bool, why string) {
-	if s.HostCap.CPU <= 0 || s.HostCap.Mem <= 0 {
-		return false, "no capacity reading for the host"
-	}
-	if place == InVM && (s.VMCap.CPU <= 0 || s.VMCap.Mem <= 0) {
-		return false, "no capacity reading for the Docker VM"
-	}
-	if s.MemPressure >= CriticalPressure {
-		return false, "host memory pressure is critical"
-	}
-	if s.SwapOutBytesPerSec > SwapBlockBytesPerSec {
-		return false, fmt.Sprintf("host swap-out is %.0f MiB/s", s.SwapOutBytesPerSec/(1<<20))
-	}
-	host, vm := inUse(s, leases, now)
-	type check struct {
-		pool, dim string
-		used, cap float64
-		want      float64
-		mem       bool
-	}
-	checks := []check{}
-	if place == InVM {
-		checks = append(checks,
-			check{"vm", "cpu", vm.CPU, s.VMCap.CPU, want.CPU, false},
-			check{"vm", "mem", float64(vm.Mem), float64(s.VMCap.Mem), float64(want.Mem), true})
-	}
-	checks = append(checks,
-		check{"host", "cpu", host.CPU, s.HostCap.CPU, want.CPU, false},
-		check{"host", "mem", float64(host.Mem), float64(s.HostCap.Mem), float64(want.Mem), true})
-
-	var refusal, oversized string
-	for _, c := range checks {
-		limit := c.cap * ceiling / 100
-		if c.want > limit && oversized == "" {
-			oversized = fmt.Sprintf("%s %s: %s wanted is over the %.0f%% ceiling (%s)", c.pool, c.dim, fmtAmount(c.want, c.mem), ceiling, fmtAmount(limit, c.mem))
-		}
-		if c.used+c.want > limit && refusal == "" {
-			refusal = fmt.Sprintf("%s %s: %s in use + %s wanted is over the %.0f%% ceiling (%s)", c.pool, c.dim, fmtAmount(c.used, c.mem), fmtAmount(c.want, c.mem), ceiling, fmtAmount(limit, c.mem))
-		}
-	}
-	if oversized != "" {
-		if len(leases) == 0 {
-			return true, "exceeds the ceiling on its own, admitted because no other lease is held (" + oversized + ")"
-		}
-		return false, oversized
-	}
-	if refusal != "" {
-		return false, refusal
-	}
-	return true, ""
 }
 
 func fmtAmount(v float64, mem bool) string {
