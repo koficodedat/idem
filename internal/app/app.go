@@ -25,6 +25,7 @@ import (
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/postdeploy"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
 	"github.com/koficodedat/idem/internal/secrets"
@@ -48,6 +49,9 @@ type App struct {
 	Now     func() time.Time
 	// openSession opens a post-deploy target's workspace; nil means a container session. Tests replace it.
 	openSession func(context.Context, runner.Options) (jobSession, error)
+	// repoGit is what a post-deploy target reads HEAD and runs its guards with; nil means this repository. Tests
+	// replace it.
+	repoGit postdeploy.Git
 }
 
 // Open finds the repository at dir and sets up the shared state.

@@ -60,7 +60,11 @@ func (a *App) PostDeployTargets(sha string) ([]string, error) {
 // steps through postdeploy.Run and writes a post-deploy run record. A failed guard posts nothing and returns exit
 // 2 with no record. An error means nothing was attempted: a bad target, config or origin, or no workspace.
 func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployOutcome, error) {
-	sha, err := a.Repo.Head()
+	g := a.repoGit
+	if g == nil {
+		g = targetGit{a.Repo}
+	}
+	sha, err := g.Head()
 	if err != nil {
 		return nil, err
 	}
@@ -78,19 +82,23 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 		}
 		return nil, fmt.Errorf("unknown post-deploy target %q (known: %s)", o.Target, strings.Join(c.TargetOrder, ", "))
 	}
+	fail := func(err error) (*PostDeployOutcome, error) { // the hint goes with every non-zero exit (§4.9)
+		a.hint(t)
+		return nil, err
+	}
 	owner, name, ok := a.Repo.RemoteRepo("origin")
 	if !ok {
-		return nil, errors.New("origin is not a github.com repository: post-deploy targets use origin only")
+		return fail(errors.New("origin is not a github.com repository: post-deploy targets use origin only"))
 	}
 	tree, err := a.Repo.Tree(sha)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	gh, err := a.github(ctx)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	gin := postdeploy.GuardInput{Git: targetGit{a.Repo}, API: gh, Target: t, Owner: owner, Repo: name,
+	gin := postdeploy.GuardInput{Git: g, API: gh, Target: t, Owner: owner, Repo: name,
 		DefaultBranch: a.DefaultBranch("origin")}
 	if t.On == "pull_request" { // only this guard reads the trusted logins
 		if gin.Trusted, err = trustedLogins(ctx, gh, owner, name); err != nil {
@@ -101,6 +109,10 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 	if err != nil {
 		return a.refused(t, err), nil
 	}
+	if subject.Sha != sha {
+		// The config and the workspace are sha's, the status and the recheck subject.Sha's: they must agree.
+		return a.refused(t, fmt.Errorf("HEAD moved from %s to %s while starting: run idem post-deploy again", short(sha), short(subject.Sha))), nil
+	}
 
 	override := o.URL != ""
 	if override {
@@ -110,11 +122,11 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 	}
 	url, err := postdeploy.Expand(t.URL, postdeploy.Vars{Sha: sha, PR: subject.PR})
 	if err != nil {
-		return nil, fmt.Errorf("post-deploy.%s.url: %w", t.Name, err)
+		return fail(fmt.Errorf("post-deploy.%s.url: %w", t.Name, err))
 	}
 	env, err := postdeploy.ExpandEnv(t.Env, postdeploy.Vars{URL: url, Sha: sha, PR: subject.PR})
 	if err != nil {
-		return nil, fmt.Errorf("post-deploy.%s: %w", t.Name, err)
+		return fail(fmt.Errorf("post-deploy.%s: %w", t.Name, err))
 	}
 
 	runID := record.NewRunID(a.Now())
@@ -147,7 +159,7 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 		Builtins: map[string]runner.Builtin{"idem/secrets": a.secretsBuiltin(sha, []string{a.ScanRange(sha, "origin", "")}, runID)},
 	})
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	defer sess.Close()
 
@@ -156,7 +168,7 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 	if override {
 		in.Hosted = postdeploy.NewHostedInsecure()
 	} else {
-		in.Post = a.targetPost(ctx, gh, subject, t)
+		in.Post = a.targetPost(ctx, gh, subject, t, url)
 	}
 	out := &PostDeployOutcome{Outcome: postdeploy.Run(ctx, in)}
 	out.Run = record.Run{ID: runID, Sha: sha, Kind: record.KindPostDeploy, Target: t.Name, Mode: record.ModeContainer,
@@ -172,10 +184,14 @@ func (a *App) PostDeploy(ctx context.Context, o PostDeployOptions) (*PostDeployO
 // refused ends an attempt whose guards failed: nothing is posted or recorded, exit 2, with the target's hint.
 func (a *App) refused(t *config.Target, err error) *PostDeployOutcome {
 	fmt.Fprintf(a.Out, "post-deploy %s: %v\n", t.Name, err)
+	a.hint(t)
+	return &PostDeployOutcome{Outcome: postdeploy.Outcome{Exit: 2, Reason: err.Error()}}
+}
+
+func (a *App) hint(t *config.Target) {
 	if t.Hint != "" {
 		fmt.Fprintf(a.Out, "hint: %s\n", t.Hint)
 	}
-	return &PostDeployOutcome{Outcome: postdeploy.Outcome{Exit: 2, Reason: err.Error()}}
 }
 
 // trustedLogins are the logins whose idem status a pull_request target accepts, resolved as verify resolves them
@@ -192,19 +208,28 @@ func trustedLogins(ctx context.Context, gh *github.Client, owner, repo string) (
 	return verify.Trusted(listed, owner, ownerType)
 }
 
-// targetPost posts the target's status, and the same under its legacy context when set. Each post holds the sha's
-// post lock for that post only, and outlives a cancelled ctx (bounded by postTimeout) so Ctrl-C still posts the
-// final error.
-func (a *App) targetPost(ctx context.Context, api postdeploy.API, s postdeploy.Subject, t *config.Target) func(state, desc string) error {
+// statusPoster posts a commit status that links to a URL. *github.Client satisfies it.
+type statusPoster interface {
+	PostStatusURL(ctx context.Context, owner, repo, sha, state, description, statusContext, targetURL string) error
+}
+
+// targetPost posts the target's status, linking to targetURL, and the same under its legacy context when set.
+// Each post holds the sha's post lock for that post only, and outlives a cancelled ctx (bounded by postTimeout) so
+// Ctrl-C still posts the final error. It posts under no other context: a legacy context that the config check
+// would refuse (idem's own, say) makes every post fail.
+func (a *App) targetPost(ctx context.Context, api statusPoster, s postdeploy.Subject, t *config.Target, targetURL string) func(state, desc string) error {
 	contexts := []string{status.TargetContext(t.Name)}
 	if t.LegacyContext != "" {
+		if err := config.CheckLegacyContext(t.LegacyContext); err != nil {
+			return func(string, string) error { return fmt.Errorf("legacy-context: %w", err) }
+		}
 		contexts = append(contexts, t.LegacyContext)
 	}
 	return func(state, desc string) error {
 		return a.Store.WithPostLock(s.Sha, func() error {
 			for _, sc := range contexts {
 				pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postTimeout)
-				err := api.PostStatus(pctx, s.Owner, s.Repo, s.Sha, state, desc, sc)
+				err := api.PostStatusURL(pctx, s.Owner, s.Repo, s.Sha, state, desc, sc, targetURL)
 				cancel()
 				if err != nil {
 					return fmt.Errorf("%s: %w", sc, err)

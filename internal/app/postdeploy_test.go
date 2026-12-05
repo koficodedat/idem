@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/postdeploy"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
 )
@@ -302,6 +304,11 @@ func TestPostDeployGreenPostsPendingThenSuccessUnderBothContexts(t *testing.T) {
 		t.Errorf("posts %v, want %v", got, want)
 	}
 	hub.mu.Lock()
+	for i, p := range hub.posts {
+		if p["target_url"] != "https://pr-7.example.dev" {
+			t.Errorf("post %d (%s) has target_url %q, want the target's url", i, p["context"], p["target_url"])
+		}
+	}
 	if d := hub.posts[2]["description"]; !strings.Contains(d, "post-deploy=preview") || hub.posts[3]["description"] != d {
 		t.Errorf("success descriptions %q and %q", d, hub.posts[3]["description"])
 	}
@@ -598,4 +605,103 @@ func TestTargetGitFetchUpdatesTheTrackingRef(t *testing.T) {
 	if b, err := g.Branch(); b != "" || err != nil {
 		t.Errorf("detached: branch %q %v, want empty", b, err)
 	}
+}
+
+// statusPosts records PostStatusURL calls.
+type statusPosts struct {
+	mu    sync.Mutex
+	posts []string // "<context> <state> <target url>"
+}
+
+func (p *statusPosts) PostStatusURL(_ context.Context, _, _, _, state, _, statusContext, targetURL string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.posts = append(p.posts, statusContext+" "+state+" "+targetURL)
+	return nil
+}
+
+// Whatever the config says, a target posts only under idem/<name> and a valid legacy context: never under idem
+// itself or another target's context.
+func TestTargetPostRefusesAnyOtherContext(t *testing.T) {
+	work, sha := targetRepo(t, targetConfig)
+	a, err := Open(work, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := postdeploySubject("o", "r", sha)
+	for _, legacy := range []string{"idem", "idem/production", "IDEM", "bad context"} {
+		p := &statusPosts{}
+		err := a.targetPost(context.Background(), p, s, &config.Target{Name: "preview", LegacyContext: legacy}, "https://x.dev")("pending", "d")
+		if err == nil || len(p.posts) != 0 {
+			t.Errorf("legacy-context %q: err %v, posts %v; want a refusal and no post", legacy, err, p.posts)
+		}
+	}
+	p := &statusPosts{}
+	if err := a.targetPost(context.Background(), p, s, &config.Target{Name: "preview", LegacyContext: "e2e-preview"}, "https://x.dev")("pending", "d"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"idem/preview pending https://x.dev", "e2e-preview pending https://x.dev"}; !slices.Equal(p.posts, want) {
+		t.Errorf("posts %v, want %v", p.posts, want)
+	}
+}
+
+// movingHead is the repository's Git, with HEAD reading as each of heads in turn (the last one from then on).
+type movingHead struct {
+	postdeploy.Git
+	mu    sync.Mutex
+	heads []string
+}
+
+func (g *movingHead) Head() (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.heads[0]
+	if len(g.heads) > 1 {
+		g.heads = g.heads[1:]
+	}
+	return h, nil
+}
+
+// HEAD read for the config and the workspace must be the commit the guards checked and the status is posted for.
+func TestPostDeployRefusesWhenHeadMovesWhileStarting(t *testing.T) {
+	work, first := targetRepo(t, targetConfig)
+	gitIn(t, work, "commit", "-q", "--allow-empty", "-m", "next")
+	gitIn(t, work, "push", "-q", "origin", "main")
+	next := gitIn(t, work, "rev-parse", "HEAD")
+	hub, fake := newTargetHub(t, next), &fakeTarget{}
+	a, _ := targetApp(t, work, hub, fake)
+	a.repoGit = &movingHead{Git: targetGit{a.Repo}, heads: []string{first, next}}
+	res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome.Exit != 2 || !strings.Contains(res.Outcome.Reason, "HEAD moved") {
+		t.Errorf("outcome %+v, want exit 2 saying HEAD moved", res.Outcome)
+	}
+	if got := hub.sent(); len(got) != 0 || len(fake.opts) != 0 {
+		t.Errorf("posts %v, workspace opened %d times; want neither", got, len(fake.opts))
+	}
+}
+
+// The hint is printed on every non-zero exit once the target is known, also when the workspace cannot open.
+func TestPostDeployPrintsTheHintWhenTheWorkspaceFails(t *testing.T) {
+	work, sha := targetRepo(t, targetConfig)
+	hub := newTargetHub(t, sha)
+	a, out := targetApp(t, work, hub, &fakeTarget{})
+	a.openSession = func(context.Context, runner.Options) (jobSession, error) {
+		return nil, errors.New("Docker isn't answering")
+	}
+	if _, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "preview"}); err == nil {
+		t.Fatal("no error")
+	}
+	if !strings.Contains(out.String(), "hint: see the runbook") {
+		t.Errorf("no hint in:\n%s", out)
+	}
+	if got := hub.sent(); len(got) != 0 {
+		t.Errorf("posted %v", got)
+	}
+}
+
+func postdeploySubject(owner, repo, sha string) postdeploy.Subject {
+	return postdeploy.Subject{Owner: owner, Repo: repo, Sha: sha, On: "push"}
 }
