@@ -375,12 +375,13 @@ Limits of this: other load can rise after a job is admitted. Container limits (4
 #### 4.8.3 Admission
 
 A job's **ask** is its weight (4.8.4): the CPU and memory it would like. Its **grant** is what it is admitted for:
-the ask when the ask fits, otherwise, for CPU only, the part of it that fits.
+the ask when the ask fits, otherwise, for a container job's CPU only, the part of it that fits. Native runs and
+`idem lock` get no grants: they wait for their whole ask (4.8.7).
 
 1. A job takes a ticket and waits. Order is FIFO by ticket across repos and worktrees. **Proposed:** no backfill
    of smaller jobs past the head until the report shows a need.
-2. Under `admit.lock`, the head ticket's job is given a grant for each pool it loads (both pools for a container
-   job, the host only for a native one), with `headroom = ceiling × capacity − used` (ceiling 85%):
+2. Under `admit.lock`, the head ticket's container job is given a grant for both pools, with
+   `headroom = ceiling × capacity − used` (ceiling 85%):
    - **Memory is all or nothing**, as before: the memory grant is the memory ask, and it must fit,
      `used + ask ≤ ceiling × capacity`, in every pool. Memory cannot be throttled: a container over its memory limit
      is killed, not slowed.
@@ -394,9 +395,9 @@ the ask when the ask fits, otherwise, for CPU only, the part of it that fits.
    A grant below the ask is a **reduced grant**. The live view says so when the job starts: "unit: started with 4.2
    of 9.0 cores (other load 3.1 cores)".
 3. A job whose **memory** ask alone exceeds the ceiling is admitted only when no other lease is held, and says so,
-   as before. A **CPU** ask above the ceiling is no longer special: it is granted what fits, which is at most the
-   ceiling, like any other ask. Before, such a job waited for an empty machine and then ran above the ceiling.
-   **Proposed.**
+   as before. A container job's **CPU** ask above the ceiling is no longer special: it is granted what fits, which
+   is at most the ceiling, like any other ask. Before, such a job waited for an empty machine and then ran above
+   the ceiling. (Native runs and `idem lock` keep the old rule for both, 4.8.7.)
 4. A lease counts at its grant. A job admitted a moment ago has not shown its load in the samples, so for its
    first 30 s its lease counts as `max(measured, grant)`; after that it counts as measured, which the CPU quota
    (4.8.4) keeps at or under the grant. Admissions are at least 3 s apart. **Proposed:** 30 s and 3 s.
@@ -420,7 +421,7 @@ The run clock and the queue limit are in 4.8.5.
 - **A guessed weight** (no `weight:` and no history): the ask is the default (1 core), so its floor is its ask and it
   is all or nothing; its container stays uncapped, as before.
 - **A retry after a memory kill** (4.8.6) asks for 1.5 times the memory and is granted CPU afresh.
-- **Native runs and `idem lock`**: 4.8.7.
+- **Native runs and `idem lock`**: no grants, all or nothing (4.8.7).
 - **Post-deploy targets** (§4.9): a target's `run` steps and the jobs of its `jobs` steps are admitted and granted
   the same way.
 
@@ -435,8 +436,9 @@ The run clock and the queue limit are in 4.8.5.
 - The container gets `--cpus=<grant>` and `--memory` at 125% of the memory ask (memory is never reduced).
   **Proposed.** A container with a guessed weight stays uncapped.
 - `init` ties Playwright's worker count to the CPU weight rather than a fixed number: the generated e2e step passes
-  `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the whole number of cores in the job's **grant**
-  (at least 1) in `enforce` only (in `observe` a job sees nothing new). A repo's own `--workers` is kept. A job
+  `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the whole number of cores in a container job's
+  **grant** (at least 1) in `enforce` only (in `observe` a job sees nothing new; native steps and `idem lock`
+  commands do not get it, 4.8.7). A repo's own `--workers` is kept. A job
   that ignores `IDEM_CPUS` (a test runner that starts a worker per visible core) is still held to its grant by the
   CPU quota: it runs slower, not over.
 
@@ -505,12 +507,13 @@ before only in leaving out lock waits); `off` is unchanged. The image pull stays
 `idem run --native` and `idem lock <name> -- <cmd>` take leases too, so a repo's own scripts under `idem lock` are
 counted and queued. A native run uses learned weights; `idem lock` takes `--cpu` and `--mem`, which are its ask.
 
-Both are granted the same way (4.8.3), on the host pool only, but nothing enforces a grant there: there is no
-container to put a CPU quota on. idem sets `IDEM_CPUS` to the grant for each native step and for the command under
-`idem lock` (in `enforce`), and that is all. A process that ignores it uses what it takes; after the 30 s ramp its
-lease counts as measured, so later waiters see the real load and get less. Their metrics lines record the grant
-but are never counted as throttled (nothing capped them), so their use feeds the learned ask as uncapped runs do.
-Memory stays all or nothing for both. **Proposed.**
+Neither gets a grant (owner, 2026-12-05). There is no container to put a CPU quota on, so a reduced grant could
+not be enforced, and a host process that ignored it would run over what was counted. Both are admitted, on the
+host pool only, as before the grants amendment: CPU and memory all or nothing, `used + ask ≤ ceiling × capacity`,
+and an ask that alone exceeds the ceiling (CPU or memory) is admitted only when no other lease is held. Their
+lease's grant equals its ask, and `IDEM_CPUS` is not set for native steps or for the command under `idem lock`.
+Their metrics lines have no grant, so they count as runs with no CPU limit in the learned ask (4.8.4). Like any
+waiter, one still queued after `limits.queue` ends with exit 3.
 
 #### 4.8.8 Modes
 
