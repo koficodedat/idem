@@ -555,7 +555,7 @@ func TestRunTimeoutDuringWait(t *testing.T) {
 		t.Errorf("reason %q", reason)
 	}
 	if len(r.sleeps) == 0 || r.sleeps[0] != 10*time.Second {
-		t.Errorf("workflow polled every %s, want 10s", r.sleeps[0])
+		t.Errorf("workflow polled every %v, want 10s", r.sleeps)
 	}
 	if r.jobs.calls() != 0 {
 		t.Error("jobs ran after a timeout")
@@ -573,7 +573,7 @@ func TestRunWaitURLTimeoutKeepsLastAnswer(t *testing.T) {
 		t.Fatalf("outcome %+v", o)
 	}
 	if len(r.sleeps) == 0 || r.sleeps[0] != 5*time.Second {
-		t.Errorf("url polled every %s, want 5s", r.sleeps[0])
+		t.Errorf("url polled every %v, want 5s", r.sleeps)
 	}
 }
 
