@@ -11,9 +11,9 @@ runs:
       shell: bash
       env:
         # Set for each release (docs/releasing.md, step 2); the action refuses a binary that doesn't match.
-        IDEM_VERSION: "0.2.0"
-        IDEM_SHA256_LINUX_AMD64: "91a57b6922a1a051010b431e3b7aabe6f4dbfc076584b2edf40778210977188e"
-        IDEM_SHA256_LINUX_ARM64: "17f93639f884592bd5d0c9d02cedeafef6193062470841359810c7de187251cf"
+        IDEM_VERSION: "0.3.0"
+        IDEM_SHA256_LINUX_AMD64: "7bb2bb4852eaa6b43400029b1e80151c955f7af25eecfdc2dea7da6b5bef9c71"
+        IDEM_SHA256_LINUX_ARM64: "c05fedcfdb7e524af3d2dc0ea9534f7da117572c32b848cd11f772352021baba"
       run: |
         set -euo pipefail
         case "$RUNNER_OS/$RUNNER_ARCH" in
