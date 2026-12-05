@@ -1,0 +1,297 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// DefaultTargetTimeout bounds a whole post-deploy target when it sets no timeout (design §4.9).
+const DefaultTargetTimeout = 8 * time.Minute
+
+// Target is one post-deploy target (design §4.9).
+type Target struct {
+	Name, On, URL string            // On: "pull_request" | "push"
+	Env           map[string]string // placeholders {url} {sha} {sha7} {pr} are kept as written
+	Timeout       time.Duration     // DefaultTargetTimeout when unset
+	Hint          string
+	LegacyContext string
+	Steps         []TargetStep
+}
+
+// StepKind says which field of a TargetStep is set.
+type StepKind string
+
+// The kinds of target step.
+const (
+	KindWait  StepKind = "wait"
+	KindMatch StepKind = "match"
+	KindJobs  StepKind = "jobs"
+	KindRun   StepKind = "run"
+)
+
+// TargetStep is one step of a target; the field named by Kind is set.
+type TargetStep struct {
+	Kind  StepKind
+	Wait  *Wait
+	Match *Match
+	Jobs  []string
+	Run   string
+}
+
+// Wait holds until a condition is true. Exactly one field is set.
+type Wait struct{ Workflow, Comment, URL, Run string }
+
+// Match checks that the hosted site is this commit's. At least one field is set; every one set must match.
+type Match struct {
+	Entry  *Entry
+	Health *Health
+	Run    string
+}
+
+// Entry compares the first capture group of Pattern over File and over the hosted page.
+type Entry struct{ File, Pattern string }
+
+// Health reads a JSON field (default "sha") from Path on the hosted site.
+type Health struct{ Path, Field string }
+
+// DefaultHealthField is the JSON field a Health check reads when none is set.
+const DefaultHealthField = "sha"
+
+type rawTarget struct {
+	On            string            `yaml:"on"`
+	URL           string            `yaml:"url"`
+	Env           map[string]string `yaml:"env"`
+	Timeout       string            `yaml:"timeout"`
+	Hint          string            `yaml:"hint"`
+	LegacyContext string            `yaml:"legacy-context"`
+	Steps         []yaml.Node       `yaml:"steps"`
+}
+
+// decodeTargets fills c.Targets and c.TargetOrder from the post-deploy: block (nil node: no block).
+func decodeTargets(node *yaml.Node, c *Config) error {
+	c.Targets = map[string]*Target{}
+	if node.Kind == 0 {
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("post-deploy: line %d: must be a mapping of target names", node.Line)
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		name := node.Content[i].Value
+		if _, dup := c.Targets[name]; dup {
+			return fmt.Errorf("post-deploy.%s: defined twice", name)
+		}
+		t, err := decodeTarget(name, node.Content[i+1])
+		if err != nil {
+			return err
+		}
+		c.Targets[name] = t
+		c.TargetOrder = append(c.TargetOrder, name)
+	}
+	return nil
+}
+
+func decodeTarget(name string, n *yaml.Node) (*Target, error) {
+	at := "post-deploy." + name
+	var r rawTarget
+	if err := decodeStrict(n, &r); err != nil {
+		return nil, fmt.Errorf("%s: %w", at, err)
+	}
+	t := &Target{Name: name, On: r.On, URL: r.URL, Env: r.Env, Hint: r.Hint, LegacyContext: r.LegacyContext}
+	var err error
+	if t.Timeout, err = durationOr(r.Timeout, DefaultTargetTimeout, at+".timeout"); err != nil {
+		return nil, err
+	}
+	for i := range r.Steps {
+		s, err := decodeStep(&r.Steps[i])
+		if err != nil {
+			return nil, fmt.Errorf("%s.steps[%d]: %w", at, i, err)
+		}
+		t.Steps = append(t.Steps, s)
+	}
+	return t, nil
+}
+
+// decodeStep decodes a one-key mapping: wait, match, jobs or run.
+func decodeStep(n *yaml.Node) (TargetStep, error) {
+	if n.Kind != yaml.MappingNode || len(n.Content) != 2 {
+		return TargetStep{}, errors.New("a step has exactly one key: wait, match, jobs or run")
+	}
+	kind, val := StepKind(n.Content[0].Value), n.Content[1]
+	s := TargetStep{Kind: kind}
+	var err error
+	switch kind {
+	case KindWait:
+		s.Wait = &Wait{}
+		err = decodeStrict(val, s.Wait)
+	case KindMatch:
+		s.Match = &Match{}
+		err = decodeStrict(val, s.Match)
+		if err == nil && s.Match.Health != nil && s.Match.Health.Field == "" {
+			s.Match.Health.Field = DefaultHealthField
+		}
+	case KindJobs:
+		err = decodeStrict(val, &s.Jobs)
+	case KindRun:
+		err = decodeStrict(val, &s.Run)
+	default:
+		return TargetStep{}, fmt.Errorf("unknown step %q (known: wait, match, jobs, run)", kind)
+	}
+	if err != nil {
+		return TargetStep{}, fmt.Errorf("%s: %w", kind, err)
+	}
+	return s, nil
+}
+
+var placeholder = regexp.MustCompile(`\{[^{}]*\}`)
+
+// checkPlaceholders rejects unknown placeholders and any in the forbidden list.
+func checkPlaceholders(field, v string, allowed []string, on string) error {
+	for _, p := range placeholder.FindAllString(v, -1) {
+		switch {
+		case p == "{pr}" && on == "push":
+			return fmt.Errorf("%s: {pr} can't be used with on: push", field)
+		case !slices.Contains(allowed, p):
+			return fmt.Errorf("%s: unknown placeholder %s (known: %s)", field, p, strings.Join(allowed, " "))
+		}
+	}
+	return nil
+}
+
+func validateTargets(c *Config) error {
+	named := map[string]bool{}
+	for _, name := range c.TargetOrder {
+		t := c.Targets[name]
+		if err := validateTarget(c, t); err != nil {
+			return err
+		}
+		for _, s := range t.Steps {
+			for _, j := range s.Jobs {
+				named[j] = true
+			}
+		}
+	}
+	for _, name := range c.JobOrder {
+		if c.Jobs[name].PostDeploy && !named[name] {
+			return fmt.Errorf("jobs.%s: post-deploy job is named by no target", name)
+		}
+	}
+	return nil
+}
+
+func validateTarget(c *Config, t *Target) error {
+	at := "post-deploy." + t.Name
+	if !jobName.MatchString(t.Name) {
+		return fmt.Errorf("%s: target names use a-z, 0-9 and -", at)
+	}
+	if t.On != "pull_request" && t.On != "push" {
+		return fmt.Errorf("%s.on: %q is not pull_request or push", at, t.On)
+	}
+	if err := validateTargetURL(at+".url", t); err != nil {
+		return err
+	}
+	for _, k := range slices.Sorted(maps.Keys(t.Env)) {
+		if err := checkPlaceholders(at+".env."+k, t.Env[k], []string{"{url}", "{sha}", "{sha7}", "{pr}"}, t.On); err != nil {
+			return err
+		}
+	}
+	if err := validateEnv(at+".env", t.Env); err != nil {
+		return err
+	}
+	return validateTargetSteps(c, t, at)
+}
+
+func validateTargetURL(field string, t *Target) error {
+	if !strings.HasPrefix(t.URL, "https://") {
+		return fmt.Errorf("%s: %q must start with https://", field, t.URL)
+	}
+	return checkPlaceholders(field, t.URL, []string{"{sha}", "{sha7}", "{pr}"}, t.On)
+}
+
+func validateTargetSteps(c *Config, t *Target, at string) error {
+	if len(t.Steps) == 0 {
+		return fmt.Errorf("%s.steps: at least one step is required", at)
+	}
+	hasMatch := false
+	for i, s := range t.Steps {
+		sat := fmt.Sprintf("%s.steps[%d]", at, i)
+		var err error
+		switch s.Kind {
+		case KindWait:
+			err = validateWait(sat+".wait", s.Wait, t.On)
+		case KindMatch:
+			hasMatch = true
+			err = validateMatch(sat+".match", s.Match)
+		case KindJobs:
+			err = validateStepJobs(c, sat+".jobs", s.Jobs)
+		case KindRun:
+			if s.Run == "" {
+				err = fmt.Errorf("%s.run: empty command", sat)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !hasMatch {
+		return fmt.Errorf("%s.steps: needs a match step, so a success always checks the hosted site is this commit's", at)
+	}
+	return nil
+}
+
+func validateWait(at string, w *Wait, on string) error {
+	set := 0
+	for _, v := range []string{w.Workflow, w.Comment, w.URL, w.Run} {
+		if v != "" {
+			set++
+		}
+	}
+	if set != 1 {
+		return fmt.Errorf("%s: set exactly one of workflow, comment, url or run", at)
+	}
+	if w.Comment != "" && on != "pull_request" {
+		return fmt.Errorf("%s.comment: only allowed with on: pull_request", at)
+	}
+	return nil
+}
+
+func validateMatch(at string, m *Match) error {
+	if m.Entry == nil && m.Health == nil && m.Run == "" {
+		return fmt.Errorf("%s: set at least one of entry, health or run", at)
+	}
+	if m.Entry != nil {
+		if m.Entry.File == "" || !workspacePath(m.Entry.File) {
+			return fmt.Errorf("%s.entry.file: %q must be a relative path inside the workspace", at, m.Entry.File)
+		}
+		re, err := regexp.Compile(m.Entry.Pattern)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%s.entry.pattern: %w", at, err)
+		case re.NumSubexp() < 1:
+			return fmt.Errorf("%s.entry.pattern: needs a capture group", at)
+		}
+	}
+	if m.Health != nil && !strings.HasPrefix(m.Health.Path, "/") {
+		return fmt.Errorf("%s.health.path: %q must start with /", at, m.Health.Path)
+	}
+	return nil
+}
+
+func validateStepJobs(c *Config, at string, jobs []string) error {
+	if len(jobs) == 0 {
+		return fmt.Errorf("%s: name at least one job", at)
+	}
+	for _, j := range jobs {
+		if _, ok := c.Jobs[j]; !ok {
+			return fmt.Errorf("%s: unknown job %q", at, j)
+		}
+	}
+	return nil
+}
