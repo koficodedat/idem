@@ -5,9 +5,12 @@ package runner
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/plan"
 	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/ui"
@@ -373,5 +377,120 @@ func TestContainerSeesIdemCPUsFromItsGrant(t *testing.T) {
 	}
 	if a, _ := mon.Admission("unit"); a.Grant.CPU < 0.85-1e-9 || a.Grant.CPU > 0.85+1e-9 || !a.Limited {
 		t.Errorf("fixture: %+v", a)
+	}
+}
+
+// dockerCPUs is the Docker VM's CPU count; the scheduler tests skip below four.
+func dockerCPUs(t *testing.T) int {
+	t.Helper()
+	b, err := exec.Command("docker", "info", "-f", "{{.NCPU}}").Output()
+	if err != nil {
+		t.Skipf("docker unavailable: %v", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 4 {
+		t.Skipf("the Docker VM has %q CPUs; need at least 4", strings.TrimSpace(string(b)))
+	}
+	return n
+}
+
+// otherLoadMon is an enforce monitor on a fake machine of n cores where other processes use otherCPU cores.
+func otherLoadMon(t *testing.T, n int, otherCPU float64, queue time.Duration) (*load.Monitor, string) {
+	t.Helper()
+	take := func(context.Context) (sched.Sample, error) {
+		cap := sched.Pool{CPU: float64(n), Mem: 16 << 30}
+		return sched.Sample{HostCap: cap, VMCap: cap, Host: sched.Pool{CPU: otherCPU}, MemPressure: 2}, nil
+	}
+	return enforceMon(t, take, queue)
+}
+
+func removeKept(t *testing.T, runID string) {
+	t.Helper()
+	ids, _ := exec.Command("docker", "ps", "-a", "-q", "--filter", "label="+docker.LabelRun+"="+runID).Output()
+	if f := strings.Fields(string(ids)); len(f) > 0 {
+		exec.Command("docker", append([]string{"rm", "-f", "-v"}, f...)...).Run()
+	}
+	vols, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label="+docker.LabelRun+"="+runID).Output()
+	if f := strings.Fields(string(vols)); len(f) > 0 {
+		exec.Command("docker", append([]string{"volume", "rm", "-f"}, f...)...).Run()
+	}
+}
+
+// A job whose whole CPU ask does not fit next to other load starts at a reduced grant, and the container really
+// runs under it: --cpus, IDEM_CPUS, the start line and the metrics line agree (design §4.8.3, §4.8.4).
+func TestReducedGrantRunsTheContainerAtItsGrant(t *testing.T) {
+	n := dockerCPUs(t)
+	ask := 0.85 * float64(n)
+	floor := sched.Floor(ask, ask)
+	grant := math.Floor((floor+0.5)*10) / 10
+	other := ask - floor - 0.5
+	o, out := setup(t, fmt.Sprintf("  unit:\n    weight: {cpu: %g, mem: 512m}\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n", ask))
+	mon, dir := otherLoadMon(t, n, other, 20*time.Second)
+	o.Monitor, o.Keep = mon, true
+	t.Cleanup(func() { removeKept(t, o.RunID) })
+	res, err := Run(context.Background(), o)
+	mon.Finish(load.RunEnd{OK: err == nil && res.OK})
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v\n%s", err, res, out)
+	}
+	ids, _ := exec.Command("docker", "ps", "-a", "-q", "--filter", "label="+docker.LabelRun+"="+o.RunID).Output()
+	if len(strings.Fields(string(ids))) == 0 {
+		t.Fatalf("no kept container for run %s", o.RunID)
+	}
+	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}", strings.Fields(string(ids))[0]).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := strings.Fields(string(insp))
+	nano, _ := strconv.ParseFloat(f[0], 64)
+	mem, _ := strconv.ParseInt(f[1], 10, 64)
+	if math.Abs(nano-grant*1e9) > 1e6 {
+		t.Errorf("NanoCpus = %v, want %v (grant %.1f)", nano, grant*1e9, grant)
+	}
+	if want := int64(1.25 * 512 << 20); mem != want {
+		t.Errorf("Memory = %d, want %d", mem, want)
+	}
+	if want := fmt.Sprintf("IDEM_CPUS=%d\n", int(grant)); !strings.Contains(readLog(t, o.LogDir, "unit"), want) {
+		t.Errorf("log lacks %q:\n%s", want, readLog(t, o.LogDir, "unit"))
+	}
+	if !strings.Contains(out.String(), "started with") || !strings.Contains(out.String(), " cores") {
+		t.Errorf("no reduced-start line:\n%s", out)
+	}
+	lines, _ := metrics.Read(dir+"/metrics", time.Now().Add(-time.Hour))
+	found := false
+	for _, l := range lines {
+		if l.Kind == metrics.KindJob && l.Job == "unit" {
+			found = true
+			if !(l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU) {
+				t.Errorf("metrics grant %v weight %v", l.GrantCPU, l.WeightCPU)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no job metrics line: %+v", lines)
+	}
+}
+
+// Other load that leaves less than the floor keeps the job waiting until limits.queue, then the run is refused and
+// the job never started: no container exists for it (design §4.8.3).
+func TestBelowTheFloorIsMachineBusy(t *testing.T) {
+	n := dockerCPUs(t)
+	ask := 0.85 * float64(n)
+	o, out := setup(t, fmt.Sprintf("  unit:\n    weight: {cpu: %g, mem: 512m}\n    steps: [{run: 'true'}]\n", ask))
+	mon, _ := otherLoadMon(t, n, ask-1, 2*time.Second)
+	o.Monitor, o.Keep = mon, true
+	t.Cleanup(func() { removeKept(t, o.RunID) })
+	res, err := Run(context.Background(), o)
+	mon.Finish(load.RunEnd{OK: false})
+	if !load.IsRefusal(err) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if res == nil || len(res.Jobs) != 1 || !res.Jobs[0].NotStarted {
+		t.Fatalf("job not marked not started: %+v", res)
+	}
+	// The run's shared network holder may exist; no container may carry the job's name.
+	ids, _ := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=idem-"+o.RunID+"-unit-").Output()
+	if s := strings.TrimSpace(string(ids)); s != "" {
+		t.Errorf("a container exists for a job that never started: %s", s)
 	}
 }

@@ -41,13 +41,13 @@ Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `i
 
 Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
 the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default it only **observes**: it never
-delays or limits a run. `scheduler: enforce` makes jobs wait for room (by default no more than 85% of each pool; one oversized job may run alone), limits each container
-to its weight, refuses a run that waits past `limits.queue` with exit 3, and retries a memory kill once.
-Planned (design §4.8.3–4.8.5, not yet implemented): a container job whose whole CPU weight does not fit may start
-with fewer cores, but only when at least its floor (a quarter of its weight but at least 2 cores, never more than the weight) fits and its memory
-fits too; otherwise it waits as before. Native runs and `idem lock` always wait for their whole weight, and in
-`enforce` `limits.run` will count only time in which a job is working (in `observe` and `off` it runs from the
-start of the run, as now).
+delays or limits a run. `scheduler: enforce` makes jobs wait for room (by default no more than 85% of each pool; a job whose memory alone is over the ceiling runs alone), limits each container
+to its grant, refuses a run that waits past `limits.queue` with exit 3, and retries a memory kill once.
+A container job whose whole CPU ask does not fit starts with fewer cores once its floor (a quarter of its ask, at
+least 2 cores, never more than the ask) and its memory fit; `IDEM_CPUS` and `--cpus` inside the container reflect
+the grant. Native runs and `idem lock` wait for their whole ask. In `enforce`, `limits.run` counts only time in
+which a job is working, and a job that never started is never reported as failed (in `observe` and `off` the run
+clock starts with the run, as before).
 
 ```sh
 idem load             # capacity, what idem and everything else is using, who is running, the queue
