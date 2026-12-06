@@ -8,7 +8,7 @@ const (
 	OutcomeResource      = "resource"           // out of memory or disk: the job did not get what it needed
 	OutcomeCancelledDead = "cancelled-deadline" // limits.run ended the run before all jobs finished
 	OutcomeBusy          = "machine-busy"       // enforce: no room within limits.queue; never a gate failure or a pass
-	OutcomeNotTested     = "not-tested"         // Docker could not start a job's container and no job failed (design §7.1)
+	OutcomeNotTested     = "not-tested"         // no verdict: Docker could not start a container, a clock or a signal stopped it (design §7.1)
 )
 
 // Facts is what Classify needs to know about a finished run.
@@ -16,7 +16,8 @@ type Facts struct {
 	OK bool
 	// Busy is a run refused for room: it waited limits.queue and never got the machine.
 	Busy bool
-	// NotTested is a run in which Docker could not start a job's container and no job failed by itself.
+	// NotTested is a run in which no job failed by itself and Docker could not start a job's container, a clock (the
+	// job's timeout or limits.run) stopped a job, or a signal ended the run; or a job line a clock stopped.
 	NotTested bool
 	// DeadlineHit is limits.run ending the run (not the user cancelling).
 	DeadlineHit bool

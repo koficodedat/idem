@@ -51,6 +51,7 @@ type Monitor struct {
 	peaks    map[string]sched.Pool // finished jobs' peaks
 	boost    map[string]float64    // memory multipliers after a memory kill
 	admitted map[string]Admitted   // finished jobs' admissions
+	used     map[string]Usage      // finished jobs' CPU use
 	busy     bool                  // the host was over the ceiling at some sample during this run
 	// reduced says, per job, whether its last attempt ran with a reduced grant and failed. A later attempt replaces
 	// an earlier one's: a memory-kill retry that passes leaves no reduced failure.
@@ -447,6 +448,29 @@ type JobEnd struct {
 	NotStarted, Cancelled bool
 	// TimedOut: the job's timeout or the run deadline stopped it while it worked (design §4.8.10).
 	TimedOut bool
+	// Stop is what stopped the job before it could give a verdict: "timeout" or "run-deadline" (design §7.1). The
+	// line is then not tested, whatever else is true. Empty for a job that ended by itself.
+	Stop string
+}
+
+// Usage is the CPU a finished job used, from the samples taken while it ran. Samples is 0 when none was taken, and
+// then CPU and Work are unknown. Cores is the size of the pool the job ran in (the Docker VM for a container, the
+// host for a native run), 0 when unknown.
+type Usage struct {
+	CPU     float64 // mean cores
+	Work    float64 // core-seconds
+	Cores   float64
+	Samples int
+}
+
+// Usage is what a finished job used. Safe on a nil Monitor.
+func (m *Monitor) Usage(job string) Usage {
+	if m == nil {
+		return Usage{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.used[job]
 }
 
 // Done releases the lease and writes the job's metrics line. Safe on a nil Slot.
@@ -485,16 +509,28 @@ func (s *Slot) Done(e JobEnd) {
 	l.DurMs = l.At.Sub(s.start).Milliseconds()
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
 	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
-	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
-	l.NotStarted, l.Cancelled, l.TimedOut = e.NotStarted, e.Cancelled, e.TimedOut
+	if len(cpus) > 0 {
+		l.WorkCPU = l.CPUMean * float64(l.DurMs) / 1000
+	}
+	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6). One
+	// a clock stopped did not fail: it is not tested.
+	l.NotStarted, l.Cancelled, l.TimedOut, l.Stop = e.NotStarted, e.Cancelled, e.TimedOut, e.Stop
 	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
+	cores := l.VMCapCPU
+	if s.native || cores == 0 {
+		cores = l.HostCapCPU
+	}
 	s.m.mu.Lock()
 	if s.m.reduced == nil {
 		s.m.reduced = map[string]bool{}
 	}
-	s.m.reduced[s.job] = reduced && !e.OK
+	s.m.reduced[s.job] = reduced && !e.OK && e.Stop == ""
+	if s.m.used == nil {
+		s.m.used = map[string]Usage{}
+	}
+	s.m.used[s.job] = Usage{CPU: l.CPUMean, Work: l.WorkCPU, Cores: cores, Samples: len(cpus)}
 	s.m.mu.Unlock()
-	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
+	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, NotTested: e.Stop != "", ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }
 
@@ -510,9 +546,11 @@ func (m *Monitor) HostBusy() bool {
 
 // RunEnd is how the whole run finished.
 type RunEnd struct {
-	OK          bool
-	Busy        bool // a job waited limits.queue and the run was refused
-	NotTested   bool // Docker could not start a job's container and no job failed (design §7.1)
+	OK        bool
+	Busy      bool // a job waited limits.queue and the run was refused
+	NotTested bool // nothing tested and no job failed: Docker could not start a container, a clock or a signal stopped the run (design §7.1)
+	// Stop is what stopped a not-tested run: "timeout", "run-deadline" or "interrupt"; empty otherwise.
+	Stop        string
 	DeadlineHit bool
 	Resource    bool
 	Passed      int
@@ -553,7 +591,7 @@ func (m *Monitor) Finish(e RunEnd) string {
 	m.mu.Unlock()
 	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, NotTested: e.NotTested, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
-		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
+		Outcome: out, Stop: e.Stop, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)
 	return out
 }

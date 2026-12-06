@@ -170,3 +170,41 @@ func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
 		t.Errorf("empty new fields must be omitted: %s", b)
 	}
 }
+
+// 0.3.2 adds stop and workCpu. They round-trip, are omitted when empty, and a line written before them still reads,
+// its work worked out from its CPU mean and duration.
+func TestStopAndWorkRoundTripAndOldLinesRead(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"v":1,"at":"2026-12-03T12:00:00Z","kind":"job","repo":"gamma","run":"r0","job":"e2e","mode":"observe","outcome":"gate","queueMs":0,"durMs":480000,"cpuMean":6,"timedOut":true}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12.jsonl"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job := Line{Kind: KindJob, Repo: "gamma", Run: "r1", Job: "e2e", Mode: "observe", Outcome: "not-tested", At: t0, DurMs: 480000,
+		CPUMean: 5.9, WorkCPU: 2832, TimedOut: true, Stop: "timeout"}
+	run := Line{Kind: KindRun, Repo: "gamma", Run: "r1", Mode: "observe", Outcome: "not-tested", At: t0.Add(time.Second), Stop: "run-deadline"}
+	for _, l := range []Line{job, run} {
+		if err := Append(dir, l, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Read(dir, t0.Add(-24*time.Hour))
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if o := got[0]; o.Stop != "" || o.WorkCPU != 0 || o.Work() != 2880 || !o.TimedOut {
+		t.Errorf("old line: %+v, work %v", o, o.Work())
+	}
+	if j := got[1]; j.Stop != "timeout" || j.WorkCPU != 2832 || j.Work() != 2832 {
+		t.Errorf("job line: %+v", j)
+	}
+	if r := got[2]; r.Stop != "run-deadline" || r.Outcome != "not-tested" {
+		t.Errorf("run line: %+v", r)
+	}
+	if (Line{}).Work() != 0 {
+		t.Error("a line with no samples has no work")
+	}
+	b, _ := json.Marshal(Line{Kind: KindJob})
+	if strings.Contains(string(b), `"stop"`) || strings.Contains(string(b), "workCpu") {
+		t.Errorf("empty new fields must be omitted: %s", b)
+	}
+}
