@@ -37,6 +37,7 @@ func fakeDocker(t *testing.T, runCode, runErr, state string) *CLI {
 // own failure. Only a container that was never made, or was left in "created", did not start.
 func TestRunTellsAContainerThatNeverStartedFromAStepsExitCode(t *testing.T) {
 	tooPrecise := `invalid argument "1.5087000000000002" for "--cpus" flag: value is too precise`
+	noDaemon := "!" + newCLINoDaemon
 	mountFailed := `docker: Error response from daemon: failed to create task for container: error mounting "/x" to rootfs at "/etc/passwd": not a directory`
 	for _, c := range []struct {
 		name, code, stderr, state string
@@ -50,6 +51,12 @@ func TestRunTellsAContainerThatNeverStartedFromAStepsExitCode(t *testing.T) {
 		{"a step's own 126", "126", "", "exited 126", 126, ""},
 		{"a step's own 127", "127", "sh: nosuch: not found", "exited 127", 127, ""},
 		{"no shell in the image (--init started)", "127", "[FATAL tini (7)] exec sh failed: No such file or directory", "exited 127", 127, ""},
+		{"a step's own 1", "1", "test failed", "exited 1", 1, ""},
+		// The daemon cannot be reached, so neither can inspect: idem cannot claim the step failed.
+		{"no daemon, older CLI (125)", "125", "docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?", noDaemon, 125, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"},
+		{"no daemon, newer CLI (1)", "1", newCLINoDaemon, noDaemon, 1, newCLINoDaemon},
+		{"126, state unknown, docker's own error", "126", "docker: Error response from daemon: exec failed", noDaemon, 126, "Error response from daemon: exec failed"},
+		{"127, state unknown, the step's own output", "127", "sh: nosuch: not found", noDaemon, 127, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := fakeDocker(t, c.code, c.stderr, c.state)
@@ -83,12 +90,5 @@ func TestRun125AfterTheStartIsNotAStartError(t *testing.T) {
 	}
 }
 
-// Docker failing to answer is not a container that never started: inspect's "no such file or directory" from the
-// socket must not read as "no such container".
-func TestRun125WithoutADaemonIsNotAStartError(t *testing.T) {
-	d := fakeDocker(t, "125", "docker: Cannot connect to the Docker daemon", "!Cannot connect to the Docker daemon at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: no such file or directory")
-	code, err := d.Run(context.Background(), RunSpec{Name: "idem-r-a-0", Image: "i", Script: "x", NetHolder: "h"}, &bytes.Buffer{})
-	if code != 125 || err == nil || IsStartError(err) {
-		t.Errorf("code %d err %v", code, err)
-	}
-}
+// newCLINoDaemon is what docker 29 prints, exiting 1, when it cannot reach its daemon.
+const newCLINoDaemon = "failed to connect to the docker API at unix:///nonexistent.sock; check if the path is correct and if the daemon is running: dial unix /nonexistent.sock: connect: no such file or directory"

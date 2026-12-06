@@ -874,7 +874,9 @@ another machine on the other platform — supersedes an earlier success as the n
 A job that never started because its run ended while it queued (§4.8.5) is not named in `failed:`, nor is one
 cancelled because a queue limit ended its run after a job had failed.
 A job whose container Docker could not start never started either, and is not named. That is Docker's own error
-before the container existed (exit 125), or a container left in `created`. idem's containers run with `--init`, so a
+before the container existed (exit 125), a container left in `created`, or a run whose container state Docker cannot
+report (a daemon that cannot be reached) after an exit 125 or an error in Docker's own format: idem cannot claim the
+code failed. Only a container that inspect shows started and exited has the step's own exit code. idem's containers run with `--init`, so a
 missing command exits 127 and a non-executable one 126 from a container that started: like any step's own 125, 126
 or 127, that is the job's failure. An image without `sh` therefore fails the job, which fails closed. With no job
 failing by itself, a run with such a job is **not tested**: like a precondition error it writes no run or pass

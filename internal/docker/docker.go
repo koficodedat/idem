@@ -165,8 +165,9 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 	select {
 	case err := <-done:
 		code, err := exitCode(err)
-		if code == 125 || code == 126 || code == 127 {
-			return d.classifyExit(ctx, s.Name, code, err, errHead.firstLine())
+		if code > 0 {
+			line, own := errHead.dockerLine()
+			return d.classifyExit(ctx, s.Name, code, err, line, own)
 		}
 		return code, err
 	case <-ctx.Done():
@@ -215,10 +216,13 @@ func IsStartError(err error) bool {
 	return errors.As(err, &se)
 }
 
-// classifyExit reads a `docker run` exit of 125, 126 or 127. Docker uses them for its own failures, but a step may
-// exit with them too, so the container decides: one that exited ran the step and has its exit code. One that was
-// only created, or was never made, did not start: a *StartError. Anything else keeps code and err.
-func (d *CLI) classifyExit(ctx context.Context, name string, code int, err error, line string) (int, error) {
+// classifyExit reads a failed `docker run`. Its exit code alone cannot tell Docker's failure from the step's: a
+// step may exit 125, 126 or 127 itself, and a CLI that cannot reach its daemon exits 1 (older ones 125). So the
+// container decides. One that exited ran the step, and its exit code is the step's own. One left in "created", or
+// never made, did not start: a *StartError. When inspect cannot say (the daemon is gone too), idem cannot claim
+// the code failed: Docker's own error exit (125), or any exit whose stderr is in Docker's own error format, is a
+// *StartError, which is not tested and fails closed. Anything else keeps code and err.
+func (d *CLI) classifyExit(ctx context.Context, name string, code int, err error, line string, own bool) (int, error) {
 	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	state, ierr := d.output(ictx, nil, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
@@ -228,7 +232,7 @@ func (d *CLI) classifyExit(ctx context.Context, name string, code int, err error
 		if n, cerr := strconv.Atoi(c); cerr == nil {
 			return n, nil
 		}
-	case (ierr == nil && st == "created") || (ierr != nil && noSuchContainer(ierr)):
+	case (ierr == nil && st == "created") || (ierr != nil && (noSuchContainer(ierr) || code == 125 || own)):
 		if line == "" {
 			line = "no message"
 		}
@@ -271,22 +275,26 @@ func (h *headWriter) Write(p []byte) (int, error) {
 	return h.w.Write(p)
 }
 
-// firstLine is docker's error line: the first line that starts with "docker: " (without it), else the first line
-// that is not blank. Docker prints its usage hint and progress around it.
-func (h *headWriter) firstLine() string {
+// dockerLine is docker's error line and whether it is in Docker's own error format: the first line that starts
+// with "docker: " (without it) or says the CLI cannot reach its daemon; else the first line that is not blank, which
+// may be the step's own output. Docker prints its usage hint and progress around its line.
+func (h *headWriter) dockerLine() (line string, own bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	first := ""
 	for _, l := range strings.Split(string(h.head), "\n") {
 		l = strings.TrimSpace(l)
 		if msg, ok := strings.CutPrefix(l, "docker: "); ok {
-			return msg
+			return msg, true
+		}
+		if strings.HasPrefix(l, "failed to connect to the docker API") || strings.HasPrefix(l, "Cannot connect to the Docker daemon") {
+			return l, true
 		}
 		if first == "" {
 			first = l
 		}
 	}
-	return first
+	return first, false
 }
 
 func exitCode(err error) (int, error) {

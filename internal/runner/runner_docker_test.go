@@ -612,3 +612,37 @@ func TestDockerStartFailureThroughTheRunner(t *testing.T) {
 		t.Errorf("Untested = %v, want not tested", nt)
 	}
 }
+
+// unreachableDocker is the real docker, except that for job "boot"'s containers (`run` and `inspect` alike) the
+// daemon cannot be reached, as when it stops mid-run.
+func unreachableDocker(t *testing.T, d *docker.CLI) {
+	t.Helper()
+	real, err := exec.LookPath("docker")
+	if err != nil {
+		t.Skip("docker not available")
+	}
+	bin := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\ncase \"$*\" in\n  *\"idem-\"*\"-boot-\"[0-9]*) DOCKER_HOST=unix:///nonexistent.sock exec '" + real + "' \"$@\" ;;\nesac\nexec '" +
+		real + "' \"$@\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d.Bin = bin
+}
+
+// Real Docker: a job whose daemon cannot be reached when its container should start is not tested, not failed:
+// idem cannot claim its code failed.
+func TestUnreachableDaemonIsNotTested(t *testing.T) {
+	o, out := setup(t, "  boot: {steps: [{run: 'true'}]}\n")
+	unreachableDocker(t, o.Docker)
+	res, err := Run(context.Background(), o)
+	if err != nil || res.OK || len(res.Failed([]string{"boot"})) != 0 {
+		t.Fatalf("%v %+v\n%s", err, res, out)
+	}
+	if j := res.Jobs[0]; !j.StartFailed || !strings.Contains(j.Reason, "docker could not start the container") {
+		t.Errorf("boot = %+v", j)
+	}
+	if !IsNotTested(res.Untested([]string{"boot"})) {
+		t.Errorf("run not tested: %v", res.Untested([]string{"boot"}))
+	}
+}
