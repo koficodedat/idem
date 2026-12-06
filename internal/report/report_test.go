@@ -390,25 +390,16 @@ func TestRunsAndRatesCountOnlyRunsOfTheJob(t *testing.T) {
 	}
 }
 
-// Design §4.8.10: reduced-grant runs that time out point to a floor too low, even when their durations stay under
-// 2 x the unthrottled p50. The report counts them.
-func TestReducedRunTimeoutsSignalTheFloor(t *testing.T) {
+// Design §4.8.10 (superseded in 0.3.2): a reduced-grant run that timed out no longer points to a floor too low. A
+// clock stop is not tested: it says how fast the machine was. The report still counts such runs; only durations
+// signal.
+func TestReducedRunTimeoutsAreCountedNotSignalled(t *testing.T) {
 	ls := grantLines(10, 50, 10) // 50 s against 30 s: between 1.25x and 2x, nothing to tune by duration
-	if j := e2eOf(t, ls); len(j.Signals) != 0 {
-		t.Fatalf("fixture: %q", j.Signals)
-	}
 	ls[0].TimedOut = true
-	j := e2eOf(t, ls)
-	if !hasSignal(j, signalFloorLow) || len(j.Signals) != 1 || j.ReducedTimeouts != 1 {
+	if j := e2eOf(t, ls); len(j.Signals) != 0 || j.ReducedTimeouts != 1 {
 		t.Errorf("%+v", j)
 	}
-	// Under 1.25x a timeout still says the floor, never that the ask is larger than needed.
-	ls = grantLines(10, 36, 10)
-	ls[0].TimedOut = true
-	if j := e2eOf(t, ls); !hasSignal(j, signalFloorLow) || len(j.Signals) != 1 {
-		t.Errorf("signals %q", j.Signals)
-	}
-	// An unthrottled run that timed out says nothing about the floor.
+	// An unthrottled run that timed out is not counted as a reduced one.
 	ls = grantLines(10, 50, 10)
 	ls[len(ls)-1].TimedOut = true
 	if j := e2eOf(t, ls); len(j.Signals) != 0 || j.ReducedTimeouts != 0 {
@@ -421,5 +412,64 @@ func TestTextShowsAskRowsWithoutReducedRuns(t *testing.T) {
 	txt := Build(grantLines(0, 0, 3), t0.Add(-time.Hour), t0).Text()
 	if !strings.Contains(txt, "gamma e2e: ask rows 3/0/0") {
 		t.Errorf("no ask rows in:\n%s", txt)
+	}
+}
+
+// A job whose every run was reduced and throttled has no unthrottled p50: the line says "none", not "0 s".
+func TestNoUnthrottledRunsReadsNone(t *testing.T) {
+	txt := Build(grantLines(3, 70, 0), t0.Add(-time.Hour), t0).Text()
+	if !strings.Contains(txt, "p50 70 s against none unthrottled") || strings.Contains(txt, "0 s unthrottled") {
+		t.Errorf("text:\n%s", txt)
+	}
+	if txt := Build(grantLines(3, 70, 2), t0.Add(-time.Hour), t0).Text(); !strings.Contains(txt, "against 30 s unthrottled") {
+		t.Errorf("text:\n%s", txt)
+	}
+}
+
+// The per-job line shows the median CPU work of a run in core-seconds, from workCpu, or from the mean and duration
+// of a line older than it. A run a clock stopped did only part of its work and is left out; no samples shows "-".
+func TestWorkPerRunIsTheMedianOfFinishedRuns(t *testing.T) {
+	ls := []metrics.Line{
+		job("gamma", "e2e", 400, func(l *metrics.Line) { l.WorkCPU = 1100 }),
+		job("gamma", "e2e", 410, func(l *metrics.Line) { l.WorkCPU = 1170 }),
+		job("gamma", "e2e", 130, func(l *metrics.Line) { l.CPUMean = 10 }), // older line: 10 cores x 130 s
+		job("gamma", "e2e", 480, func(l *metrics.Line) { l.WorkCPU = 50; l.Stop = "timeout" }),
+		job("gamma", "e2e", 480, func(l *metrics.Line) { l.WorkCPU = 60; l.Stop = "run-deadline" }),
+		job("gamma", "unit", 10, nil),
+	}
+	r := Build(ls, t0.Add(-time.Hour), t0)
+	by := map[string]Job{}
+	for _, j := range r.Repos[0].Jobs {
+		by[j.Name] = j
+	}
+	if by["e2e"].WorkP50 != 1170 || by["unit"].WorkP50 != 0 {
+		t.Errorf("work e2e %v unit %v", by["e2e"].WorkP50, by["unit"].WorkP50)
+	}
+	txt := r.Text()
+	if !strings.Contains(txt, "work cs") || !strings.Contains(txt, " 1170 ") {
+		t.Errorf("text:\n%s", txt)
+	}
+}
+
+// The repo header counts the runs that were not tested, with why.
+func TestNotTestedRunsAreCountedWithTheirStop(t *testing.T) {
+	run := func(stop string) metrics.Line {
+		return metrics.Line{Kind: metrics.KindRun, Repo: "gamma", Run: "r", Mode: "observe", Outcome: "not-tested", Stop: stop, At: t0}
+	}
+	ls := []metrics.Line{run("timeout"), run("run-deadline"), job("gamma", "e2e", 10, nil)}
+	r := Build(ls, t0.Add(-time.Hour), t0)
+	if rp := r.Repos[0]; rp.NotTested != 2 || rp.NotTestedBy[whyTooSlow] != 2 {
+		t.Errorf("%+v", rp)
+	}
+	if txt := r.Text(); !strings.Contains(txt, "· 2 not tested: too slow\n") {
+		t.Errorf("text:\n%s", txt)
+	}
+	ls = append(ls, run("interrupt"), run(""))
+	if txt := Build(ls, t0.Add(-time.Hour), t0).Text(); !strings.Contains(txt, "· 4 not tested: 2 too slow, 1 interrupted, 1 could not start\n") {
+		t.Errorf("text:\n%s", txt)
+	}
+	b, _ := json.Marshal(Build([]metrics.Line{job("gamma", "e2e", 10, nil)}, t0.Add(-time.Hour), t0))
+	if strings.Contains(string(b), "notTested") || strings.Contains(string(b), "workCpuP50") {
+		t.Errorf("empty new figures must be omitted: %s", b)
 	}
 }
