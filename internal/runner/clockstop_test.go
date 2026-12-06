@@ -242,3 +242,33 @@ func TestTooSlowJobViewKeepsItsLog(t *testing.T) {
 		t.Errorf("view %+v", j)
 	}
 }
+
+// A job a signal stopped (the caller's cancel) is not tested: its metrics line says "interrupt", so the report keeps
+// its partial work out, but its result has no stop (the run is interrupted, not too slow). A job that passed before
+// keeps a plain line.
+func TestInterruptedJobLineSaysInterrupt(t *testing.T) {
+	mon := busyCores(t, userconfig.Observe, 2)
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  ok: {steps: [{run: x}]}\n  slow: {needs: [ok], steps: [{run: x}]}\n")
+	o.Monitor = mon
+	s := fakeSession(t, o, &blockExec{block: map[string]bool{"slow": true}})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { defer cancel(); time.Sleep(300 * time.Millisecond) }()
+	res, _ := s.RunJobs(ctx, nil)
+	mon.Finish(load.RunEnd{})
+	for _, j := range res.Jobs {
+		if j.Stop != "" {
+			t.Errorf("%s: result stop %q, want none", j.Name, j.Stop)
+		}
+	}
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	by := map[string]metrics.Line{}
+	for _, l := range ls {
+		by[l.Job] = l
+	}
+	if l := by["slow"]; l.Stop != StopInterrupt || l.Outcome != sched.OutcomeNotTested {
+		t.Errorf("slow line %+v", l)
+	}
+	if l := by["ok"]; l.Stop != "" || l.Outcome != sched.OutcomePass {
+		t.Errorf("ok line %+v", l)
+	}
+}

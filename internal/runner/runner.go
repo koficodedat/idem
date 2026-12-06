@@ -152,6 +152,9 @@ type JobResult struct {
 const (
 	StopTimeout     = "timeout"
 	StopRunDeadline = "run-deadline"
+	// StopInterrupt is for the metrics log only: a signal ended the run while the job worked. JobResult.Stop stays
+	// empty; the run is interrupted (ErrInterrupted), not too slow.
+	StopInterrupt = "interrupt"
 )
 
 // Failure reports whether the job failed by itself: not passed, not skipped, not started, not cancelled, and not
@@ -482,7 +485,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		killed := r.Reason // on the retry: why the first attempt was killed
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
-		stopped, timedOut := false, false
+		stopped, timedOut, ended := false, false, false // ended: the run's end stopped the job
 		r.Stop = ""
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
 		ran := time.Now()
@@ -496,7 +499,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				r.Reason, timedOut = fmt.Sprintf("timed out after %s", timeout), true
 				r.Stop = o.clockStop(StopTimeout)
 			case ctx.Err() != nil:
-				r.Reason = "run stopped: " + context.Cause(ctx).Error()
+				r.Reason, ended = "run stopped: "+context.Cause(ctx).Error(), true
 				r.Cancelled, stopped = o.stoppedBy(ctx)
 				if timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline); timedOut {
 					r.Stop = o.clockStop(StopRunDeadline)
@@ -538,6 +541,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				r.OK, r.Reason, r.NotTested = false, err.Error(), true
 				if ctx.Err() != nil {
 					// The run ended while idem finished with the job: the end stops it, as it stops a working step.
+					ended = true
 					if r.Cancelled, stopped = o.stoppedBy(ctx); r.Cancelled {
 						r.Reason, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), false
 					} else if errors.Is(context.Cause(ctx), ErrRunDeadline) {
@@ -554,7 +558,13 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		// A container that never started is not a run of the job: its metrics line is marked, like a job the run's end
 		// kept from starting, and the learned weight leaves it out.
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut, NotStarted: r.StartFailed, Stop: r.Stop})
+		// A job a signal stopped is not tested either (design §7.1): its line says so, so the report keeps its partial
+		// work out. Only the line: the run is interrupted, not too slow.
+		lineStop := r.Stop
+		if lineStop == "" && ended && interrupted(context.Cause(ctx)) {
+			lineStop = StopInterrupt
+		}
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut, NotStarted: r.StartFailed, Stop: lineStop})
 		endWork()
 		if r.Stop != "" {
 			r.Usage = o.Monitor.Usage(job.Name)
@@ -680,6 +690,12 @@ func (o Options) stoppedBy(ctx context.Context) (cancelled, stopped bool) {
 	cause := context.Cause(ctx)
 	cancelled = o.Monitor.Enabled() && errors.Is(cause, ErrQueueAfterFailure)
 	return cancelled, cancelled || (o.Monitor.Enabled() && load.IsRefusal(cause))
+}
+
+// interrupted reports whether cause, why the run ended, is a signal: not the run clock, a refusal or a queue limit
+// reached after a failure.
+func interrupted(cause error) bool {
+	return cause != nil && !errors.Is(cause, ErrRunDeadline) && !errors.Is(cause, ErrQueueAfterFailure) && !load.IsRefusal(cause)
 }
 
 // hasEnded reports whether the run ended: ctx is done, or the session's run is (its clock ends the run before ctx
