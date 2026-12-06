@@ -701,7 +701,11 @@ and `exclusive:` when they need a lock (`e2e`). With the scheduler on (§4.8), e
 run; **`wait` steps hold no lease**, so waiting for a deploy never blocks a push.
 
 **Stamped builds.** `match: entry` compares the entry name the target's own build produced with the hosted one, so
-the two agree only if the build is a function of the tree. A repo whose build embeds the commit can put `{sha}` in
+the two agree only if the build is a function of the tree. That includes not reading `.git`: idem builds the
+committed tree with no `.git` (§4.4) and passes `IDEM_TREE`, so a build marker taken from git (for example
+`git ls-tree`) differs from the deploy workflow's and the entries never agree. The build must give the same output
+with no `.git`; it reads the files, not git. `match` polls every 5 seconds until the target's `timeout`, so a
+mismatch that never changes costs the whole timeout: use a low one while trying a new target. A repo whose build embeds the commit can put `{sha}` in
 the target's `env` for a push (a push deploys the pushed commit), but not for a PR: a preview is built from GitHub's
 merge ref, whose sha idem can't know. Such a repo uses `match: health` instead, or none. `{pr}` under `on: push` is a
 config error.
