@@ -25,6 +25,12 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
 
 3. **Check.** `brew install koficodedat/tap/idem && idem version`, and on a repo: `idem doctor`.
 
+4. **Run one real enforce run before telling adopters.** On a repo with Docker and some run history, so its CPU
+   asks are learned, run `idem run` with `scheduler: enforce` and check that every job's container starts. `idem
+   version` and `idem doctor` never start a job container, and only Docker checks the values idem passes to
+   `docker run`: 0.3.0 passed a learned ask as `--cpus 1.5087000000000002`, which Docker refuses as too precise,
+   and every unit and fake test passed.
+
 ## The machine scheduler
 
 `scheduler: observe` is the default; `enforce` is implemented but opt-in (design §4.8.8). Before tagging a
