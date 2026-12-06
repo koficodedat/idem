@@ -39,16 +39,42 @@ type Repo struct {
 	// JobsNotStarted sums the jobs the run ended before they started. They are neither failures nor busy runs.
 	JobsNotStarted int `json:"jobsNotStarted,omitempty"`
 	// JobsCancelled counts job lines a queue limit after a failure stopped while they worked.
-	JobsCancelled int   `json:"jobsCancelled,omitempty"`
-	Jobs          []Job `json:"jobs"`
+	JobsCancelled int `json:"jobsCancelled,omitempty"`
+	// NotTested counts the runs that gave no verdict (design §7.1), and NotTestedBy splits them by why: "too slow" (a
+	// job's timeout or limits.run stopped it), "interrupted" (a signal) or "could not start" (Docker could not start a
+	// container).
+	NotTested   int            `json:"notTested,omitempty"`
+	NotTestedBy map[string]int `json:"notTestedBy,omitempty"`
+	Jobs        []Job          `json:"jobs"`
+}
+
+// Why a run was not tested, as the report words it.
+const (
+	whyTooSlow     = "too slow"
+	whyInterrupted = "interrupted"
+	whyNoStart     = "could not start"
+)
+
+// notTestedWhy reads a not-tested run line's stop.
+func notTestedWhy(stop string) string {
+	switch stop {
+	case "timeout", "run-deadline":
+		return whyTooSlow
+	case "interrupt":
+		return whyInterrupted
+	}
+	return whyNoStart
 }
 
 // Job is one job's figures over the period.
 type Job struct {
-	Name             string  `json:"name"`
-	Runs             int     `json:"runs"`
-	DurationP50S     float64 `json:"durationP50S"`
-	DurationP90S     float64 `json:"durationP90S"`
+	Name         string  `json:"name"`
+	Runs         int     `json:"runs"`
+	DurationP50S float64 `json:"durationP50S"`
+	DurationP90S float64 `json:"durationP90S"`
+	// WorkP50 is the median CPU work of the job's runs in core-seconds (design §4.8.9), from runs that ended by
+	// themselves: a run a clock stopped did only part of its work. 0 when no run has CPU samples.
+	WorkP50          float64 `json:"workCpuP50,omitempty"`
 	QueueP50S        float64 `json:"queueP50S"`
 	QueueP90S        float64 `json:"queueP90S"`
 	PeakCPUP90       float64 `json:"peakCpuP90"`
@@ -64,8 +90,9 @@ type Job struct {
 	ReducedP50S      float64 `json:"reducedP50S"`
 	// ReducedTimeouts counts the reduced runs that timed out (the job's timeout or the run deadline).
 	ReducedTimeouts int `json:"reducedTimeouts,omitempty"`
-	// UnthrottledP50S is the p50 duration of runs with no CPU limit or not throttled.
+	// UnthrottledP50S is the p50 duration of runs with no CPU limit or not throttled; UnthrottledRuns counts them.
 	UnthrottledP50S float64  `json:"unthrottledP50S"`
+	UnthrottledRuns int      `json:"unthrottledRuns"`
 	AskRows         AskRows  `json:"askRows"`
 	Signals         []string `json:"signals,omitempty"`
 }
@@ -121,6 +148,15 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 			for _, l := range runs[name] {
 				rp.JobsNotStarted += l.JobsNotStarted
 				switch l.Outcome {
+				case sched.OutcomeNotTested:
+					rp.NotTested++
+					if rp.NotTestedBy == nil {
+						rp.NotTestedBy = map[string]int{}
+					}
+					rp.NotTestedBy[notTestedWhy(l.Stop)]++
+					if l.Stop == "run-deadline" {
+						dead++ // since 0.3.2 limits.run cutting a run short is not tested, no longer cancelled-deadline
+					}
 				case sched.OutcomeBusy:
 					busy++
 				case sched.OutcomeCancelledDead:
@@ -160,7 +196,7 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 func aggregate(name string, ls []metrics.Line) Job {
 	var j Job
 	j.Name = name
-	var dur, queue, cpu, mem []float64
+	var dur, queue, cpu, mem, work []float64
 	var overlap, loadAff, delay int
 	var red, unt, ratio []float64
 	for _, l := range ls {
@@ -173,6 +209,11 @@ func aggregate(name string, ls []metrics.Line) Job {
 		}
 		j.Runs++
 		dur = append(dur, float64(l.DurMs)/1000)
+		// A job a clock or a signal stopped did not finish its work: a line since 0.3.2 has a stop, an older one only
+		// timedOut.
+		if w := l.Work(); w > 0 && l.Stop == "" && !l.TimedOut {
+			work = append(work, w)
+		}
 		if l.Mode == "enforce" {
 			grant(&j, l, &red, &unt, &ratio)
 		}
@@ -191,6 +232,7 @@ func aggregate(name string, ls []metrics.Line) Job {
 		}
 	}
 	j.DurationP50S, j.DurationP90S = percentile(dur, 50), percentile(dur, 90)
+	j.WorkP50 = percentile(work, 50)
 	j.QueueP50S, j.QueueP90S = percentile(queue, 50), percentile(queue, 90)
 	j.PeakCPUP90, j.PeakMemP90 = percentile(cpu, 90), int64(percentile(mem, 90))
 	if j.Runs > 0 {
@@ -199,7 +241,8 @@ func aggregate(name string, ls []metrics.Line) Job {
 	}
 	j.ReducedGrantRuns = len(red)
 	j.GrantToAskMedian, j.ReducedP50S, j.UnthrottledP50S = percentile(ratio, 50), percentile(red, 50), percentile(unt, 50)
-	j.Signals = signals(j.ReducedGrantRuns, len(unt), j.ReducedTimeouts, j.ReducedP50S, j.UnthrottledP50S)
+	j.UnthrottledRuns = len(unt)
+	j.Signals = signals(j.ReducedGrantRuns, len(unt), j.ReducedP50S, j.UnthrottledP50S)
 	return j
 }
 
@@ -236,15 +279,13 @@ func grant(j *Job, l metrics.Line, red, unt, ratio *[]float64) {
 	}
 }
 
-// signals applies the 4.8.10 rows on durations and timeouts. It needs at least 10 runs of each kind. A reduced run
-// that timed out points to the floor whatever the durations.
-func signals(reduced, unthrottled, timeouts int, redP50, untP50 float64) []string {
+// signals applies the 4.8.10 rows on durations. It needs at least 10 runs of each kind. A reduced run that timed out
+// no longer points to the floor: a clock stop is not tested, a sign of the machine's speed (4.8.10, superseded).
+func signals(reduced, unthrottled int, redP50, untP50 float64) []string {
 	if reduced < minSignalRuns || unthrottled < minSignalRuns || untP50 <= 0 {
 		return nil
 	}
 	switch {
-	case timeouts > 0:
-		return []string{signalFloorLow}
 	case redP50 <= 1.25*untP50:
 		return []string{signalAskLarger}
 	case redP50 > 2*untP50:
@@ -302,17 +343,20 @@ func (r Report) Text() string {
 		if rp.JobsNotStarted > 0 {
 			fmt.Fprintf(&b, " · %d jobs not started", rp.JobsNotStarted)
 		}
+		if rp.NotTested > 0 {
+			fmt.Fprintf(&b, " · %d not tested: %s", rp.NotTested, notTestedText(rp.NotTestedBy))
+		}
 		b.WriteString("\n")
-		fmt.Fprintf(&b, "  %-14s %5s %9s %9s %9s %9s %8s %8s %8s %8s %8s\n", "job", "runs", "p50 s", "p90 s", "queue p90", "peak mem", "peak cpu", "overlap", "load-aff", "delayed", "reduced")
+		fmt.Fprintf(&b, "  %-14s %5s %9s %9s %9s %9s %8s %8s %8s %8s %8s %8s\n", "job", "runs", "p50 s", "p90 s", "work cs", "queue p90", "peak mem", "peak cpu", "overlap", "load-aff", "delayed", "reduced")
 		for _, j := range rp.Jobs {
-			fmt.Fprintf(&b, "  %-14s %5d %9.0f %9.0f %9.0f %9s %8.1f %8s %8s %8s %8d\n", j.Name, j.Runs, j.DurationP50S, j.DurationP90S, j.QueueP90S,
+			fmt.Fprintf(&b, "  %-14s %5d %9.0f %9.0f %9s %9.0f %9s %8.1f %8s %8s %8s %8d\n", j.Name, j.Runs, j.DurationP50S, j.DurationP90S, workText(j.WorkP50), j.QueueP90S,
 				gib(j.PeakMemP90), j.PeakCPUP90, pct(j.OverlapRate), pct(j.LoadAffectedRate), pct(j.WouldDelayRate), j.ReducedGrantRuns)
 		}
 		for _, j := range rp.Jobs {
 			switch {
 			case j.ReducedGrantRuns > 0:
-				fmt.Fprintf(&b, "  %s %s: %d reduced runs (%d timed out), grant %.0f%% of ask (median), p50 %.0f s against %.0f s unthrottled; ask rows %d/%d/%d\n",
-					rp.Name, j.Name, j.ReducedGrantRuns, j.ReducedTimeouts, j.GrantToAskMedian*100, j.ReducedP50S, j.UnthrottledP50S, j.AskRows.Uncapped, j.AskRows.Throttled, j.AskRows.Mostly)
+				fmt.Fprintf(&b, "  %s %s: %d reduced runs (%d timed out), grant %.0f%% of ask (median), p50 %.0f s against %s unthrottled; ask rows %d/%d/%d\n",
+					rp.Name, j.Name, j.ReducedGrantRuns, j.ReducedTimeouts, j.GrantToAskMedian*100, j.ReducedP50S, unthrottledText(j), j.AskRows.Uncapped, j.AskRows.Throttled, j.AskRows.Mostly)
 			case j.AskRows != (AskRows{}):
 				fmt.Fprintf(&b, "  %s %s: ask rows %d/%d/%d\n", rp.Name, j.Name, j.AskRows.Uncapped, j.AskRows.Throttled, j.AskRows.Mostly)
 			}
@@ -325,5 +369,37 @@ func (r Report) Text() string {
 }
 
 func pct(v float64) string { return fmt.Sprintf("%.0f%%", v*100) }
+
+// unthrottledText is the unthrottled p50, or "none" when the job had no unthrottled run (not "0 s").
+func unthrottledText(j Job) string {
+	if j.UnthrottledRuns == 0 {
+		return "none"
+	}
+	return fmt.Sprintf("%.0f s", j.UnthrottledP50S)
+}
+
+// workText is a median CPU work in core-seconds, "-" when unknown.
+func workText(cs float64) string {
+	if cs <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0f", cs)
+}
+
+// notTestedText is "too slow" when every not-tested run had one reason, else "2 too slow, 1 interrupted".
+func notTestedText(by map[string]int) string {
+	if len(by) == 1 {
+		for why := range by {
+			return why
+		}
+	}
+	var parts []string
+	for _, why := range []string{whyTooSlow, whyInterrupted, whyNoStart} {
+		if n := by[why]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, why))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
 
 func gib(n int64) string { return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30)) }

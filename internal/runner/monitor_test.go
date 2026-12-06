@@ -266,7 +266,7 @@ func TestRetryThatCannotStartKeepsTheMemoryKill(t *testing.T) {
 	mon, _ := enforceMon(t, take, 5*time.Second)
 	ex := &seqExec{codes: []int{137, 125}, errs: []error{&oomError{limit: 1 << 30}, &docker.StartError{Code: 125, Msg: "boom"}}}
 	r := runOne(t, mon, ex)
-	if ex.runs != 2 || r.Fatal != nil || r.Resource || !r.StartFailed || r.failed() {
+	if ex.runs != 2 || r.Fatal != nil || r.Resource || !r.StartFailed || r.Failure() {
 		t.Fatalf("runs %d %+v", ex.runs, r)
 	}
 	if !strings.HasPrefix(r.Reason, "killed: out of memory") || !strings.Contains(r.Reason, "docker could not start the container") {
@@ -691,8 +691,8 @@ func jobNamed(res *Result, name string) JobResult {
 	return JobResult{}
 }
 
-// Design §4.8.5: the deadline stops the working job, a failure (a real timeout) named in failed:. The queued one
-// never started and is not named.
+// Design §4.8.5, §7.1: the deadline stops the working job, which is not tested (stop run-deadline), not failed. The
+// queued one never started. Neither is named in failed:.
 func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
@@ -707,15 +707,21 @@ func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
 		t.Fatalf("err = %v, ok = %v", err, res.OK)
 	}
 	order := o.Config.JobOrder
-	failed, notStarted := res.Failed(order), res.NotStarted(order)
-	if len(failed) != 1 || len(notStarted) != 1 || failed[0] == notStarted[0] {
-		t.Fatalf("failed %v, not started %v: want one of each", failed, notStarted)
+	slow, notStarted := res.Slow(order), res.NotStarted(order)
+	if f := res.Failed(order); len(f) != 0 {
+		t.Errorf("failed %v: a job the deadline stopped is not tested", f)
+	}
+	if len(slow) != 1 || len(notStarted) != 1 || slow[0] == notStarted[0] {
+		t.Fatalf("stopped %v, not started %v: want one of each", slow, notStarted)
 	}
 	if c := res.Cancelled(order); len(c) != 0 {
-		t.Errorf("cancelled %v: the deadline fails the working job, it does not cancel it", c)
+		t.Errorf("cancelled %v: the deadline stops the working job, it does not cancel it", c)
 	}
-	if w := jobNamed(res, failed[0]); !strings.Contains(w.Reason, "run exceeded 300ms") {
-		t.Errorf("working job %+v: want the timeout as its cause", w)
+	if w := jobNamed(res, slow[0]); w.Stop != StopRunDeadline || !strings.Contains(w.Reason, "stopped at limits.run (300ms), not tested") || !strings.Contains(w.Reason, "not tested") {
+		t.Errorf("working job %+v: want the deadline as its cause", w)
+	}
+	if u := res.Untested(order); !IsSlow(u) || !strings.Contains(u.Error(), "not tested: too slow on this machine: "+slow[0]+" ran ") {
+		t.Errorf("untested %v", u)
 	}
 	q := jobNamed(res, notStarted[0])
 	if !q.NotTested || q.OK || ex.ran(q.Name) != 0 {
@@ -898,9 +904,9 @@ func TestJobsAfterTheRunEndedNeverStart(t *testing.T) {
 			order := o.Config.JobOrder
 			// c normally passes before the deadline; on a slow machine its admission may outlast it (then it is not
 			// started too). b, in the next phase, never starts either way.
-			ns, f := res.NotStarted(order), res.Failed(order)
-			if !slices.Contains(ns, "b") || !reflect.DeepEqual(f, []string{"a"}) || len(res.Cancelled(order)) != 0 {
-				t.Errorf("not started %v, failed %v, cancelled %v", ns, f, res.Cancelled(order))
+			ns, f, sl := res.NotStarted(order), res.Failed(order), res.Slow(order)
+			if !slices.Contains(ns, "b") || len(f) != 0 || !reflect.DeepEqual(sl, []string{"a"}) || len(res.Cancelled(order)) != 0 {
+				t.Errorf("not started %v, failed %v, stopped %v, cancelled %v", ns, f, sl, res.Cancelled(order))
 			}
 			if ex.ran("b") != 0 {
 				t.Errorf("b's step ran after the run ended")
@@ -1120,8 +1126,8 @@ func (f finishFailExec) finish(context.Context, *config.Job, bool) (map[string]s
 
 // Design §4.8.5: a job whose steps passed but whose outputs could not be hashed failed, and counts for a queue limit
 // from then, as a failed step does. A job the run's end stopped while idem finished with it does not count: after the
-// queue limit ended a run in which a job had failed it is cancelled; a refusal marks its line; the run deadline keeps
-// it a failure, as it does a working job.
+// queue limit ended a run in which a job had failed it is cancelled; a refusal marks its line; the run deadline stops
+// it, as it does a working job: not tested, not failed (design §7.1).
 func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 	cases := []struct {
 		name                         string
@@ -1133,7 +1139,7 @@ func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 		{name: "queue limit after a failure", cause: &queueAfterFailure{failed: 1, job: "b", busy: &load.BusyError{}},
 			wantCancelled: true, wantLineCancelled: true},
 		{name: "machine busy", cause: &load.BusyError{}, wantLineCancelled: true, wantError: true},
-		{name: "run deadline", cause: runDeadline{time.Minute}, wantError: true},
+		{name: "run deadline", cause: runDeadline{time.Minute}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1159,7 +1165,7 @@ func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 			if got != c.wantMarked {
 				t.Errorf("marked failing %v, want %v", marked, c.wantMarked)
 			}
-			if r.OK || r.Cancelled != c.wantCancelled || r.failed() != c.wantError {
+			if r.OK || r.Cancelled != c.wantCancelled || r.Failure() != c.wantError {
 				t.Errorf("%+v: want cancelled %v, failed %v", r, c.wantCancelled, c.wantError)
 			}
 			// A cancelled job is not one idem could not run, as for a step the run's end stopped: a post-deploy step

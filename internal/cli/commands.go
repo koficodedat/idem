@@ -90,6 +90,15 @@ func newRun() *cobra.Command {
 			if load.IsRefusal(runErr) {
 				return &ExitError{Code: ExitRefused, Err: runErr} // the machine ended it: not a failed gate, nothing recorded
 			}
+			if runner.IsSlow(runErr) {
+				// A clock stopped a job and no job failed: too slow on this machine, not tested (design §7.1).
+				var slow *runner.SlowError
+				errors.As(runErr, &slow)
+				return &ExitError{Code: ExitRefused, Err: fmt.Errorf("%w; nothing was recorded or posted%s", runErr, slow.HangHint())}
+			}
+			if errors.Is(runErr, runner.ErrInterrupted) {
+				return &ExitError{Code: ExitUsage, Err: fmt.Errorf("%w; nothing was recorded or posted", runErr)}
+			}
 			res := out.Result
 			ok := res.OK && runErr == nil
 			verdict := fmt.Sprintf("idem: %s in %s", map[bool]string{true: "passed", false: "FAILED"}[ok], res.Duration.Round(1e8))

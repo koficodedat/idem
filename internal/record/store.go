@@ -41,6 +41,8 @@ type JobRec struct {
 	// ended the run while it worked. Neither is a failure of the job.
 	NotStarted bool `json:"notStarted,omitempty"`
 	Cancelled  bool `json:"cancelled,omitempty"`
+	// Stop: a clock stopped the job before it gave a verdict, "timeout" or "run-deadline" (design §7.1). Not a failure.
+	Stop string `json:"stop,omitempty"`
 }
 
 // Pass is a pass record (design §6.2): the reproducible part of a green full container run.
@@ -78,6 +80,9 @@ type Run struct {
 	// Never in Failed.
 	NotStarted []string `json:"notStarted,omitempty"`
 	Cancelled  []string `json:"cancelled,omitempty"`
+	// Slow: jobs a clock (their timeout, limits.run) stopped in a run that also had a real failure. Not tested, and
+	// never in Failed (design §7.1).
+	Slow []string `json:"slow,omitempty"`
 	// The key of the pass this run produced or reused (container runs): attestation needs this exact pass.
 	Tree     string `json:"tree,omitempty"`
 	Platform string `json:"platform,omitempty"`

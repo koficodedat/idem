@@ -66,3 +66,16 @@ func TestTTYPrintsDoneLinesAndClearsSpinner(t *testing.T) {
 		t.Errorf("spinner line left behind: %q", out)
 	}
 }
+
+// A job a clock stopped is not failed, but it may be hung: its log tail and path stay, under a "–" mark.
+func TestTooSlowJobKeepsItsLog(t *testing.T) {
+	var buf bytes.Buffer
+	v := New(&buf)
+	v.Done(Job{Name: "e2e", Stopped: true, TooSlow: true, Reason: "timed out after 8m0s, not tested: ran 8m0s",
+		LogTail: []string{"waiting for server"}, LogPath: "/x/e2e.log"})
+	v.Close()
+	want := "  – e2e              0.0s  (timed out after 8m0s, not tested: ran 8m0s)\n    waiting for server\n    log: /x/e2e.log\n"
+	if buf.String() != want {
+		t.Errorf("got:\n%s\nwant:\n%s", buf.String(), want)
+	}
+}

@@ -57,8 +57,12 @@ type Line struct {
 	// TimedOut: the job's timeout or the run deadline stopped it while it worked. The report needs it for reduced-grant
 	// runs (design §4.8.10).
 	TimedOut bool `json:"timedOut,omitempty"`
+	// Stop says what stopped the job or the run before it could give a verdict: "timeout" (the job's own timeout),
+	// "run-deadline" (limits.run) or, on a run line only, "interrupt" (a signal). Such a job or run is not tested
+	// (design §7.1). Empty for a job that ended by itself, and on lines older than this field.
+	Stop string `json:"stop,omitempty"`
 
-	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline
+	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline | machine-busy | not-tested
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)
 	DurMs   int64  `json:"durMs"`
 
@@ -70,6 +74,9 @@ type Line struct {
 	CPUMean      float64 `json:"cpuMean,omitempty"`
 	CPUP90       float64 `json:"cpuP90,omitempty"`
 	CPUOverShare float64 `json:"cpuOver,omitempty"`
+	// WorkCPU is the CPU work the job did, in core-seconds: the mean of its CPU samples times its duration. 0 when it
+	// has no samples, and on lines older than this field.
+	WorkCPU float64 `json:"workCpu,omitempty"`
 	// What the job asked for. The names are older than grants and kept: an older idem's lines read the same.
 	WeightCPU float64 `json:"weightCpu,omitempty"`
 	WeightMem int64   `json:"weightMem,omitempty"`
@@ -234,3 +241,12 @@ func readLine(br *bufio.Reader, max int) ([]byte, error) {
 // BeforeP90 reports whether the line is from an idem older than the CPU p90: it recorded no p90, mean or grant, so
 // its peak is the best figure it has for how much CPU the job used.
 func (l Line) BeforeP90() bool { return l.CPUP90 == 0 && l.CPUMean == 0 && l.GrantCPU == 0 }
+
+// Work is the job's CPU work in core-seconds: WorkCPU, or for a line older than that field its CPU mean times its
+// duration. 0 when unknown.
+func (l Line) Work() float64 {
+	if l.WorkCPU > 0 {
+		return l.WorkCPU
+	}
+	return l.CPUMean * float64(l.DurMs) / 1000
+}

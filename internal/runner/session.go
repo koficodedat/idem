@@ -51,7 +51,7 @@ func (s *Session) failures() int {
 	defer s.mu.Unlock()
 	n := 0
 	for _, r := range s.state {
-		if r.failed() {
+		if r.Failure() {
 			n++
 		}
 	}
@@ -276,7 +276,10 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 	res.Duration = time.Since(started)
 
 	s.sync(c)
-	if err := c.ctx.Err(); err != nil {
+	// limits.run fell after every job had passed (idem was finishing the last one: artifacts, outputs): nothing was
+	// cut short, and with the scheduler on the clock is no verdict (design §7.1). The run passed.
+	allPassed := res.OK && o.Monitor.Enabled() && errors.Is(context.Cause(c.ctx), ErrRunDeadline)
+	if err := c.ctx.Err(); err != nil && !allPassed {
 		res.OK = false
 		if ctx.Err() == nil {
 			// Not the caller's cancel: the run clock, or a fatal job (machine busy, repeated memory kill).

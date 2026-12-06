@@ -198,6 +198,19 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	}
 	out.Result = res
 	notStarted := res.NotStarted(c.JobOrder)
+	passed := 0
+	for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
+		if j.OK {
+			passed++
+		}
+	}
+	if runErr != nil && ctx.Err() != nil && !runner.IsPrecondition(runErr) {
+		// A signal ended the run (Ctrl-C, SIGTERM, SIGHUP): it tested nothing. Nothing is recorded or posted, so it
+		// never blocks attest for the sha and an earlier status stands (design §7.1). The metrics log hears of it.
+		mon.Finish(load.RunEnd{NotTested: true, Stop: runner.StopInterrupt, Passed: passed, Total: len(res.Jobs) + len(res.Live),
+			NotStarted: len(notStarted), Duration: res.Duration})
+		return out, fmt.Errorf("%w (%v): not tested", runner.ErrInterrupted, context.Cause(ctx))
+	}
 	if load.IsRefusal(runErr) {
 		// The machine, not the code, ended this run: nothing is recorded or posted (design §4.8.5), so a later
 		// pass or another machine's status stands. Only the measurement log hears of it. A queue limit reached
@@ -207,15 +220,24 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
-	if runErr == nil {
-		// Docker could not start a job's container and no job failed by itself: the run is not tested, not failed.
-		// Like a precondition, nothing is recorded or posted, so an earlier status stands (design §7.1).
-		runErr = res.Untested(c.JobOrder)
+	if runErr == nil || errors.Is(runErr, runner.ErrRunDeadline) {
+		// No job failed by itself, and Docker could not start a job's container or a clock (a job's timeout, limits.run)
+		// stopped one: the run is not tested, not failed. Like a precondition, nothing is recorded or posted, so an
+		// earlier status stands (design §7.1).
+		u := res.Untested(c.JobOrder)
+		if u == nil && errors.Is(runErr, runner.ErrRunDeadline) && mon.Enabled() && len(res.Failed(c.JobOrder)) == 0 {
+			// limits.run fell while no job worked (a lock wait in observe, a phase that never started): no job failed.
+			u = &runner.SlowError{NotStarted: notStarted}
+		}
+		if u != nil {
+			runErr = u
+		}
 	}
 	// Failed never names a job that did not start, or one a queue limit after a failure cancelled: those are listed
-	// as not started or cancelled (design §4.8.5, §7.1). A job working at the run deadline is failed.
+	// as not started or cancelled (design §4.8.5, §7.1). With the scheduler off, a job working at the run deadline is failed.
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
-		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder), NotStarted: notStarted, Cancelled: res.Cancelled(c.JobOrder)}
+		OK: res.OK && runErr == nil, At: a.Now().UTC(), Failed: res.Failed(c.JobOrder), NotStarted: notStarted, Cancelled: res.Cancelled(c.JobOrder),
+		Slow: res.Slow(c.JobOrder)}
 	if o.Native {
 		rec.Mode = record.ModeNative
 	}
@@ -228,23 +250,19 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	if runner.IsPrecondition(runErr) {
 		return out, runErr // nothing ran: no record, nothing to post
 	}
-	if runner.IsNotTested(runErr) {
+	var slow *runner.SlowError
+	if runner.IsNotTested(runErr) || errors.As(runErr, &slow) {
 		// Nothing tested: no record and nothing to post, but the metrics log hears of it, as of a refusal.
-		passed := 0
-		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
-			if j.OK {
-				passed++
-			}
+		stop := ""
+		if slow != nil {
+			stop = slow.Stop()
 		}
-		mon.Finish(load.RunEnd{NotTested: true, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
+		mon.Finish(load.RunEnd{NotTested: true, Stop: stop, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
 	if mon.Enabled() {
-		passed, resource := 0, false
+		resource := false
 		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
-			if j.OK {
-				passed++
-			}
 			resource = resource || j.Resource
 		}
 		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
@@ -299,12 +317,16 @@ func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 }
 
 func jobRec(j runner.JobResult) record.JobRec {
-	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled}
+	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop}
 }
 
-// Stopped names the jobs that are neither passed nor failed, for the last line: "not started: b; cancelled: c", or "".
+// Stopped names the jobs that are neither passed nor failed, for the last line: "too slow, not tested: e2e; not
+// started: b; cancelled: c", or "".
 func Stopped(res *runner.Result, order []string) string {
 	var parts []string
+	if s := res.Slow(order); len(s) > 0 {
+		parts = append(parts, "too slow, not tested: "+strings.Join(s, ", "))
+	}
 	if ns := res.NotStarted(order); len(ns) > 0 {
 		parts = append(parts, "not started: "+strings.Join(ns, ", "))
 	}
