@@ -87,18 +87,25 @@ func (e *env) openIn(t *testing.T, dockerDir string, out *strings.Builder) *App 
 	return a
 }
 
-// waitFor polls until path exists, or fails the test after 20 s.
-func waitFor(t *testing.T, path string) {
-	t.Helper()
+// appeared polls until path exists and reports whether it did within 20 s. Safe off the test's goroutine.
+func appeared(path string) bool {
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		if _, err := os.Stat(path); err == nil {
-			return
+			return true
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s never appeared", path)
+			return false
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// waitFor is appeared that fails the test when path never appears. Call it on the test's goroutine only.
+func waitFor(t *testing.T, path string) {
+	t.Helper()
+	if !appeared(path) {
+		t.Fatalf("%s never appeared", path)
 	}
 }
 
@@ -112,7 +119,12 @@ func TestInterruptedRunWritesNoRecord(t *testing.T) {
 			var out strings.Builder
 			a := e.openIn(t, dir, &out)
 			ctx, cancel := context.WithCancel(context.Background())
-			go func() { waitFor(t, filepath.Join(dir, "started")); cancel() }()
+			go func() {
+				defer cancel() // whatever happens: the run must end
+				if !appeared(filepath.Join(dir, "started")) {
+					t.Errorf("the hang job never started")
+				}
+			}()
 			_, err := a.Run(ctx, RunOptions{Sha: sha, Parallel: 1})
 			if err == nil {
 				t.Fatalf("an interrupted run returned no error\n%s", out.String())
@@ -138,6 +150,14 @@ func TestSIGTERMToIdemRunIsNotTested(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		// When the test stops early: end the hang container's loop, then kill and reap idem.
+		_ = os.WriteFile(filepath.Join(dir, "killed"), nil, 0o644)
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
 	waitFor(t, filepath.Join(dir, "started"))
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	err := cmd.Wait()
