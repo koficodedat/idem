@@ -438,7 +438,9 @@ The run clock and the queue limit are in 4.8.5.
   log, 4.8.9), as before. The CPU ask is learned from the runs' CPU **use**, not their peak, and from what each run
   was granted (below). With no history, a default per job type applies. **Proposed.**
 - The container gets `--cpus=<grant>` and `--memory` at 125% of the memory ask (memory is never reduced).
-  **Proposed.** A container with a guessed weight stays uncapped.
+  **Proposed.** A container with a guessed weight stays uncapped. The `--cpus` value is rounded down to 0.01 core
+  (at least 0.01) at the Docker boundary, whatever the grant, since Docker refuses more than nine decimals and a
+  grant equal to a learned ask is a raw float.
 - `init` ties Playwright's worker count to the CPU weight rather than a fixed number: the generated e2e step passes
   `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the whole number of cores in a container job's
   **grant** (at least 1) in `enforce` only (in `observe` a job sees nothing new; native steps and `idem lock`
@@ -550,7 +552,7 @@ one line per job per run, kept 90 days with a size cap. **Proposed.** A line hol
 queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
 of samples above 90% of the grant (4.8.4), whether the job timed out (its timeout or the run deadline), host load (1 minute) at start and end, other load, pool
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
-failure, machine-busy, cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
+failure, machine-busy, not tested (§7.1), cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
 class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
 and the grant `enforce` would have applied, the names of tests that failed in load-affected runs, and a `native`
 mark on the line of a native run or `idem lock` (absent on older lines, which read as container lines). No source,
@@ -771,7 +773,7 @@ Commands (v0):
 | `idem hook <name>` | Entry points for the git hooks. |
 | `idem verify` | The GitHub Actions side (§7.3). |
 
-Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error, 3 refused (records can't vouch for this
+Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error or not tested (§7.1), 3 refused (records can't vouch for this
 commit, or the machine stayed busy past `limits.queue`, §4.8.5). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
 Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
 format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
@@ -871,6 +873,16 @@ or `idem run`) on a sha that already exists on the GitHub remote, so a later fai
 another machine on the other platform — supersedes an earlier success as the newest status, and verify sees it.
 A job that never started because its run ended while it queued (§4.8.5) is not named in `failed:`, nor is one
 cancelled because a queue limit ended its run after a job had failed.
+A job whose container Docker could not start never started either, and is not named. That is Docker's own error
+before the container existed (exit 125), a container left in `created`, or a run whose container state Docker cannot
+report (a daemon that cannot be reached) after an exit 125 or an error in Docker's own format: idem cannot claim the
+code failed. Only a container that inspect shows started and exited has the step's own exit code. idem's containers run with `--init`, so a
+missing command exits 127 and a non-executable one 126 from a container that started: like any step's own 125, 126
+or 127, that is the job's failure. An image without `sh` therefore fails the job, which fails closed. With no job
+failing by itself, a run with such a job is **not tested**: like a precondition error it writes no run or pass
+record, posts nothing, and exits 2, saying what Docker said. Beside a real failure the run is an ordinary failed run
+that lists the job as not started. A memory-kill retry whose container cannot start is not tested too, and its
+reason keeps the kill: one kill is never the verdict in `enforce` (§4.8.6).
 A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`). Post-deploy targets post their own contexts, `idem/<target>` (§4.9); this section's `idem` is unchanged.
 
 ### 7.2 After posting

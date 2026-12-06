@@ -500,3 +500,71 @@ func TestNotTestedMarksAJobThatCouldNotRun(t *testing.T) {
 		})
 	}
 }
+
+// byJobExec answers each job's steps from its own scriptedExec; a job it does not list passes.
+type byJobExec map[string]*scriptedExec
+
+func (e byJobExec) step(ctx context.Context, job *config.Job, i int, s config.Step, log io.Writer) (int, error) {
+	if x := e[job.Name]; x != nil {
+		return x.step(ctx, job, i, s, log)
+	}
+	return 0, nil
+}
+
+func (e byJobExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+const tooPrecise = `invalid argument "1.5087000000000002" for "--cpus" flag: value is too precise`
+
+// A job whose container Docker could not start never started: it is not tested, not failed, and a run with no
+// other failure is not tested (design §7.1). A step's own exit code 125, 126 or 127 is the job's failure.
+func TestDockerStartFailureIsNotTestedNotFailed(t *testing.T) {
+	const yaml = "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n  boot: {steps: [{run: x}]}\n  step: {steps: [{run: x}]}\n"
+	order := []string{"boot", "step"}
+	startErr := &scriptedExec{code: 125, stepErr: &docker.StartError{Code: 125, Msg: tooPrecise}}
+	for _, c := range []struct {
+		name       string
+		ex         byJobExec
+		failed     []string
+		notStarted []string
+		untested   bool
+	}{
+		{"docker could not start one job", byJobExec{"boot": startErr}, nil, []string{"boot"}, true},
+		{"the runtime could not start sh", byJobExec{"boot": {code: 127, stepErr: &docker.StartError{Code: 127, Msg: "exec: sh: not found"}}}, nil, []string{"boot"}, true},
+		{"a step's own 127", byJobExec{"step": {code: 127}}, []string{"step"}, nil, false},
+		{"a step's own 125", byJobExec{"step": {code: 125}}, []string{"step"}, nil, false},
+		{"a real failure beside it", byJobExec{"boot": startErr, "step": {code: 127}}, []string{"step"}, []string{"boot"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := fakeSession(t, sessionOptions(t, yaml), c.ex)
+			res, err := s.RunJobs(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.OK {
+				t.Error("run OK")
+			}
+			if got := res.Failed(order); !reflect.DeepEqual(got, c.failed) {
+				t.Errorf("Failed = %v, want %v", got, c.failed)
+			}
+			if got := res.NotStarted(order); !reflect.DeepEqual(got, c.notStarted) {
+				t.Errorf("NotStarted = %v, want %v", got, c.notStarted)
+			}
+			nt := res.Untested(order)
+			if (nt != nil) != c.untested || (nt != nil && !IsNotTested(nt)) {
+				t.Fatalf("Untested = %v, want not tested %v", nt, c.untested)
+			}
+			for _, j := range res.Jobs {
+				if j.Name == "boot" && c.ex["boot"] != nil {
+					if !j.NotTested || !j.StartFailed || !strings.HasPrefix(j.Reason, "docker could not start the container") {
+						t.Errorf("boot = %+v", j)
+					}
+				}
+			}
+			if nt != nil && (!strings.Contains(nt.Error(), "boot") || !strings.Contains(nt.Error(), "docker could not start the container")) {
+				t.Errorf("message %q", nt)
+			}
+		})
+	}
+}

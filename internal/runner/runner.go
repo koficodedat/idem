@@ -136,6 +136,9 @@ type JobResult struct {
 	// ends the run is a failure (a timeout), as before. Enforce and observe only; off is as before.
 	NotStarted bool
 	Cancelled  bool
+	// StartFailed: Docker could not start one of the job's containers (a *docker.StartError), in any mode. The step
+	// never ran, so NotStarted and NotTested are set too, and the job is not a failure (design §7.1).
+	StartFailed bool
 }
 
 // failed reports whether the job failed: not passed, not skipped, not started, and not cancelled.
@@ -169,6 +172,43 @@ func (r *Result) NotStarted(order []string) []string {
 // Cancelled lists the jobs a queue limit after a failure stopped while they worked, in config order.
 func (r *Result) Cancelled(order []string) []string {
 	return r.pick(order, func(j JobResult) bool { return j.Cancelled })
+}
+
+// NotTestedError is a run in which Docker could not start a container of some job, and no job failed by itself:
+// it tested nothing it could vouch for, so it is not tested, not failed. Nothing is recorded or posted, and it
+// exits 2 (design §7.1).
+type NotTestedError struct {
+	Jobs   []string
+	Reason string // the first job's
+}
+
+func (e *NotTestedError) Error() string {
+	return fmt.Sprintf("not tested: %s: %s", strings.Join(e.Jobs, ", "), e.Reason)
+}
+
+// IsNotTested reports whether err is a *NotTestedError.
+func IsNotTested(err error) bool {
+	var nt *NotTestedError
+	return errors.As(err, &nt)
+}
+
+// Untested is the run's *NotTestedError when a job's container could not start and no job failed, else nil. A
+// real failure beside it makes the run a failed run, which names only the failed jobs.
+func (r *Result) Untested(order []string) error {
+	if len(r.Failed(order)) > 0 {
+		return nil
+	}
+	jobs := r.pick(order, func(j JobResult) bool { return j.StartFailed })
+	if len(jobs) == 0 {
+		return nil
+	}
+	e := &NotTestedError{Jobs: jobs}
+	for _, j := range append(append([]JobResult{}, r.Jobs...), r.Live...) {
+		if j.Name == jobs[0] {
+			e.Reason = j.Reason
+		}
+	}
+	return e
 }
 
 func (r *Result) pick(order []string, keep func(JobResult) bool) []string {
@@ -312,6 +352,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
 			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
 		}
+		killed := r.Reason // on the retry: why the first attempt was killed
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
 		stopped, timedOut := false, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
@@ -329,6 +370,14 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline)
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
+			case docker.IsStartError(err):
+				// Docker could not start the step's container: the command never ran (design §7.1).
+				r.Reason, r.NotTested, r.NotStarted, r.StartFailed = err.Error(), true, true, true
+				if attempt > 0 {
+					// The retry after a memory kill: in enforce one kill is never the verdict (design §4.8.6), so the job
+					// is not tested, and its reason keeps the kill.
+					r.Reason = killed + "; the retry did not start: " + r.Reason
+				}
 			case err != nil: // idem or Docker failed, not the command
 				r.Reason, r.NotTested = err.Error(), true
 			case code != 0:
@@ -341,7 +390,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		cancel()
 		if r.Reason == "" {
 			r.OK = true
-		} else if ctx.Err() == nil && o.failing != nil && !(r.Resource && o.Monitor.Enforcing()) {
+		} else if ctx.Err() == nil && o.failing != nil && !r.StartFailed && !(r.Resource && o.Monitor.Enforcing()) {
 			// A failure, final (a memory kill in enforce is retried or refused): it counts from now (design §4.8.5).
 			o.failing(job.Name)
 		}
@@ -366,7 +415,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		} else {
 			r.Outputs = outs
 		}
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut})
+		// A container that never started is not a run of the job: its metrics line is marked, like a job the run's end
+		// kept from starting, and the learned weight leaves it out.
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut, NotStarted: r.StartFailed})
 		endWork()
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break

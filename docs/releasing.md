@@ -3,7 +3,19 @@
 Releases are made from the owner's machine with GoReleaser and the owner's `gh` login: no release secret lives
 in CI. The `setup` and `verify` actions pin each version's binary checksums, so a release is two commits.
 
-1. **Tag and publish the binaries.** On an up-to-date `main` with green CI:
+1. **Test against real Docker, before tagging.** CI runs only `make lint` and `make test`, and once the tag is
+   pushed the release and the Homebrew cask are public. On an up-to-date `main`:
+
+   - `make test-docker` on a machine with a Docker-API runtime.
+   - One `enforce` run with learned CPU asks, using a local build (`make build`, then `bin/idem run`) with
+     `scheduler: enforce`, on a repo with Docker and about 10 lines of run history per job in the metrics log
+     (from earlier runs, or seeded), so the asks are learned floats. Check that every job's container starts.
+
+   `idem version` and `idem doctor` never start a job container, and only Docker checks the values idem passes to
+   `docker run`: 0.3.0 passed a learned ask as `--cpus 1.5087000000000002`, which Docker refuses as too precise,
+   while every unit and fake test passed.
+
+2. **Tag and publish the binaries.** On that `main` with green CI:
 
    ```sh
    git tag -a v<version> -m "idem <version>" && git push origin v<version>
@@ -13,7 +25,7 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
    This builds darwin/linux × amd64/arm64, publishes the GitHub release with `checksums.txt`, and updates the
    Homebrew cask in `koficodedat/homebrew-tap`.
 
-2. **Pin the actions.** Set `IDEM_VERSION` and the two Linux checksums from `checksums.txt` in
+3. **Pin the actions.** Set `IDEM_VERSION` and the two Linux checksums from `checksums.txt` in
    `setup/action.yml` and `verify/action.yml`, open a PR, merge it, then tag the merge commit:
 
    ```sh
@@ -23,7 +35,7 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
    `idem init` resolves `actions-v<its version>` to that commit and pins `koficodedat/idem/setup@<sha>` and
    `koficodedat/idem/verify@<sha>` in the workflows it writes.
 
-3. **Check.** `brew install koficodedat/tap/idem && idem version`, and on a repo: `idem doctor`.
+4. **Check.** `brew install koficodedat/tap/idem && idem version`, and on a repo: `idem doctor`.
 
 ## The machine scheduler
 

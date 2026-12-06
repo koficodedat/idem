@@ -207,6 +207,11 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
+	if runErr == nil {
+		// Docker could not start a job's container and no job failed by itself: the run is not tested, not failed.
+		// Like a precondition, nothing is recorded or posted, so an earlier status stands (design §7.1).
+		runErr = res.Untested(c.JobOrder)
+	}
 	// Failed never names a job that did not start, or one a queue limit after a failure cancelled: those are listed
 	// as not started or cancelled (design §4.8.5, §7.1). A job working at the run deadline is failed.
 	rec := record.Run{ID: runID, Sha: o.Sha, Mode: record.ModeContainer, Partial: res.Partial, Reuse: res.Reuse,
@@ -222,6 +227,17 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	}
 	if runner.IsPrecondition(runErr) {
 		return out, runErr // nothing ran: no record, nothing to post
+	}
+	if runner.IsNotTested(runErr) {
+		// Nothing tested: no record and nothing to post, but the metrics log hears of it, as of a refusal.
+		passed := 0
+		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
+			if j.OK {
+				passed++
+			}
+		}
+		mon.Finish(load.RunEnd{NotTested: true, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
+		return out, runErr
 	}
 	if mon.Enabled() {
 		passed, resource := 0, false

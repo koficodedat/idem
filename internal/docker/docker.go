@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -148,7 +149,11 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 		}
 	}
 	cmd := exec.Command(d.bin(), RunArgs(s)...)
-	cmd.Stdout, cmd.Stderr = log, log
+	// Docker's stderr goes to the log as before, and its start is kept for a StartError. Two writers on one log
+	// take turns.
+	out := &lockedWriter{w: log}
+	errHead := &headWriter{lockedWriter: out}
+	cmd.Stdout, cmd.Stderr = out, errHead
 	if !s.Network && !s.NetNone && s.NetHolder == "" {
 		return -1, errors.New("run spec: NetHolder is required for a job without network access")
 	}
@@ -160,15 +165,9 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, log io.Writer) (int, error) {
 	select {
 	case err := <-done:
 		code, err := exitCode(err)
-		if code == 125 {
-			// 125 is docker's own failure code, but a step can exit 125 too: ask the container.
-			if state, ierr := d.output(context.WithoutCancel(ctx), nil, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", s.Name); ierr == nil {
-				if st, c, ok := strings.Cut(state, " "); ok && st == "exited" {
-					if n, cerr := strconv.Atoi(c); cerr == nil {
-						return n, nil
-					}
-				}
-			}
+		if code > 0 {
+			line, own := errHead.dockerLine()
+			return d.classifyExit(ctx, s.Name, code, err, line, own)
 		}
 		return code, err
 	case <-ctx.Done():
@@ -198,6 +197,104 @@ func (d *CLI) OOMKilled(ctx context.Context, name string) bool {
 	defer cancel()
 	out, err := d.output(ictx, nil, "inspect", "--format", "{{.State.OOMKilled}}", name)
 	return err == nil && out == "true"
+}
+
+// StartError is a `docker run` that failed before its container started: docker's own error (exit 125), or a
+// runtime that could not start the command (126, 127). The step's command never ran, so the job was not tested.
+type StartError struct {
+	Code int
+	Msg  string // docker's first line on stderr
+}
+
+func (e *StartError) Error() string {
+	return fmt.Sprintf("docker could not start the container (exit %d): %s", e.Code, e.Msg)
+}
+
+// IsStartError reports whether err is a container that Docker could not start.
+func IsStartError(err error) bool {
+	var se *StartError
+	return errors.As(err, &se)
+}
+
+// classifyExit reads a failed `docker run`. Its exit code alone cannot tell Docker's failure from the step's: a
+// step may exit 125, 126 or 127 itself, and a CLI that cannot reach its daemon exits 1 (older ones 125). So the
+// container decides. One that exited ran the step, and its exit code is the step's own. One left in "created", or
+// never made, did not start: a *StartError. When inspect cannot say (the daemon is gone too), idem cannot claim
+// the code failed: Docker's own error exit (125), or any exit whose stderr is in Docker's own error format, is a
+// *StartError, which is not tested and fails closed. Anything else keeps code and err.
+func (d *CLI) classifyExit(ctx context.Context, name string, code int, err error, line string, own bool) (int, error) {
+	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	state, ierr := d.output(ictx, nil, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
+	st, c, _ := strings.Cut(state, " ")
+	switch {
+	case ierr == nil && st == "exited":
+		if n, cerr := strconv.Atoi(c); cerr == nil {
+			return n, nil
+		}
+	case (ierr == nil && st == "created") || (ierr != nil && (noSuchContainer(ierr) || code == 125 || own)):
+		if line == "" {
+			line = "no message"
+		}
+		return code, &StartError{Code: code, Msg: line}
+	}
+	return code, err
+}
+
+// noSuchContainer reports whether inspect failed because the container does not exist. It is narrower than isNoSuch:
+// a daemon that cannot be reached says "no such file or directory" about its socket.
+func noSuchContainer(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such object") || strings.Contains(msg, "no such container")
+}
+
+// lockedWriter lets a command's stdout and stderr share one writer.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// headWriter writes through its lockedWriter and keeps the first 4 KiB it saw.
+type headWriter struct {
+	*lockedWriter
+	head []byte
+}
+
+func (h *headWriter) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if room := 4096 - len(h.head); room > 0 {
+		h.head = append(h.head, p[:min(room, len(p))]...)
+	}
+	return h.w.Write(p)
+}
+
+// dockerLine is docker's error line and whether it is in Docker's own error format: the first line that starts
+// with "docker: " (without it) or says the CLI cannot reach its daemon; else the first line that is not blank, which
+// may be the step's own output. Docker prints its usage hint and progress around its line.
+func (h *headWriter) dockerLine() (line string, own bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	first := ""
+	for _, l := range strings.Split(string(h.head), "\n") {
+		l = strings.TrimSpace(l)
+		if msg, ok := strings.CutPrefix(l, "docker: "); ok {
+			return msg, true
+		}
+		if strings.HasPrefix(l, "failed to connect to the docker API") || strings.HasPrefix(l, "Cannot connect to the Docker daemon") {
+			return l, true
+		}
+		if first == "" {
+			first = l
+		}
+	}
+	return first, false
 }
 
 func exitCode(err error) (int, error) {

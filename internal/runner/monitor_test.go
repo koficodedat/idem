@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
@@ -226,10 +227,82 @@ func (f *fakeExec) finish(context.Context, *config.Job, bool) (map[string]string
 
 func runOne(t *testing.T, mon *load.Monitor, ex executor) JobResult {
 	t.Helper()
+	return runOneWith(t, mon, ex, nil)
+}
+
+// runOneWith is runOne with the options changed by edit first (nil for none).
+func runOneWith(t *testing.T, mon *load.Monitor, ex executor, edit func(*Options)) JobResult {
+	t.Helper()
 	cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: 'x'}]}}\n"))
 	o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
 		View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
+	if edit != nil {
+		edit(&o)
+	}
 	return runJob(context.Background(), o, ex, cfg.Jobs["a"])
+}
+
+// seqExec answers the job's steps, attempt after attempt, from codes and errs in turn.
+type seqExec struct {
+	codes []int
+	errs  []error
+	runs  int
+}
+
+func (f *seqExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	i := min(f.runs, len(f.codes)-1)
+	f.runs++
+	return f.codes[i], f.errs[i]
+}
+
+func (f *seqExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// In enforce one memory kill is never the verdict (design §4.8.6): when the retry's container then cannot start, the
+// job is not tested, not a resource failure, and its reason keeps the kill.
+func TestRetryThatCannotStartKeepsTheMemoryKill(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 5*time.Second)
+	ex := &seqExec{codes: []int{137, 125}, errs: []error{&oomError{limit: 1 << 30}, &docker.StartError{Code: 125, Msg: "boom"}}}
+	r := runOne(t, mon, ex)
+	if ex.runs != 2 || r.Fatal != nil || r.Resource || !r.StartFailed || r.failed() {
+		t.Fatalf("runs %d %+v", ex.runs, r)
+	}
+	if !strings.HasPrefix(r.Reason, "killed: out of memory") || !strings.Contains(r.Reason, "docker could not start the container") {
+		t.Errorf("reason %q", r.Reason)
+	}
+}
+
+// A container that never started is not a failure of the session's: a later queue limit must not count it and turn
+// the run into an ordinary failed run (design §4.8.5).
+func TestStartFailureIsNotCountedAsFailing(t *testing.T) {
+	var failing []string
+	ex := &seqExec{codes: []int{125}, errs: []error{&docker.StartError{Code: 125, Msg: "boom"}}}
+	r := runOneWith(t, nil, ex, func(o *Options) { o.failing = func(job string) { failing = append(failing, job) } })
+	if !r.StartFailed || len(failing) != 0 {
+		t.Errorf("job %+v counted as failing: %v", r, failing)
+	}
+}
+
+// The job line of a container that never started carries the not-started mark, so the learned weight leaves it out.
+func TestStartFailureMarksTheJobLineNotStarted(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 5*time.Second)
+	ex := &seqExec{codes: []int{125}, errs: []error{&docker.StartError{Code: 125, Msg: "boom"}}}
+	if r := runOne(t, mon, ex); !r.StartFailed {
+		t.Fatalf("%+v", r)
+	}
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	var marks []bool
+	for _, l := range ls {
+		if l.Kind == metrics.KindJob {
+			marks = append(marks, l.NotStarted)
+		}
+	}
+	if !reflect.DeepEqual(marks, []bool{true}) {
+		t.Errorf("job lines' not-started marks %v, want [true]", marks)
+	}
 }
 
 func TestMemoryKillRetriesOnceWithMoreMemory(t *testing.T) {
