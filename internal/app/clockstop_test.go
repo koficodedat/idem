@@ -186,6 +186,8 @@ func (e *env) metricsRun() *metrics.Line {
 	return run
 }
 
+const hangHint = "if it stops on a quiet machine too, it may be hung: see its log"
+
 // Design §7.1: a job its own timeout stopped is not tested. `idem run` and the pre-push hook exit 3 and name the job
 // and the machine; nothing is posted (the sha is on GitHub, so a failure would be) and no run or pass record is
 // written; the metrics log has a not-tested run line with the stop. Observe here: the binary reads the real machine,
@@ -204,13 +206,17 @@ func TestJobTimeoutIsNotTestedThroughRunAndHook(t *testing.T) {
 			if strings.Contains(out, "FAILED") {
 				t.Errorf("a job its timeout stopped reads as failed:\n%s", out)
 			}
+			// It may be hung: the output says so and keeps the job's log path.
+			if !strings.Contains(out, hangHint) || !strings.Contains(out, "log: ") {
+				t.Errorf("no hang hint or log path:\n%s", out)
+			}
 			if run := e.metricsRun(); run == nil || run.Outcome != sched.OutcomeNotTested || run.Stop != "timeout" {
 				t.Errorf("run line %+v", run)
 			}
 
 			_ = os.Remove(filepath.Join(dir, "killed"))
 			code, out = e.idemHook(sha, "other")
-			if code != 3 || !strings.Contains(out, "too slow on this machine") || !strings.Contains(out, "the push is cancelled") {
+			if code != 3 || !strings.Contains(out, "too slow on this machine") || !strings.Contains(out, "the push is cancelled") || !strings.Contains(out, hangHint) {
 				t.Errorf("pre-push exited %d, want 3:\n%s", code, out)
 			}
 			_ = os.Remove(filepath.Join(dir, "killed"))
@@ -325,7 +331,7 @@ func TestRunDeadlineDuringALockWaitIsNotTested(t *testing.T) {
 	defer rel()
 
 	code, out := e.idemRun("scheduler: observe\n")
-	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: the run reached limits.run before locked started") {
+	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: the run reached limits.run before locked started") || strings.Contains(out, hangHint) {
 		t.Fatalf("idem run exited %d, want 3:\n%s", code, out)
 	}
 	if gh.count() != 0 {

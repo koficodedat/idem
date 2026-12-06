@@ -248,6 +248,15 @@ func (e *SlowError) Names() []string {
 	return out
 }
 
+// HangHint is what to add to the message when a clock stopped a job: until idem can tell a hang from a slow job, the
+// job's log is how to tell. Empty when no job was stopped (limits.run kept them from starting).
+func (e *SlowError) HangHint() string {
+	if e == nil || len(e.Jobs) == 0 {
+		return ""
+	}
+	return "; if it stops on a quiet machine too, it may be hung: see its log"
+}
+
 // Stop is the run's stop for the metrics log: StopRunDeadline when limits.run stopped a job, else StopTimeout.
 func (e *SlowError) Stop() string {
 	if len(e.Jobs) == 0 {
@@ -585,8 +594,10 @@ func stepText(s config.Step) string {
 }
 
 func viewJob(r JobResult, logTail []string) ui.Job {
-	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Stopped: r.NotStarted || r.Cancelled || r.Stop != "", Live: r.Live, Duration: r.Duration, Reason: r.Reason}
-	if !r.OK && !r.Skipped && !j.Stopped {
+	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Stopped: r.NotStarted || r.Cancelled || r.Stop != "",
+		TooSlow: r.Stop != "", Live: r.Live, Duration: r.Duration, Reason: r.Reason}
+	// A job a clock stopped keeps its log: it is not tested, but it may be hung, and the log is how to tell.
+	if !r.OK && !r.Skipped && (!j.Stopped || j.TooSlow) {
 		j.LogTail, j.LogPath = logTail, r.LogPath
 	}
 	var keys []string

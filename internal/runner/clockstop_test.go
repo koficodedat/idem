@@ -233,3 +233,11 @@ func TestSlowErrorForJobsThatNeverStarted(t *testing.T) {
 		t.Errorf("%q, stop %s", e.Error(), e.Stop())
 	}
 }
+
+// A job a clock stopped keeps its log tail and path in the view, so a hang can be told from a slow job by reading it.
+func TestTooSlowJobViewKeepsItsLog(t *testing.T) {
+	j := viewJob(JobResult{Name: "e2e", Stop: StopTimeout, Reason: "timed out after 1s", LogPath: "/x/e2e.log"}, []string{"stuck"})
+	if !j.Stopped || !j.TooSlow || len(j.LogTail) != 1 || j.LogPath != "/x/e2e.log" {
+		t.Errorf("view %+v", j)
+	}
+}

@@ -517,7 +517,8 @@ with 5.9 of 12.0 cores" (it says "CPU use unknown" when no sample was taken). A 
 stopped one makes an ordinary failed run (exit 1, failure posted naming only that job); the last line lists the
 stopped job as "too slow, not tested" and the run record lists it under `slow`. Until idem can tell a hang from a slow
 job (a later release), **a job that hangs is not tested too**: its timeout still stops it, the push is still blocked
-(exit 3) and no pass is recorded, so a hang never passes. When the run deadline falls while **no job works**, the
+(exit 3) and no pass is recorded, so a hang never passes. The stopped job's log tail and path are shown, as for a
+failed job, and the message ends "if it stops on a quiet machine too, it may be hung: see its log". When the run deadline falls while **no job works**, the
 same rule holds: if every job had passed and idem was only finishing the last one (copying its artifacts), the run
 **passes**; if the deadline kept jobs from starting (a lock wait in `observe`) and no job failed, the run is **not
 tested** ("not tested: too slow on this machine: the run reached limits.run before e2e started", `stop:

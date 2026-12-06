@@ -20,7 +20,8 @@ type Job struct {
 	Name     string
 	OK       bool
 	Skipped  bool
-	Stopped  bool // the run ended before the job finished, and not by its failure: not started, or cancelled
+	Stopped  bool // the run ended before the job finished, and not by its failure: not started, cancelled, or a clock
+	TooSlow  bool // a clock (its timeout, limits.run) stopped it: not tested, but it may be hung, so its log is shown
 	Live     bool
 	Duration time.Duration
 	Reason   string   // why it failed or was skipped
@@ -90,7 +91,7 @@ func mark(j Job) string {
 }
 
 func failureBlock(j Job) []string {
-	if j.OK || j.Skipped || j.Stopped {
+	if j.OK || j.Skipped || (j.Stopped && !j.TooSlow) {
 		return nil
 	}
 	var out []string

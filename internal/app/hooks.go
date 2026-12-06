@@ -73,7 +73,9 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 		return HookBusy
 	case runner.IsSlow(err):
 		// A clock stopped a job and no job failed by itself: the machine's speed, not the code's verdict (design §7.1).
-		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled. Push again when the machine is quieter")
+		var slow *runner.SlowError
+		errors.As(err, &slow)
+		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled. Push again when the machine is quieter" + slow.HangHint())
 		return HookBusy
 	case errors.Is(err, runner.ErrInterrupted):
 		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled")
