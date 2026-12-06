@@ -352,6 +352,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
 			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
 		}
+		killed := r.Reason // on the retry: why the first attempt was killed
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
 		stopped, timedOut := false, false
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
@@ -372,6 +373,11 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			case docker.IsStartError(err):
 				// Docker could not start the step's container: the command never ran (design §7.1).
 				r.Reason, r.NotTested, r.NotStarted, r.StartFailed = err.Error(), true, true, true
+				if attempt > 0 {
+					// The retry after a memory kill: in enforce one kill is never the verdict (design §4.8.6), so the job
+					// is not tested, and its reason keeps the kill.
+					r.Reason = killed + "; the retry did not start: " + r.Reason
+				}
 			case err != nil: // idem or Docker failed, not the command
 				r.Reason, r.NotTested = err.Error(), true
 			case code != 0:
