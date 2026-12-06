@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -282,3 +283,36 @@ func TestDockerTakesEveryCPUsFlag(t *testing.T) {
 	}
 }
 
+// Real Docker: a run Docker refuses (a bad flag) or whose runtime cannot set the container up (a volume mounted
+// over a file) is a StartError; a step that exits 125, 126 or 127 itself is not.
+func TestStartErrorOnlyWhenTheContainerNeverStarted(t *testing.T) {
+	d, run, ctx := setup(t)
+	vol := "idem-" + run + "-overfile"
+	t.Cleanup(func() { d.Remove(context.Background(), nil, []string{vol}) })
+	for i, c := range []struct {
+		name, shm, script string
+		mount             []Mount
+		code              int
+		start             string // part of the StartError message; "" for the step's own exit
+	}{
+		{"docker refuses a flag", "lots", "true", nil, 125, `invalid argument "lots" for "--shm-size" flag`},
+		{"the runtime cannot mount", "", "true", []Mount{{Source: vol, Target: "/etc/passwd", Volume: true}}, 125, "not a directory"},
+		{"a step's own 125", "", "exit 125", nil, 125, ""},
+		{"a step's own 126", "", "exit 126", nil, 126, ""},
+		{"a step's own 127", "", "nosuch-command", nil, 127, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			name := fmt.Sprintf("idem-%s-start-%d", run, i)
+			var log bytes.Buffer
+			code, err := d.Run(ctx, RunSpec{Name: name, Image: busybox, Shm: c.shm, Mounts: c.mount, NetHolder: "idem-" + run + "-net", Labels: d.labels(run, os.Getpid()), Script: c.script}, &log)
+			d.Remove(ctx, []string{name}, nil)
+			var se *StartError
+			switch {
+			case c.start == "" && (err != nil || code != c.code):
+				t.Errorf("code %d err %v, want the step's own %d\n%s", code, err, c.code, log.String())
+			case c.start != "" && (!errors.As(err, &se) || se.Code != c.code || !strings.Contains(se.Msg, c.start)):
+				t.Errorf("code %d err %v, want a StartError %d with %q\n%s", code, err, c.code, c.start, log.String())
+			}
+		})
+	}
+}

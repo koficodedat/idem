@@ -554,3 +554,61 @@ func TestLearnedFractionalAskStartsTheContainer(t *testing.T) {
 	}
 }
 
+// injectingDocker is the real docker, except that the containers of job "boot" get the --cpus value idem 0.3.0
+// passed, which Docker refuses before the container exists.
+func injectingDocker(t *testing.T, d *docker.CLI) {
+	t.Helper()
+	real, err := exec.LookPath("docker")
+	if err != nil {
+		t.Skip("docker not available")
+	}
+	bin := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\nif [ \"$1\" = run ]; then\n  case \"$*\" in\n    *\" --name idem-\"*\"-boot-\"[0-9]*) shift; exec '" + real +
+		"' run --cpus 1.5087000000000002 \"$@\" ;;\n  esac\nfi\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d.Bin = bin
+}
+
+// Real Docker: a job whose container Docker refused never started and is not tested; a job whose step exits 127 in
+// a container that started is a failure. Alone, the refused job makes the run not tested (design §7.1).
+func TestDockerStartFailureThroughTheRunner(t *testing.T) {
+	const jobs = "  boot: {steps: [{run: 'true'}]}\n  step: {steps: [{run: nosuch-command}]}\n"
+	order := []string{"boot", "step"}
+	o, out := setup(t, jobs)
+	injectingDocker(t, o.Docker)
+	res, err := Run(context.Background(), o)
+	if err != nil || res.OK {
+		t.Fatalf("%v %+v\n%s", err, res, out)
+	}
+	if got := res.Failed(order); strings.Join(got, ",") != "step" {
+		t.Errorf("Failed = %v, want step\n%s", got, out)
+	}
+	for _, j := range res.Jobs {
+		switch j.Name {
+		case "boot":
+			if !j.StartFailed || !j.NotStarted || !j.NotTested || !strings.Contains(j.Reason, "docker could not start the container (exit 125)") ||
+				!strings.Contains(j.Reason, "value is too precise") {
+				t.Errorf("boot = %+v", j)
+			}
+		case "step":
+			if j.NotTested || j.Reason != "exit code 127" {
+				t.Errorf("step = %+v", j)
+			}
+		}
+	}
+	if nt := res.Untested(order); nt != nil {
+		t.Errorf("a run with a real failure is not tested: %v", nt)
+	}
+
+	o2, out2 := setup(t, "  boot: {steps: [{run: 'true'}]}\n")
+	injectingDocker(t, o2.Docker)
+	res, err = Run(context.Background(), o2)
+	if err != nil || res.OK || len(res.Failed([]string{"boot"})) != 0 {
+		t.Fatalf("%v %+v\n%s", err, res, out2)
+	}
+	if nt := res.Untested([]string{"boot"}); !IsNotTested(nt) {
+		t.Errorf("Untested = %v, want not tested", nt)
+	}
+}

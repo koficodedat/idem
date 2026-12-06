@@ -1,0 +1,76 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// fakeDocker is a docker stand-in: `run` prints runErr to stderr and exits runCode; `inspect` prints state, or
+// fails with "No such object" when state is empty.
+func fakeDocker(t *testing.T, runCode, runErr, state string) *CLI {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\ncase \"$1\" in\n" +
+		"  run) echo 'job output'; printf '%s\\n' '" + runErr + "' >&2; exit " + runCode + " ;;\n" +
+		"  inspect) if [ -z '" + state + "' ]; then echo 'Error: No such object: x' >&2; exit 1; fi; echo '" + state + "' ;;\n" +
+		"esac\nexit 0\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &CLI{Bin: bin, Host: "test"}
+}
+
+// `docker run` exits 125 for its own errors and 126 or 127 when the runtime could not start the command; a step
+// may exit with those codes too. Whether the container started (inspect says "exited") tells them apart.
+func TestRunTellsAContainerThatNeverStartedFromAStepsExitCode(t *testing.T) {
+	tooPrecise := `invalid argument "1.5087000000000002" for "--cpus" flag: value is too precise`
+	noShell := `docker: Error response from daemon: failed to create task for container: exec: "sh": executable file not found in $PATH`
+	for _, c := range []struct {
+		name, code, stderr, state string
+		want                      int
+		start                     string // the StartError message, "" when the step's own exit code
+	}{
+		{"docker refused a flag", "125", tooPrecise, "", 125, tooPrecise},
+		{"the runtime found no shell", "127", noShell, "created 127", 127, `Error response from daemon: failed to create task for container: exec: "sh": executable file not found in $PATH`},
+		{"the runtime could not exec", "126", "docker: Error response from daemon: permission denied", "created 126", 126, "Error response from daemon: permission denied"},
+		{"no container, 127", "127", "docker: Error response from daemon: no such image", "", 127, "Error response from daemon: no such image"},
+		{"a step's own 125", "125", "", "exited 125", 125, ""},
+		{"a step's own 126", "126", "", "exited 126", 126, ""},
+		{"a step's own 127", "127", "sh: nosuch: not found", "exited 127", 127, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := fakeDocker(t, c.code, c.stderr, c.state)
+			var log bytes.Buffer
+			code, err := d.Run(context.Background(), RunSpec{Name: "idem-r-a-0", Image: "i", Script: "x", NetHolder: "h"}, &log)
+			var se *StartError
+			switch {
+			case c.start == "" && (err != nil || code != c.want):
+				t.Errorf("code %d err %v, want the step's own exit %d", code, err, c.want)
+			case c.start != "" && (!errors.As(err, &se) || se.Code != c.want || se.Msg != c.start):
+				t.Errorf("code %d err %#v, want a StartError %d %q", code, err, c.want, c.start)
+			case c.start != "" && !strings.HasPrefix(err.Error(), "docker could not start the container"):
+				t.Errorf("message %q", err)
+			}
+			// Docker's stderr still reaches the job's log, with its stdout.
+			if !strings.Contains(log.String(), "job output") || (c.stderr != "" && !strings.Contains(log.String(), c.stderr)) {
+				t.Errorf("log %q", log.String())
+			}
+		})
+	}
+}
+
+// A 125 from a container that did start (it still runs, say) is Docker failing, but not before the start: the
+// generic error, not a StartError.
+func TestRun125AfterTheStartIsNotAStartError(t *testing.T) {
+	d := fakeDocker(t, "125", "docker: connection lost", "running 0")
+	code, err := d.Run(context.Background(), RunSpec{Name: "idem-r-a-0", Image: "i", Script: "x", NetHolder: "h"}, &bytes.Buffer{})
+	var se *StartError
+	if code != 125 || err == nil || errors.As(err, &se) {
+		t.Errorf("code %d err %v", code, err)
+	}
+}

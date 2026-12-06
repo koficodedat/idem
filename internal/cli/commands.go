@@ -82,6 +82,11 @@ func newRun() *cobra.Command {
 			if out == nil || runner.IsPrecondition(runErr) {
 				return &ExitError{Code: ExitUsage, Err: runErr} // nothing ran: nothing recorded or posted
 			}
+			if runner.IsNotTested(runErr) {
+				// Docker could not start a job's container, and no job failed: not tested, so exit 2 like a run that
+				// could not start, and nothing recorded or posted (design §7.1).
+				return &ExitError{Code: ExitUsage, Err: fmt.Errorf("%w; nothing was recorded or posted", runErr)}
+			}
 			if load.IsRefusal(runErr) {
 				return &ExitError{Code: ExitRefused, Err: runErr} // the machine ended it: not a failed gate, nothing recorded
 			}

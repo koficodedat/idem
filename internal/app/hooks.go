@@ -70,6 +70,10 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	case load.IsRefusal(err):
 		a.View.Footer("idem: " + err.Error() + " The push is cancelled; nothing was recorded or posted.")
 		return HookBusy
+	case runner.IsNotTested(err):
+		// Docker could not start a job's container, and no job failed: nothing was tested, recorded or posted.
+		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled")
+		return HookRefused
 	case out == nil || runner.IsPrecondition(err):
 		// Nothing ran (unpinned image, no image for this platform, idem too old, Docker failing at setup…):
 		// nothing is recorded or posted, so another machine's valid status is never overwritten.

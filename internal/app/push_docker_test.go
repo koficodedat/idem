@@ -125,3 +125,40 @@ func TestNewBranchToAnEmptyRemoteScansTheWholeHistory(t *testing.T) {
 		t.Fatalf("push to an empty remote: %v\n%s", err, out)
 	}
 }
+
+// Real Docker: a job whose container Docker refuses (the --cpus value idem 0.3.0 passed, injected by a docker
+// wrapper first on PATH) never started. `idem run` on a commit GitHub has exits 2 as not tested, and posts and
+// records nothing (design §7.1).
+func TestDockerRefusingTheContainerIsNotTested(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e := setupEnv(t, gh, true)
+	platform := dockerPlatform(t)
+	real, err := exec.LookPath("docker")
+	if err != nil {
+		t.Skip("docker not available")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = run ]; then\n  case \"$*\" in\n    *\" --name idem-\"*\"-boot-\"[0-9]*) shift; exec '" + real +
+		"' run --cpus 1.5087000000000002 \"$@\" ;;\n  esac\nfi\nexec '" + real + "' \"$@\"\n"
+	os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755)
+	for i, v := range e.vars {
+		if p, ok := strings.CutPrefix(v, "PATH="); ok {
+			e.vars[i] = "PATH=" + dir + ":" + p
+		}
+	}
+	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte(busyboxConfig(platform, "  boot: {steps: [{run: 'true'}]}\n")), 0o644)
+	e.mustGit("commit", "-q", "-am", "boot")
+	e.mustGit("push", "-q", "--no-verify", "origin", "main")
+	sha := e.mustGit("rev-parse", "HEAD")
+
+	code, out := e.idemRun(schedulerOff)
+	if code != 2 || !strings.Contains(out, "not tested: boot") || !strings.Contains(out, "value is too precise") {
+		t.Fatalf("idem run exited %d, want 2 and not tested\n%s", code, out)
+	}
+	if gh.count() != 0 {
+		t.Errorf("posted %v for a job that never started", gh.posts)
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+		t.Errorf("run records written: %+v", runs)
+	}
+}

@@ -773,7 +773,7 @@ Commands (v0):
 | `idem hook <name>` | Entry points for the git hooks. |
 | `idem verify` | The GitHub Actions side (§7.3). |
 
-Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error, 3 refused (records can't vouch for this
+Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error or not tested (§7.1), 3 refused (records can't vouch for this
 commit, or the machine stayed busy past `limits.queue`, §4.8.5). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
 Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
 format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
@@ -873,6 +873,11 @@ or `idem run`) on a sha that already exists on the GitHub remote, so a later fai
 another machine on the other platform — supersedes an earlier success as the newest status, and verify sees it.
 A job that never started because its run ended while it queued (§4.8.5) is not named in `failed:`, nor is one
 cancelled because a queue limit ended its run after a job had failed.
+A job whose container Docker could not start (`docker run` failed before the container started: Docker's own
+error, exit 125, or a runtime that could not start the command, 126 or 127; a step that exits with those codes in a
+container that started is a failure) never started either, and is not named. With no job failing by itself, such
+a run is **not tested**: like a precondition error it writes no run or pass record, posts nothing, and exits 2,
+saying what Docker said. Beside a real failure the run is an ordinary failed run that lists the job as not started.
 A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`). Post-deploy targets post their own contexts, `idem/<target>` (§4.9); this section's `idem` is unchanged.
 
 ### 7.2 After posting
