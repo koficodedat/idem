@@ -51,7 +51,7 @@ func (s *Session) failures() int {
 	defer s.mu.Unlock()
 	n := 0
 	for _, r := range s.state {
-		if r.failed() {
+		if r.Failure() {
 			n++
 		}
 	}

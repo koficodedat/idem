@@ -1130,3 +1130,68 @@ func TestCouldNotRunLeavesOutStoppedJobs(t *testing.T) {
 		t.Errorf("couldNotRun = %v, want nil", got)
 	}
 }
+
+// Design §4.9, §7.1: a target's job or run step its own timeout stopped is not tested: error, "not tested: too slow
+// on this machine", exit 3, never failure, before the gate point or after it. A job that failed by itself beside it
+// after the gate is still a failure, listing only that job.
+func TestRunTimeoutStopIsNotTested(t *testing.T) {
+	slow := runner.JobResult{Name: "e2e-hosted", Reason: "timed out after 8m0s, not tested: ran 8m0s with 5.9 of 12.0 cores",
+		Stop: runner.StopTimeout, Ran: 8 * time.Minute, Usage: load.Usage{CPU: 5.9, Cores: 12, Samples: 90}}
+	for _, c := range []struct {
+		name   string
+		setup  func(*rig)
+		exit   int
+		state  string
+		failed []string
+	}{
+		{"named job after the gate", func(r *rig) {
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				if !slices.Equal(names, []string{"e2e-hosted"}) {
+					return &runner.Result{OK: true}, nil
+				}
+				return &runner.Result{Jobs: []runner.JobResult{slow}}, nil
+			}
+		}, 3, "error", nil},
+		{"build before the gate", func(r *rig) {
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				b := slow
+				b.Name = "build"
+				return &runner.Result{Jobs: []runner.JobResult{b}}, nil
+			}
+		}, 3, "error", nil},
+		{"beside a job that failed", func(r *rig) {
+			r.in.Target.Steps[4].Jobs = []string{"e2e-hosted", "smoke"}
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				if !slices.Contains(names, "e2e-hosted") {
+					return &runner.Result{OK: true}, nil
+				}
+				return &runner.Result{Jobs: []runner.JobResult{slow, {Name: "smoke", Reason: "exit code 1"}}}, nil
+			}
+		}, 1, "failure", []string{"smoke"}},
+		{"run step after the gate", func(r *rig) {
+			r.in.Target.Steps = append(r.in.Target.Steps, config.TargetStep{Kind: config.KindRun, Run: "./smoke.sh"})
+			r.jobs.script = func(name string, _ int) runner.JobResult {
+				s := slow
+				s.Name = name
+				return s
+			}
+		}, 3, "error", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(previewTarget())
+			c.setup(r)
+			o := Run(context.Background(), r.in)
+			if o.Exit != c.exit || o.State != c.state || !slices.Equal(o.Failed, c.failed) {
+				t.Fatalf("outcome %+v", o)
+			}
+			if c.state == "error" {
+				if st := lastDesc(t, r.log); st.Reason != "too slow on this machine" {
+					t.Errorf("status reason %q", st.Reason)
+				}
+				if !strings.Contains(o.Reason, "not tested: too slow on this machine: ") || !strings.Contains(o.Reason, "ran 8m0s with 5.9 of 12.0 cores") {
+					t.Errorf("reason %q", o.Reason)
+				}
+			}
+		})
+	}
+}

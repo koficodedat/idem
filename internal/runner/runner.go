@@ -139,10 +139,26 @@ type JobResult struct {
 	// StartFailed: Docker could not start one of the job's containers (a *docker.StartError), in any mode. The step
 	// never ran, so NotStarted and NotTested are set too, and the job is not a failure (design §7.1).
 	StartFailed bool
+	// Stop: a clock stopped the job while it worked, in observe or enforce: StopTimeout (its own timeout) or
+	// StopRunDeadline (limits.run). The machine's speed is not the code's verdict, so the job is not tested, not a
+	// failure (design §7.1). Ran is how long its steps ran, and Usage the CPU it used then. Off is as before: a
+	// clock stop there is a failure.
+	Stop  string
+	Ran   time.Duration
+	Usage load.Usage
 }
 
-// failed reports whether the job failed: not passed, not skipped, not started, and not cancelled.
-func (j JobResult) failed() bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
+// What stopped a job before it could give a verdict (JobResult.Stop, and the metrics line's stop).
+const (
+	StopTimeout     = "timeout"
+	StopRunDeadline = "run-deadline"
+)
+
+// Failure reports whether the job failed by itself: not passed, not skipped, not started, not cancelled, and not
+// stopped by a clock.
+func (j JobResult) Failure() bool {
+	return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled && j.Stop == ""
+}
 
 // Result is a run's outcome.
 type Result struct {
@@ -158,10 +174,15 @@ type Result struct {
 	Index    string
 }
 
-// Failed lists the failed jobs in config order: not skipped, not started and not cancelled. A job working when the run
-// deadline fell is failed.
+// Failed lists the failed jobs in config order: not skipped, not started, not cancelled and not stopped by a clock.
+// With the scheduler off, a job working when the run deadline fell, or stopped by its timeout, is failed.
 func (r *Result) Failed(order []string) []string {
-	return r.pick(order, JobResult.failed)
+	return r.pick(order, JobResult.Failure)
+}
+
+// Slow lists the jobs a clock stopped (their timeout or limits.run), in config order.
+func (r *Result) Slow(order []string) []string {
+	return r.pick(order, func(j JobResult) bool { return j.Stop != "" })
 }
 
 // NotStarted lists the jobs that never started because the run ended first, in config order.
@@ -192,15 +213,83 @@ func IsNotTested(err error) bool {
 	return errors.As(err, &nt)
 }
 
-// Untested is the run's *NotTestedError when a job's container could not start and no job failed, else nil. A
-// real failure beside it makes the run a failed run, which names only the failed jobs.
+// SlowError is a run in which a clock stopped a job (its timeout, or limits.run) and no job failed by itself, in
+// observe or enforce. How fast the job ran says how busy or slow the machine was, not whether the code works, so the
+// run is not tested: nothing is recorded or posted, and it exits 3, as a machine that stayed busy does (design §7.1).
+// A job that hangs ends here too until idem can tell a hang from a slow job; the push is still blocked.
+type SlowError struct {
+	Jobs []JobResult // the stopped jobs, in config order
+}
+
+func (e *SlowError) Error() string {
+	var parts []string
+	for _, j := range e.Jobs {
+		p := j.Name + " " + j.ranWith()
+		if j.Stop == StopRunDeadline {
+			p += " when the run reached limits.run"
+		}
+		parts = append(parts, p)
+	}
+	return "not tested: too slow on this machine: " + strings.Join(parts, "; ")
+}
+
+// Names lists the stopped jobs.
+func (e *SlowError) Names() []string {
+	var out []string
+	for _, j := range e.Jobs {
+		out = append(out, j.Name)
+	}
+	return out
+}
+
+// Stop is the run's stop for the metrics log: StopRunDeadline when limits.run stopped a job, else StopTimeout.
+func (e *SlowError) Stop() string {
+	for _, j := range e.Jobs {
+		if j.Stop == StopRunDeadline {
+			return StopRunDeadline
+		}
+	}
+	return StopTimeout
+}
+
+// IsSlow reports whether err is a *SlowError.
+func IsSlow(err error) bool {
+	var se *SlowError
+	return errors.As(err, &se)
+}
+
+// ranWith says how long a clock-stopped job ran and with how much CPU, out of the cores of the pool it ran in: "ran
+// 8m0s with 5.9 of 12.0 cores". It says so when a figure is unknown.
+func (j JobResult) ranWith() string {
+	ran := j.Ran.Round(time.Second)
+	if j.Ran < time.Minute {
+		ran = j.Ran.Round(100 * time.Millisecond)
+	}
+	s := "ran " + ran.String()
+	u := j.Usage
+	switch {
+	case u.Samples > 0 && u.Cores > 0:
+		s += fmt.Sprintf(" with %.1f of %.1f cores", u.CPU, u.Cores)
+	case u.Samples > 0:
+		s += fmt.Sprintf(" with %.1f cores", u.CPU)
+	case u.Cores > 0:
+		s += fmt.Sprintf(" on %.1f cores, CPU use unknown", u.Cores)
+	default:
+		s += ", CPU use unknown"
+	}
+	return s
+}
+
+// Untested is why the run tested nothing when no job failed by itself, else nil: a *NotTestedError when a job's
+// container could not start, else a *SlowError when a clock stopped a job. A real failure beside either makes the run
+// a failed run, which names only the failed jobs.
 func (r *Result) Untested(order []string) error {
 	if len(r.Failed(order)) > 0 {
 		return nil
 	}
 	jobs := r.pick(order, func(j JobResult) bool { return j.StartFailed })
 	if len(jobs) == 0 {
-		return nil
+		return r.slow(order)
 	}
 	e := &NotTestedError{Jobs: jobs}
 	for _, j := range append(append([]JobResult{}, r.Jobs...), r.Live...) {
@@ -210,6 +299,27 @@ func (r *Result) Untested(order []string) error {
 	}
 	return e
 }
+
+// slow is the run's *SlowError when a clock stopped a job, else nil. The caller has checked that no job failed.
+func (r *Result) slow(order []string) error {
+	names := r.Slow(order)
+	if len(names) == 0 {
+		return nil
+	}
+	by := map[string]JobResult{}
+	for _, j := range append(append([]JobResult{}, r.Jobs...), r.Live...) {
+		by[j.Name] = j
+	}
+	e := &SlowError{}
+	for _, n := range names {
+		e.Jobs = append(e.Jobs, by[n])
+	}
+	return e
+}
+
+// ErrInterrupted is what errors.Is matches when a signal (Ctrl-C, SIGTERM, SIGHUP) ended the run: it tested nothing,
+// so nothing is recorded or posted (design §7.1).
+var ErrInterrupted = errors.New("interrupted")
 
 func (r *Result) pick(order []string, keep func(JobResult) bool) []string {
 	in := map[string]bool{}
@@ -355,7 +465,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		killed := r.Reason // on the retry: why the first attempt was killed
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
 		stopped, timedOut := false, false
+		r.Stop = ""
 		limitCPU, limitMem := o.Monitor.Limits(job.Name)
+		ran := time.Now()
 		jctx, cancel := context.WithTimeout(ctx, timeout)
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))
@@ -364,10 +476,13 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			switch {
 			case jctx.Err() != nil && ctx.Err() == nil:
 				r.Reason, timedOut = fmt.Sprintf("timed out after %s", timeout), true
+				r.Stop = o.clockStop(StopTimeout)
 			case ctx.Err() != nil:
 				r.Reason = "run stopped: " + context.Cause(ctx).Error()
 				r.Cancelled, stopped = o.stoppedBy(ctx)
-				timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline)
+				if timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline); timedOut {
+					r.Stop = o.clockStop(StopRunDeadline)
+				}
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case docker.IsStartError(err):
@@ -388,9 +503,10 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			}
 		}
 		cancel()
+		r.Ran = time.Since(ran)
 		if r.Reason == "" {
 			r.OK = true
-		} else if ctx.Err() == nil && o.failing != nil && !r.StartFailed && !(r.Resource && o.Monitor.Enforcing()) {
+		} else if ctx.Err() == nil && o.failing != nil && !r.StartFailed && r.Stop == "" && !(r.Resource && o.Monitor.Enforcing()) {
 			// A failure, final (a memory kill in enforce is retried or refused): it counts from now (design §4.8.5).
 			o.failing(job.Name)
 		}
@@ -406,6 +522,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 					// The run ended while idem finished with the job: the end stops it, as it stops a working step.
 					if r.Cancelled, stopped = o.stoppedBy(ctx); r.Cancelled {
 						r.Reason, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), false
+					} else if errors.Is(context.Cause(ctx), ErrRunDeadline) {
+						// The deadline fell while idem finished with a job whose steps passed: stopped by the clock.
+						r.Stop, timedOut = o.clockStop(StopRunDeadline), true
 					}
 				} else if o.failing != nil {
 					// A failure of the job's own, final: it counts from now, before the lease is released (§4.8.5).
@@ -417,8 +536,16 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		// A container that never started is not a run of the job: its metrics line is marked, like a job the run's end
 		// kept from starting, and the learned weight leaves it out.
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut, NotStarted: r.StartFailed})
+		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut, NotStarted: r.StartFailed, Stop: r.Stop})
 		endWork()
+		if r.Stop != "" {
+			r.Usage = o.Monitor.Usage(job.Name)
+			var rd runDeadline
+			if r.Stop == StopRunDeadline && errors.As(context.Cause(ctx), &rd) {
+				r.Reason = fmt.Sprintf("stopped at limits.run (%s)", rd.limit)
+			}
+			r.Reason = fmt.Sprintf("%s, not tested: %s", r.Reason, r.ranWith())
+		}
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
 		}
@@ -449,7 +576,7 @@ func stepText(s config.Step) string {
 }
 
 func viewJob(r JobResult, logTail []string) ui.Job {
-	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Stopped: r.NotStarted || r.Cancelled, Live: r.Live, Duration: r.Duration, Reason: r.Reason}
+	j := ui.Job{Name: r.Name, OK: r.OK, Skipped: r.Skipped, Stopped: r.NotStarted || r.Cancelled || r.Stop != "", Live: r.Live, Duration: r.Duration, Reason: r.Reason}
 	if !r.OK && !r.Skipped && !j.Stopped {
 		j.LogTail, j.LogPath = logTail, r.LogPath
 	}
@@ -513,6 +640,15 @@ func (o Options) failedJobs() int {
 		return 0
 	}
 	return o.failures()
+}
+
+// clockStop is stop when the scheduler is on (observe or enforce), where a clock that stops a job makes it not
+// tested; "" with the scheduler off, where it stays a failure as before.
+func (o Options) clockStop(stop string) string {
+	if !o.Monitor.Enabled() {
+		return ""
+	}
+	return stop
 }
 
 // stoppedBy says how the run's end, which has come, stops a job that was working. cancelled: another job's queue

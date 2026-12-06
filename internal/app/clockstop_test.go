@@ -1,0 +1,300 @@
+package app
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/koficodedat/idem/internal/metrics"
+	"github.com/koficodedat/idem/internal/sched"
+)
+
+// slowDockerScript stands in for docker on linux/arm64 with the gate image present. The container of job "hang" runs
+// until idem kills a container (`docker kill` leaves a mark next to the script), then exits 137, as a killed container
+// does. The container of job "bad" exits 3 by itself. Any other container exits 0. A file "started" next to the script
+// says a hang container is running.
+const slowDockerScript = `#!/bin/sh
+here=$(dirname "$0")
+case "$1" in
+  version) echo linux/arm64 ;;
+  exec) echo "default dev idem0" ;;
+  kill) touch "$here/killed" ;;
+  run)
+    case "$*" in
+      *--detach*) ;;
+      *-hang-[0-9]*) touch "$here/started"
+        while [ ! -e "$here/killed" ]; do sleep 0.05; done; exit 137 ;;
+      *-bad-[0-9]*) echo "assertion failed" ; exit 3 ;;
+    esac ;;
+  inspect)
+    case "$*" in
+      *OOMKilled*) echo false ;;
+      *-hang-[0-9]*) echo "exited 137" ;;
+      *-bad-[0-9]*) echo "exited 3" ;;
+    esac ;;
+esac
+exit 0
+`
+
+// slowEnv is an env whose docker is slowDockerScript and whose user config is userConfig. It returns the directory
+// that holds the fake docker.
+func slowEnv(t *testing.T, gh *fakeGitHub, userConfig, jobs string) (*env, string) {
+	t.Helper()
+	e := setupEnv(t, gh, true)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(slowDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(filepath.Dir(e.work), "config")
+	_ = os.MkdirAll(filepath.Join(cfg, "idem"), 0o755)
+	if err := os.WriteFile(filepath.Join(cfg, "idem", "config.yml"), []byte(userConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range e.vars {
+		if p, ok := strings.CutPrefix(v, "PATH="); ok {
+			e.vars[i] = "PATH=" + dir + ":" + p
+		}
+	}
+	e.vars = append(e.vars, "XDG_CONFIG_HOME="+cfg)
+	e.useJobs(jobs)
+	return e, dir
+}
+
+// openIn opens an App on e in this process, with e's state and config directories and a fake machine reading.
+func (e *env) openIn(t *testing.T, dockerDir string, out *strings.Builder) *App {
+	t.Helper()
+	for _, v := range e.vars {
+		if d, ok := strings.CutPrefix(v, "XDG_CONFIG_HOME="); ok {
+			t.Setenv("XDG_CONFIG_HOME", d)
+		}
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Dir(e.stateDir()))
+	a, err := Open(e.work, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Docker.Bin = filepath.Join(dockerDir, "docker")
+	a.sample = func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: 1, Mem: 4 << 30}}, nil
+	}
+	return a
+}
+
+// waitFor polls until path exists, or fails the test after 20 s.
+func waitFor(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never appeared", path)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// An interrupted run (Ctrl-C, SIGTERM, SIGHUP: the caller's context ends) tested nothing: it writes no run record,
+// so it never blocks `idem attest` for the sha, and writes no pass record (design §7.1).
+func TestInterruptedRunWritesNoRecord(t *testing.T) {
+	for _, mode := range []string{"scheduler: off\n", "scheduler: observe\n"} {
+		t.Run(strings.TrimSpace(mode), func(t *testing.T) {
+			e, dir := slowEnv(t, nil, mode, "  hang: {steps: [{run: 'true'}]}\n")
+			sha := e.mustGit("rev-parse", "HEAD")
+			var out strings.Builder
+			a := e.openIn(t, dir, &out)
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() { waitFor(t, filepath.Join(dir, "started")); cancel() }()
+			_, err := a.Run(ctx, RunOptions{Sha: sha, Parallel: 1})
+			if err == nil {
+				t.Fatalf("an interrupted run returned no error\n%s", out.String())
+			}
+			if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+				t.Errorf("an interrupted run wrote run records: %+v", runs)
+			}
+			if p := e.store().ReadPass(sha); p != nil {
+				t.Errorf("pass record written: %+v", p)
+			}
+		})
+	}
+}
+
+// The same through the real binary: SIGTERM to `idem run` ends it with exit 2, nothing recorded or posted.
+func TestSIGTERMToIdemRunIsNotTested(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e, dir := slowEnv(t, gh, "scheduler: observe\n", "  hang: {steps: [{run: 'true'}]}\n")
+	sha := e.mustGit("rev-parse", "HEAD")
+	cmd := exec.Command(idemBin, "run")
+	var out strings.Builder
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = e.work, append(os.Environ(), e.vars...), &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, filepath.Join(dir, "started"))
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	err := cmd.Wait()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	}
+	if code != 2 || !strings.Contains(out.String(), "interrupted") {
+		t.Errorf("exit %d, want 2 and the word interrupted:\n%s", code, out.String())
+	}
+	if gh.count() != 0 {
+		t.Errorf("posted %v for an interrupted run", gh.posts)
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+		t.Errorf("run records written: %+v", runs)
+	}
+}
+
+// idemHook runs `idem hook pre-push origin` for a push of sha to refs/heads/<to>, as git would, and returns its exit
+// code and output.
+func (e *env) idemHook(sha, to string) (int, string) {
+	e.t.Helper()
+	cmd := exec.Command(idemBin, "hook", "pre-push", "origin", "https://github.com/o/r.git")
+	cmd.Dir, cmd.Env = e.work, append(os.Environ(), e.vars...)
+	cmd.Stdin = strings.NewReader("refs/heads/main " + sha + " refs/heads/" + to + " " + strings.Repeat("0", 40) + "\n")
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		e.t.Fatal(err)
+	}
+	return code, string(out)
+}
+
+// metricsRun is the last run line of e's metrics log.
+func (e *env) metricsRun() *metrics.Line {
+	e.t.Helper()
+	ls, _ := metrics.Read(filepath.Join(e.stateDir(), "metrics"), time.Now().Add(-time.Hour))
+	var run *metrics.Line
+	for i := range ls {
+		if ls[i].Kind == metrics.KindRun {
+			run = &ls[i]
+		}
+	}
+	return run
+}
+
+// Design §7.1: a job its own timeout stopped is not tested. `idem run` and the pre-push hook exit 3 and name the job
+// and the machine; nothing is posted (the sha is on GitHub, so a failure would be) and no run or pass record is
+// written; the metrics log has a not-tested run line with the stop. Observe here: the binary reads the real machine,
+// which the fake docker cannot size for enforce's admission; the runner's tests cover enforce.
+func TestJobTimeoutIsNotTestedThroughRunAndHook(t *testing.T) {
+	for _, mode := range []string{"scheduler: observe\n"} {
+		t.Run(strings.TrimSpace(mode), func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			e, dir := slowEnv(t, gh, mode, "  hang: {timeout: 1s, steps: [{run: 'true'}]}\n")
+			sha := e.mustGit("rev-parse", "HEAD")
+
+			code, out := e.idemRun(mode)
+			if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: hang ran 1") || !strings.Contains(out, "nothing was recorded or posted") {
+				t.Fatalf("idem run exited %d, want 3 and the job named:\n%s", code, out)
+			}
+			if strings.Contains(out, "FAILED") {
+				t.Errorf("a job its timeout stopped reads as failed:\n%s", out)
+			}
+			if run := e.metricsRun(); run == nil || run.Outcome != sched.OutcomeNotTested || run.Stop != "timeout" {
+				t.Errorf("run line %+v", run)
+			}
+
+			_ = os.Remove(filepath.Join(dir, "killed"))
+			code, out = e.idemHook(sha, "other")
+			if code != 3 || !strings.Contains(out, "too slow on this machine") || !strings.Contains(out, "the push is cancelled") {
+				t.Errorf("pre-push exited %d, want 3:\n%s", code, out)
+			}
+			_ = os.Remove(filepath.Join(dir, "killed"))
+			if pushOut, err := e.git("push", "origin", "main:other"); err == nil || !strings.Contains(pushOut, "too slow on this machine") {
+				t.Errorf("git push: %v\n%s", err, pushOut)
+			}
+			if gh.count() != 0 {
+				t.Errorf("posted %v for a run that tested nothing", gh.posts)
+			}
+			if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+				t.Errorf("run records written: %+v", runs)
+			}
+			if p := e.store().ReadPass(sha); p != nil {
+				t.Errorf("pass record written: %+v", p)
+			}
+		})
+	}
+}
+
+// limits.run ending the run is not tested too, with its own stop.
+func TestRunDeadlineIsNotTested(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e := setupEnv(t, gh, true)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(slowDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range e.vars {
+		if p, ok := strings.CutPrefix(v, "PATH="); ok {
+			e.vars[i] = "PATH=" + dir + ":" + p
+		}
+	}
+	cfg := "version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  index: " + fakeDigest + "\n  platforms: {linux/arm64: " + fakeDigest + "}\nlimits: {run: 1s}\njobs:\n  hang: {steps: [{run: 'true'}]}\n"
+	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte(cfg), 0o644)
+	e.mustGit("commit", "-q", "-am", "deadline")
+	e.mustGit("push", "-q", "--no-verify", "origin", "main")
+	sha := e.mustGit("rev-parse", "HEAD")
+
+	code, out := e.idemRun("scheduler: observe\n")
+	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: hang ran ") || !strings.Contains(out, "when the run reached limits.run") {
+		t.Fatalf("idem run exited %d, want 3:\n%s", code, out)
+	}
+	if gh.count() != 0 {
+		t.Errorf("posted %v", gh.posts)
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+		t.Errorf("run records written: %+v", runs)
+	}
+	if run := e.metricsRun(); run == nil || run.Outcome != sched.OutcomeNotTested || run.Stop != "run-deadline" {
+		t.Errorf("run line %+v", run)
+	}
+}
+
+// A job that fails by itself beside one its timeout stopped makes an ordinary failed run: exit 1, the failure posted
+// naming only that job, the run record listing the stopped one apart, and the last line saying it was too slow.
+func TestRealFailureBesideATimeoutIsPosted(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e, _ := slowEnv(t, gh, "scheduler: observe\n", "  hang: {timeout: 1s, steps: [{run: 'true'}]}\n  bad: {steps: [{run: 'true'}]}\n")
+	sha := e.mustGit("rev-parse", "HEAD")
+
+	code, out := e.idemRun("scheduler: observe\n")
+	if code != 1 || !strings.Contains(out, "FAILED") || !strings.Contains(out, "too slow, not tested: hang") {
+		t.Fatalf("idem run exited %d, want 1:\n%s", code, out)
+	}
+	if gh.count() != 1 || gh.posts[0]["state"] != "failure" || !strings.HasSuffix(gh.posts[0]["description"], "failed: bad") {
+		t.Errorf("posts %v, want one failure naming only bad", gh.posts)
+	}
+	runs, _ := e.store().Runs(sha)
+	if len(runs) != 1 || runs[0].OK || strings.Join(runs[0].Failed, ",") != "bad" || strings.Join(runs[0].Slow, ",") != "hang" {
+		t.Errorf("run records %+v", runs)
+	}
+}
+
+// With the scheduler off a job its timeout stopped is a failure, as before.
+func TestJobTimeoutWithTheSchedulerOffIsAFailure(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e, _ := slowEnv(t, gh, schedulerOff, "  hang: {timeout: 1s, steps: [{run: 'true'}]}\n")
+	sha := e.mustGit("rev-parse", "HEAD")
+	code, out := e.idemRun(schedulerOff)
+	if code != 1 || !strings.Contains(out, "FAILED") {
+		t.Fatalf("idem run exited %d, want 1:\n%s", code, out)
+	}
+	if gh.count() != 1 || gh.posts[0]["state"] != "failure" || !strings.HasSuffix(gh.posts[0]["description"], "failed: hang") {
+		t.Errorf("posts %v", gh.posts)
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 1 || runs[0].OK {
+		t.Errorf("run records %+v", runs)
+	}
+}

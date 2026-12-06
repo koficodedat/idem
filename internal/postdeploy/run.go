@@ -82,6 +82,12 @@ type verdict struct {
 
 func notTested(reason string) verdict { return verdict{exit: 2, state: "error", reason: reason} }
 
+// tooSlow is a step a job's own timeout stopped, with no job failing by itself: error, not tested, exit 3, as a
+// machine that stayed busy (design §4.9). The machine's speed is not a verdict on the site.
+func tooSlow(se *runner.SlowError) verdict {
+	return verdict{exit: 3, state: "error", reason: "too slow on this machine", detail: se.Error()}
+}
+
 func busy(err error) verdict {
 	return verdict{exit: 3, state: "error", reason: "machine busy", detail: "machine busy: " + err.Error()}
 }

@@ -302,8 +302,21 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 		v.detail = v.reason + ": " + firstReason(res)
 		return &v
 	}
-	// Only jobs that never started (the run ended while they waited): say so, never name them as failed.
 	all := slices.Concat(res.Jobs, res.Live)
+	// A job its own timeout stopped, and no job that failed by itself: too slow on this machine, not tested (design
+	// §4.9, §7.1). Never a failure, before the gate point or after it.
+	if !slices.ContainsFunc(all, failed) {
+		var order []string
+		for _, j := range all {
+			order = append(order, j.Name)
+		}
+		var se *runner.SlowError
+		if errors.As(res.Untested(order), &se) {
+			v := tooSlow(se)
+			return &v
+		}
+	}
+	// Only jobs that never started (the run ended while they waited): say so, never name them as failed.
 	if names, why := didNotStart(res); len(names) > 0 && !slices.ContainsFunc(all, failed) {
 		v := notTested(clip(strings.Join(names, ", "), maxFailedNames) + " did not start")
 		v.detail = v.reason + ": " + why
@@ -327,9 +340,9 @@ func failedTests(res *runner.Result, names []string) []string {
 	return out
 }
 
-// failed reports whether j failed: a job that never started, or that a queue limit after a failure cancelled while it
-// worked, did not.
-func failed(j runner.JobResult) bool { return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled }
+// failed reports whether j failed by itself: a job that never started, that a queue limit after a failure cancelled
+// while it worked, or that its timeout stopped, did not.
+func failed(j runner.JobResult) bool { return j.Failure() }
 
 // couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself. A job that
 // never started (the run ended while it waited) or that a queue limit after a failure cancelled is neither: it is
@@ -382,6 +395,10 @@ func (a *attempt) run(ctx context.Context, i int, script string) *verdict {
 		return a.stopped(ctx, ctx.Err(), "run", "")
 	case r.OK:
 		return nil
+	case r.Stop != "":
+		// Its timeout stopped it: too slow on this machine, not tested, before the gate point or after it.
+		v := tooSlow(&runner.SlowError{Jobs: []runner.JobResult{r}})
+		return &v
 	case r.NotTested:
 		v := notTested(fmt.Sprintf("run step %d could not run: %s", i+1, reasonOr(r.Reason)))
 		return &v

@@ -19,7 +19,8 @@ const (
 	HookOK      = 0
 	HookFailed  = 1
 	HookRefused = 2
-	// HookBusy: the machine had no room within limits.queue, or a job was killed for memory twice (design §4.8.5).
+	// HookBusy: the machine had no room within limits.queue, a job was killed for memory twice, or a clock stopped a
+	// job (too slow on this machine), with no job failing by itself (design §4.8.5, §7.1).
 	// Distinct from HookRefused so a script can tell "try again later" from "fix something".
 	HookBusy = 3
 )
@@ -70,6 +71,13 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	case load.IsRefusal(err):
 		a.View.Footer("idem: " + err.Error() + " The push is cancelled; nothing was recorded or posted.")
 		return HookBusy
+	case runner.IsSlow(err):
+		// A clock stopped a job and no job failed by itself: the machine's speed, not the code's verdict (design §7.1).
+		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled. Push again when the machine is quieter")
+		return HookBusy
+	case errors.Is(err, runner.ErrInterrupted):
+		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled")
+		return HookRefused
 	case runner.IsNotTested(err):
 		// Docker could not start a job's container, and no job failed: nothing was tested, recorded or posted.
 		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled")
