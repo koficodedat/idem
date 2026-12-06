@@ -37,6 +37,11 @@ git push         # from now on every push runs the gates first
 
 Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`.
 
+**When the `idem` status is posted.** A status needs a commit that is on GitHub. The git hook posts it after a
+push. `idem run` posts it only when the commit is already on GitHub. A full run on a commit that is not pushed yet
+records a pass and posts nothing, so the first `ci` run can say `no idem status for <sha>`. Push the branch, then run
+`idem run` again: it posts the status and reruns the failed check.
+
 ### The machine scheduler
 
 Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
@@ -98,6 +103,11 @@ post-deploy:
 
 `idem post-deploy` lists the targets. `idem post-deploy preview` runs one on HEAD. `--url <url>` replaces the target's
 URL, still checks the guards and posts nothing.
+
+`match: entry` passes only if the target's build is a function of the tree. idem builds the committed tree in a
+container with **no `.git`** and passes `IDEM_TREE`, so a build that reads git (for example `git ls-tree` for a
+build marker) makes a different entry file than the deploy workflow does, and `match: entry` never agrees. Read the
+files, not git. While you try a new target, set a low `timeout`: `match` polls every 5 seconds until it.
 
 - **Guards:** the working tree is clean. A `pull_request` target needs HEAD to be the head of one open PR into the
   default branch, the branch to contain `origin/<default>`, and a trusted `idem` success on HEAD. A `push` target needs
