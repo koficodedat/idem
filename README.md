@@ -53,6 +53,13 @@ runs or `idem lock`, which wait for their whole ask. In `enforce`, `limits.run` 
 working, and a job that never started is never reported as failed (in `observe` and `off` the run clock starts
 with the run, as before).
 
+In `observe` and `enforce` a job stopped by its own `timeout` or by `limits.run` is **not tested**, not failed: how
+long a job takes says how busy the machine was, not whether the code works. With no job failing by itself, the push
+is blocked with exit 3 ("not tested: too slow on this machine: e2e ran 8m0s with 5.9 of 12.0 cores"), nothing is
+recorded or posted, and an earlier status stands; push again when the machine is quieter. Until idem can tell a hang
+from a slow job, a hang ends the same way: never a pass. A run interrupted by Ctrl-C, SIGTERM or SIGHUP is not tested
+either (exit 2, nothing recorded or posted). With `scheduler: off` a timeout is a failure, as before.
+
 ```sh
 idem load             # capacity, what idem and everything else is using, who is running, the queue
 idem report --since 7d  # per repo and job: durations, peaks, overlap, how often load got in the way

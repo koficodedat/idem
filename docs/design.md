@@ -282,7 +282,9 @@ The cache is still writable state shared between runs of different branches; `id
   replaces the habit of running `pnpm e2e` by hand on the host.
 - With the scheduler on (§4.8), an exclusive lock is one kind of lease: it keeps its name, path and staleness rule.
 - Per-job `timeout`, run-wide `limits.run`. On timeout, Ctrl-C or a closed terminal, idem kills and removes
-  every container it started and records the run as failed (never a pass).
+  every container it started, and the run is never a pass. With the scheduler on (`observe` or `enforce`, §4.8.8)
+  a job stopped by its `timeout` or by `limits.run` is **not tested** (exit 3, §7.1), and so is a run a signal
+  ended (no record, nothing posted). With the scheduler `off` a clock stop is a failure, as before.
 
 ### 4.6 Live jobs and the secrets scan
 
@@ -495,9 +497,21 @@ start of its first step's container (a native job's first step process) to the r
 which every unfinished job of the run is queued, for the machine or for an exclusive lock, is not counted: the
 clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
 while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. Now the run
-deadline can fall only while a job is working. It stops the working jobs: a job stopped at the deadline is a failure,
-as before (4.8.9), not a cancelled job; a job still queued at that moment is recorded as **not started** and is
-never named in the failure status. **Proposed.** A run's wall time is then at most `limits.run` of work plus `limits.queue`
+deadline can fall only while a job is working. It stops the working jobs; a job still queued at that moment is
+recorded as **not started** and is never named in the failure status. **Proposed.**
+
+**A clock stop is not tested** (0.3.2). In `observe` and `enforce`, a job stopped by its own `timeout` or by the run
+deadline is **not tested**, not a failure, and is never named in `failed:`. How long a job takes depends on the
+machine (its other load, the CPU it got) as much as on the code, so the clock says how fast the machine was, not
+whether the code works. With no job failing by itself, the run is refused like a machine-busy one: exit 3 from the
+hook and `idem run`, no run or pass record, nothing posted (an earlier status stands), and only the metrics log
+hears of it (outcome `not-tested`, with `stop: timeout` or `stop: run-deadline`). The message names each stopped job,
+how long it ran and the CPU it used out of the machine's cores: "not tested: too slow on this machine: e2e ran 8m0s
+with 5.9 of 12.0 cores" (it says "CPU use unknown" when no sample was taken). A job that fails by itself beside a
+stopped one makes an ordinary failed run (exit 1, failure posted naming only that job); the last line lists the
+stopped job as "too slow, not tested" and the run record lists it under `slow`. Until idem can tell a hang from a slow
+job (a later release), **a job that hangs is not tested too**: its timeout still stops it, the push is still blocked
+(exit 3) and no pass is recorded, so a hang never passes. With the scheduler `off` a clock stop stays a failure. A run's wall time is then at most `limits.run` of work plus `limits.queue`
 per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
 counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`,
 where a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05), and, in `observe`, only
@@ -509,12 +523,12 @@ mode (§4.2).
 - Container killed for memory (OOM, `docker inspect` says `OOMKilled`): a **resource failure**. In `enforce` the job
   is admitted again once, with its memory weight raised by 50% (its steps rerun from the first); a second kill ends
   the run with exit 3 and the job's peak figures. In `observe` nothing is retried; the job is classed `resource`.
-- A run or job that fails or times out while host load was above the ceiling is **load-affected**, not a plain
-  gate failure. Reports show the class, the load and the failing tests. It is still a failure: no pass record,
+- A run or job that fails while host load was above the ceiling is **load-affected**, not a plain
+  gate failure. (One its timeout or the run deadline stopped is not tested since 0.3.2, 4.8.5; it is no failure.) Reports show the class, the load and the failing tests. It is still a failure: no pass record,
   and the failure status §7.1 requires is posted, superseding an earlier success. "Load-affected" is a label in the
   run record, the metrics log and the report only; it changes nothing that is posted. There is no automatic retry
   in this update.
-- A job that fails or times out while running with a reduced grant (4.8.3) is load-affected too, whatever the host
+- A job that fails while running with a reduced grant (4.8.3) is load-affected too, whatever the host
   load was: the grant kept the load under the ceiling, but the job had less than it asked for. It is a failure
   like any other and posts the same failure status. **Proposed.**
 - Both are recorded in the run record (§6.4) and the metrics log.
@@ -550,20 +564,27 @@ There is no telemetry and no central hub: nothing leaves the machine but the com
 machine's own metrics log, `~/.local/state/idem/metrics/YYYY-MM.jsonl`, written by every repo's runs in observe and enforce (off writes nothing),
 one line per job per run, kept 90 days with a size cap. **Proposed.** A line holds: time, repo name, sha, job, mode,
 queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
-of samples above 90% of the grant (4.8.4), whether the job timed out (its timeout or the run deadline), host load (1 minute) at start and end, other load, pool
+of samples above 90% of the grant (4.8.4), the job's CPU work in core-seconds (`workCpu`: the mean of its samples
+times its duration; absent with no samples), whether the job timed out (its timeout or the run deadline) and what
+stopped it before a verdict (`stop`: `timeout` or `run-deadline`; on a run line also `interrupt`, a signal), host
+load (1 minute) at start and end, other load, pool
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
-failure, machine-busy, not tested (§7.1), cancelled at the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a
-class of the run, and the jobs it stopped are failures, §4.8.5), in `observe` the delay
+failure, machine-busy, not tested (§7.1; a job line a clock stopped is not tested too), cancelled at the deadline with
+N of M jobs passed and K not started; `cancelled-deadline` is a class of a run in which a job also failed by itself,
+§4.8.5), in `observe` the delay
 and the grant `enforce` would have applied, the names of tests that failed in load-affected runs, and a `native`
 mark on the line of a native run or `idem lock` (absent on older lines, which read as container lines). No source,
 logs or paths.
 
-`idem report [--since 7d] [--json]` prints per repo and job (a job's runs leave out its machine-busy, not-started and
-cancelled lines, which still count for its queue wait): p50 and p90 duration, queue wait, peak CPU and memory,
+`idem report [--since 7d] [--json]` prints per repo the runs that were not tested and why ("2 not tested: too
+slow"; also "interrupted" and "could not start"), and per job (a job's runs leave out its machine-busy, not-started and
+cancelled lines, which still count for its queue wait): p50 and p90 duration, the median CPU work of a run in
+core-seconds (runs a clock stopped did only part of theirs and are left out; a line older than `workCpu` uses its
+mean times its duration), queue wait, peak CPU and memory,
 overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate (and how often other load alone
 left less than the floor, `ceiling × capacity − other < floor`, as in 4.8.5), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
 runs had a reduced grant and how many of those timed out, their median grant against ask, their p50 duration against the p50 of the job's
-unthrottled runs (no CPU limit, or not throttled), and how many runs fell in each row of the learned-ask table
+unthrottled runs (no CPU limit, or not throttled; "none" when it has none), and how many runs fell in each row of the learned-ask table
 (4.8.4). Native lines have no grant to compare (4.8.7): they count as runs, queue waits and learned-ask rows, but are
 neither reduced nor unthrottled runs. `idem load [--json] [--watch]` shows the live view: capacity, used, idem's
 share, other, the ceiling, the
@@ -580,10 +601,15 @@ leases with grant and ask ("4.2 of 9.0 cores"), and the queue with each waiter's
 | The same tests failing only under load | A flaky-test flag, then retry on timeout. |
 | The ceiling rarely delays anything | Lower it or tighten weights. |
 | Reduced-grant runs take at most 1.25 × the job's unthrottled p50 | The job's ask is larger than it needs (a test runner that fills every core it sees). Lower the 1.25 step, or pin a smaller `weight:` for that job. |
-| Reduced-grant runs take more than 2 × the unthrottled p50, or time out | The floor is too low for that job: raise the 25% (to 50%), so it waits for more rather than crawling. |
+| Reduced-grant runs take more than 2 × the unthrottled p50 | The floor is too low for that job: raise the 25% (to 50%), so it waits for more rather than crawling. |
 | A job's ask keeps rising with mostly-throttled runs and durations do not fall | The 1.25 step is too high, or the 90% threshold too low. |
 | Many machine-busy refusals where `ceiling × capacity − other < floor` (4.8.5) | The load is not idem's. Look at "other" before lowering the floor. |
 | Reduced grants are rare | Nothing to tune; leave the defaults. |
+
+**Superseded (0.3.2):** "a reduced-grant run that timed out means the floor is too low" no longer holds. A run its
+timeout or the run deadline stopped is not tested (4.8.5): it says the machine was slow, not that the job needs a
+higher floor. The report still counts such runs ("N timed out"), but they no longer raise the floor signal; only the
+durations do.
 
 Grants are tuned only from `enforce` weeks (observe records the grant it would have given, but nothing was capped,
 so durations say nothing about it), and only from container runs: a job's native runs never had a grant and stay
@@ -695,10 +721,11 @@ of these:
 | Outcome | Status | Exit |
 |---|---|---|
 | every step passed | `success` | 0 |
-| a job named by a `jobs` step or a `run` step after the gate point failed, including a job's own `timeout` | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
+| a job named by a `jobs` step or a `run` step after the gate point failed by itself (with the scheduler `off`, also one its own `timeout` stopped) | `failure`, listing the failed jobs (`run` steps as `run`) | 1 |
 | a guard failed | nothing | 2 |
 | anything else that ends the attempt: a `wait`, an `install` or `build` job (also one a later `jobs` step pulled in through `needs`), a job or `run` step idem could not run (no log file, Docker failing to start its container), a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
 | the scheduler refused (§4.8.5) or a resource failure (§4.8.6) | `error`, description `not tested: machine busy` | 3 |
+| in `observe` or `enforce`, a job's or a `run` step's own `timeout` stopped it, before the gate point or after it, and no job failed by itself | `error`, description `not tested: too slow on this machine` | 3 |
 
 The *gate point* is the target's last `wait` or `match` step; a target always has one, as it has a `match`. What fails
 before it says nothing about the site, hence `error` and not `failure`: `error` claims nothing but that this
@@ -710,7 +737,8 @@ and exits 2, so a stale result never lands over a newer attempt. A `--url` run e
 (and 1, 2 or 3 as above), though it posts nothing.
 
 **Time.** `timeout` bounds the whole target, waits and jobs together, excluding queue and lock waits in every
-mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`.
+mode (as `limits.run` does in `enforce`, §4.8.5). Default 8m, today's value. Each job also keeps its own `timeout` and `limits.job`;
+with the scheduler on, a job they stop is not tested, not a failure (§4.8.5).
 `limits.run` does not apply to a target. Because the target's clock leaves a lock wait out, `limits.queue` bounds it
 in `observe` as well as in `enforce`: a lock held past it ends the target as the scheduler's refusal (`error`,
 `not tested: machine busy`, exit 3). In `off` nothing bounds it, as before.
@@ -773,8 +801,10 @@ Commands (v0):
 | `idem hook <name>` | Entry points for the git hooks. |
 | `idem verify` | The GitHub Actions side (§7.3). |
 
-Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error or not tested (§7.1), 3 refused (records can't vouch for this
-commit, or the machine stayed busy past `limits.queue`, §4.8.5). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
+Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error or not tested (§7.1: Docker could not start a
+container, or a signal interrupted the run), 3 refused (records can't vouch for this commit, the machine stayed busy past
+`limits.queue`, or, with the scheduler on, a job's `timeout` or `limits.run` stopped a job and none failed by itself: too
+slow on this machine, not tested, §4.8.5). A hang ends as exit 3 too until hang detection exists; it never passes. An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
 Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
 format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
 installable with `go install github.com/koficodedat/idem/cmd/idem@v0.1` (latest v0.1.z) or an exact
@@ -843,7 +873,9 @@ are in the key instead.
 ### 6.4 Run records and what may be attested
 
 Every run (pass or fail, full or reuse, container or native) writes a run record with its mode, outcome,
-live-job results and time. The hook and `idem attest <sha>` post success only when:
+live-job results and time. A run that tested nothing writes none (§7.1): one the machine refused (§4.8.5), one a clock
+stopped with no job failing by itself, one Docker could not start, and one a signal interrupted. So an interrupted
+run never blocks `attest` for its sha. The hook and `idem attest <sha>` post success only when:
 
 1. the **latest full** container-mode run for that sha passed (partial and native runs don't count) — a later failed audit or secrets scan blocks
    attestation even though an older pass record exists;
@@ -883,6 +915,15 @@ failing by itself, a run with such a job is **not tested**: like a precondition 
 record, posts nothing, and exits 2, saying what Docker said. Beside a real failure the run is an ordinary failed run
 that lists the job as not started. A memory-kill retry whose container cannot start is not tested too, and its
 reason keeps the kill: one kill is never the verdict in `enforce` (§4.8.6).
+**Clock stops and interrupts are not tested** (0.3.2). With the scheduler on (`observe` or `enforce`), a job stopped by
+its own `timeout` or by `limits.run` is not named in `failed:`: the machine's speed is not the code's verdict. With no
+job failing by itself, the run writes no run or pass record, posts nothing (an earlier status stands) and exits 3, as
+a machine that stayed busy does; the message names the job, how long it ran and the CPU it used of the machine's
+cores (§4.8.5). Beside a real failure the run is an ordinary failed run that lists the job as too slow. A job that
+hangs is stopped by its timeout and so is not tested too, until idem can detect a hang; the push is still blocked and
+no pass is recorded. A run that Ctrl-C, SIGTERM or SIGHUP (a closed terminal, an agent's tool timeout killing `git
+push`) interrupts is not tested in every mode: no run or pass record, nothing posted, exit 2. With the scheduler
+`off` a clock stop is a failure, as before.
 A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`). Post-deploy targets post their own contexts, `idem/<target>` (§4.9); this section's `idem` is unchanged.
 
 ### 7.2 After posting
