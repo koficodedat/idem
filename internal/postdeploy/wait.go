@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 // API is the GitHub reads and writes post-deploy steps use. *github.Client satisfies it.
 type API interface {
 	RunsForCommit(ctx context.Context, owner, repo, sha string) ([]github.Run, error)
-	IssueComments(ctx context.Context, owner, repo string, number int) ([]string, error)
+	IssueComments(ctx context.Context, owner, repo string, number int) ([]github.Comment, error)
 	Pull(ctx context.Context, owner, repo string, number int) (github.Pull, error)
 	PullsForCommit(ctx context.Context, owner, repo, sha string) ([]github.Pull, error)
 	Statuses(ctx context.Context, owner, repo, sha string) ([]github.Status, error)
@@ -141,20 +142,46 @@ func conclusionName(c string) string {
 	return unknownOutcome
 }
 
-// WaitComment polls until a comment on the pull request contains text.
-func WaitComment(ctx context.Context, api API, p Poll, s Subject, text string) error {
-	return until(ctx, p, func(ctx context.Context) (bool, error) {
+// WaitComment polls until a comment on the pull request by one of authors contains text. Anyone who can comment can
+// post the text, so a comment by anyone else is skipped before its text is read. Logins are compared exactly but
+// without regard to case, as GitHub compares them. Each poll reads every comment as it is now, so an author's edit
+// counts and a deleted comment does not. With no authors it fails at once.
+//
+// It also returns, for the person and never for a status, what it last skipped: a comment with the text by another
+// login, which usually means a login written without its "[bot]".
+func WaitComment(ctx context.Context, api API, p Poll, s Subject, text string, authors []string) (string, error) {
+	if len(authors) == 0 {
+		return "", errors.New("wait comment has no author: any commenter could release it")
+	}
+	skipped := ""
+	err := until(ctx, p, func(ctx context.Context) (bool, error) {
 		comments, err := api.IssueComments(ctx, s.Owner, s.Repo, s.PR)
 		if err != nil {
 			return false, err
 		}
 		for _, c := range comments {
-			if strings.Contains(c, text) {
+			if !slices.ContainsFunc(authors, func(a string) bool { return strings.EqualFold(a, c.Login) }) {
+				if skipped == "" && strings.Contains(c.Body, text) {
+					skipped = fmt.Sprintf("a comment with the text is by %s, not %s", quote(c.Login), quoteAll(authors))
+				}
+				continue
+			}
+			if strings.Contains(c.Body, text) {
 				return true, nil
 			}
 		}
 		return false, nil
 	})
+	return skipped, err
+}
+
+// quoteAll quotes each login and joins them with " or ".
+func quoteAll(logins []string) string {
+	q := make([]string, len(logins))
+	for i, l := range logins {
+		q[i] = quote(l)
+	}
+	return strings.Join(q, " or ")
 }
 
 // WaitURL polls until a GET of url answers 2xx. Other statuses and request errors keep polling until ctx ends.

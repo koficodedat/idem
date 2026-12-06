@@ -76,6 +76,7 @@ type targetHub struct {
 	sha       string
 	ownerType string
 	delay     time.Duration // each status post takes this long
+	comments  []any         // pull request #7's comments, oldest first
 	posts     []map[string]string
 	inflight  int
 	most      int // the most status posts in flight at once
@@ -127,6 +128,11 @@ func newTargetHub(t *testing.T, sha string) *targetHub {
 			_ = json.NewEncoder(w).Encode(list)
 		case p == "/repos/o/r/pulls/7":
 			_ = json.NewEncoder(w).Encode(pull)
+		case p == "/repos/o/r/issues/7/comments" && r.URL.Query().Get("page") == "1":
+			h.mu.Lock()
+			list := append([]any{}, h.comments...)
+			h.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(list)
 		default:
 			_, _ = w.Write([]byte(`[]`))
 		}

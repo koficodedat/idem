@@ -48,8 +48,36 @@ type TargetStep struct {
 	Run   string
 }
 
-// Wait holds until a condition is true. Exactly one field is set.
-type Wait struct{ Workflow, Comment, URL, Run string }
+// Wait holds until a condition is true. Exactly one of Workflow, Comment, URL and Run is set. Author goes with
+// Comment, and only with it: the logins whose comment counts.
+type Wait struct {
+	Workflow, Comment, URL, Run string
+	Author                      Logins
+}
+
+// Logins is one GitHub login or a list of them. In YAML it is a string or a sequence of strings.
+type Logins []string
+
+// UnmarshalYAML takes one login or a list.
+func (l *Logins) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		*l = Logins{n.Value}
+		return nil
+	case yaml.SequenceNode:
+		var s []string
+		if err := n.Decode(&s); err != nil {
+			return fmt.Errorf("author: %w", err)
+		}
+		*l = s
+		return nil
+	}
+	return errors.New("author: one login or a list of logins")
+}
+
+// login is a GitHub login: a user's or organization's (letters, digits, '-', and '_' for a managed user), or an
+// app's, which ends in "[bot]".
+var login = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}(\[bot\])?$`)
 
 // Match checks that the hosted site is this commit's. At least one field is set; every one set must match.
 type Match struct {
@@ -306,6 +334,24 @@ func validateWait(at string, w *Wait, on string) error {
 	}
 	if w.Comment != "" && on != "pull_request" {
 		return fmt.Errorf("%s.comment: only allowed with on: pull_request", at)
+	}
+	return validateAuthor(at+".author", w)
+}
+
+// validateAuthor requires an author on a comment wait: anyone who can comment on the pull request could post the
+// text, and a comment releases the wait.
+func validateAuthor(at string, w *Wait) error {
+	switch {
+	case w.Comment == "" && len(w.Author) > 0:
+		return fmt.Errorf("%s: only goes with comment", at)
+	case w.Comment != "" && len(w.Author) == 0:
+		return fmt.Errorf("%s: required with comment: name the login that posts it, as in author: \"github-actions[bot]\" "+
+			"for a workflow's GITHUB_TOKEN, since anyone who can comment on the pull request can post the text", at)
+	}
+	for _, a := range w.Author {
+		if !login.MatchString(a) {
+			return fmt.Errorf("%s: %q is not a GitHub login (letters, digits, '-' and '_', and [bot] at the end for an app)", at, a)
+		}
 	}
 	return nil
 }

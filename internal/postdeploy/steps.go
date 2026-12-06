@@ -89,13 +89,13 @@ func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
 	p := a.in.Poll
 	p.Every = pollEvery
 	var err error
-	last := ""
+	last, skipped := "", ""
 	switch {
 	case w.Workflow != "":
 		p.Every = workflowEvery
 		err = WaitWorkflow(ctx, a.in.API, p, a.in.Subject, w.Workflow)
 	case w.Comment != "":
-		err = WaitComment(ctx, a.in.API, p, a.in.Subject, w.Comment)
+		skipped, err = WaitComment(ctx, a.in.API, p, a.in.Subject, w.Comment, w.Author)
 	case w.URL != "":
 		h := &lastAnswer{Hosted: a.in.Hosted}
 		err = WaitURL(ctx, h, p, w.URL)
@@ -121,7 +121,15 @@ func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
 	if err == nil {
 		return nil
 	}
-	return a.stopped(ctx, err, "", last)
+	v := a.stopped(ctx, err, "", last)
+	if skipped != "" {
+		// A login is someone else's text: it goes to the person, never into the status.
+		if v.detail == "" {
+			v.detail = v.reason
+		}
+		v.detail += "; " + skipped
+	}
+	return v
 }
 
 // showTry shows the attempt that ended a polled step, if any ran.

@@ -19,7 +19,7 @@ const pdExample = head + pdJobs + `post-deploy:
     hint: See the runbook
     steps:
       - wait: { workflow: ci.yml }
-      - wait: { comment: "Preview (commit {sha7})" }
+      - wait: { comment: "Preview (commit {sha7})", author: "github-actions[bot]" }
       - jobs: [build]
       - match: { entry: { file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)' }, health: { path: /api/health } }
       - jobs: [e2e-hosted]
@@ -53,7 +53,7 @@ func TestPostDeployExampleParses(t *testing.T) {
 		Timeout: DefaultTargetTimeout, Hint: "See the runbook",
 		Steps: []TargetStep{
 			{Kind: KindWait, Wait: &Wait{Workflow: "ci.yml"}},
-			{Kind: KindWait, Wait: &Wait{Comment: "Preview (commit {sha7})"}},
+			{Kind: KindWait, Wait: &Wait{Comment: "Preview (commit {sha7})", Author: Logins{"github-actions[bot]"}}},
 			{Kind: KindJobs, Jobs: []string{"build"}},
 			{Kind: KindMatch, Match: &Match{
 				Entry:  &Entry{File: "dist/index.html", Pattern: pattern},
@@ -110,7 +110,17 @@ func TestPostDeployErrors(t *testing.T) {
 		{"no steps", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n"), "post-deploy.alpha.steps: "},
 		{"wait two kinds", pdTarget(pdJobs, ok+"      - wait: {workflow: a.yml, run: x}\n"), "post-deploy.alpha.steps[1].wait: set exactly one"},
 		{"wait none", pdTarget(pdJobs, ok+"      - wait: {}\n"), "post-deploy.alpha.steps[1].wait: set exactly one"},
-		{"comment on push", pdTarget(pdJobs, okPush+"      - wait: {comment: hi}\n"), "post-deploy.alpha.steps[1].wait.comment: "},
+		{"comment on push", pdTarget(pdJobs, okPush+"      - wait: {comment: hi, author: \"alpha-bot[bot]\"}\n"), "post-deploy.alpha.steps[1].wait.comment: "},
+		// Anyone who can comment on the pull request could post the text: the step must say whose comment counts.
+		{"comment without author", pdTarget(pdJobs, ok+"      - wait: {comment: hi}\n"), "post-deploy.alpha.steps[1].wait.author: required with comment"},
+		{"comment without author says what to add", pdTarget(pdJobs, ok+"      - wait: {comment: hi}\n"), `author: "github-actions[bot]"`},
+		{"comment with null author", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: null}\n"), "post-deploy.alpha.steps[1].wait.author: required with comment"},
+		{"comment with no authors", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: []}\n"), "post-deploy.alpha.steps[1].wait.author: required with comment"},
+		{"author without comment", pdTarget(pdJobs, ok+"      - wait: {workflow: ci.yml, author: alpha}\n"), "post-deploy.alpha.steps[1].wait.author: only goes with comment"},
+		{"author not a login", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: \"alpha beta\"}\n"), `post-deploy.alpha.steps[1].wait.author: "alpha beta" is not a GitHub login`},
+		{"author empty login", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: [alpha, \"\"]}\n"), `post-deploy.alpha.steps[1].wait.author: "" is not a GitHub login`},
+		{"author placeholder", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: \"{pr}\"}\n"), `post-deploy.alpha.steps[1].wait.author: "{pr}" is not a GitHub login`},
+		{"author mapping", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: {login: alpha}}\n"), "post-deploy.alpha.steps[1]: wait: author: one login or a list of logins"},
 		{"match none", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {}\n"), "post-deploy.alpha.steps[0].match: "},
 		{"bad pattern", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {entry: {file: a, pattern: '('}}\n"), "post-deploy.alpha.steps[0].match.entry.pattern: "},
 		{"no capture group", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {entry: {file: a, pattern: 'abc'}}\n"), "capture group"},
@@ -163,6 +173,37 @@ func TestPostDeployWaitURLValid(t *testing.T) {
 	y := pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - wait: {url: \"https://{sha7}.example.dev/up\"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
 	if _, err := Parse([]byte(y)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// author is one login or a list; an app keeps its [bot] suffix.
+func TestPostDeployCommentAuthorForms(t *testing.T) {
+	for _, tc := range []struct {
+		author string
+		want   Logins
+	}{
+		{`"github-actions[bot]"`, Logins{"github-actions[bot]"}},
+		{"Alpha-Bot", Logins{"Alpha-Bot"}},
+		{`[alpha, "beta-ci[bot]", gamma_corp]`, Logins{"alpha", "beta-ci[bot]", "gamma_corp"}},
+	} {
+		y := pdTarget(pdJobs, "    on: pull_request\n    url: https://example.dev\n    steps:\n      - wait: {comment: hi, author: "+tc.author+"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
+		c, err := Parse([]byte(y))
+		if err != nil {
+			t.Errorf("author %s: %v", tc.author, err)
+			continue
+		}
+		if got := c.Targets["alpha"].Steps[0].Wait.Author; !slices.Equal(got, tc.want) {
+			t.Errorf("author %s = %q, want %q", tc.author, got, tc.want)
+		}
+	}
+	// In block style a [bot] login needs no quotes; in a flow mapping ({...}) YAML needs them.
+	y := pdTarget(pdJobs, "    on: pull_request\n    url: https://example.dev\n    steps:\n      - wait:\n          comment: hi\n          author: github-actions[bot]\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
+	c, err := Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Targets["alpha"].Steps[0].Wait.Author; !slices.Equal(got, Logins{"github-actions[bot]"}) {
+		t.Errorf("block author = %q", got)
 	}
 }
 

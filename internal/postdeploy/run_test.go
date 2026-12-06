@@ -125,14 +125,14 @@ func (s *fakeSite) count(u string) int {
 type runAPI struct {
 	API
 	runs     []github.Run
-	comments []string
+	comments []github.Comment
 	head     string
 }
 
 func (a *runAPI) RunsForCommit(context.Context, string, string, string) ([]github.Run, error) {
 	return a.runs, nil
 }
-func (a *runAPI) IssueComments(context.Context, string, string, int) ([]string, error) {
+func (a *runAPI) IssueComments(context.Context, string, string, int) ([]github.Comment, error) {
 	return a.comments, nil
 }
 func (a *runAPI) Pull(context.Context, string, string, int) (github.Pull, error) {
@@ -188,12 +188,16 @@ func previewTarget() *config.Target {
 		Hint: "see the runbook",
 		Steps: []config.TargetStep{
 			{Kind: config.KindWait, Wait: &config.Wait{Workflow: "ci.yml"}},
-			{Kind: config.KindWait, Wait: &config.Wait{Comment: "Preview (commit {sha7})"}},
+			{Kind: config.KindWait, Wait: previewComment()},
 			{Kind: config.KindJobs, Jobs: []string{"build"}},
 			{Kind: config.KindMatch, Match: &config.Match{Entry: entryMatch(), Health: &config.Health{Path: "/api/health", Field: "sha"}}},
 			{Kind: config.KindJobs, Jobs: []string{"e2e-hosted"}},
 		},
 	}
+}
+
+func previewComment() *config.Wait {
+	return &config.Wait{Comment: "Preview (commit {sha7})", Author: config.Logins{bot}}
 }
 
 func productionTarget() *config.Target {
@@ -223,7 +227,7 @@ func newRig(t *config.Target) *rig {
 		subject.PR = 7
 		base = "https://pr-7.example.dev"
 		r.api.runs = []github.Run{run(1, ".github/workflows/ci.yml", "pull_request", "completed", "success")}
-		r.api.comments = []string{"Preview (commit aaaaaaa) is ready"}
+		r.api.comments = []github.Comment{by(bot, "Preview (commit aaaaaaa) is ready")}
 		r.site.pages[base+"/api/health"] = `{"sha":"aaaaaaa"}`
 	} else {
 		r.api.runs = []github.Run{run(1, ".github/workflows/deploy.yml", "push", "completed", "success")}
@@ -987,7 +991,7 @@ func TestRunWaitStepsNeverCallJobs(t *testing.T) {
 	tg := previewTarget()
 	tg.Steps = []config.TargetStep{
 		{Kind: config.KindWait, Wait: &config.Wait{Workflow: "ci.yml"}},
-		{Kind: config.KindWait, Wait: &config.Wait{Comment: "Preview (commit {sha7})"}},
+		{Kind: config.KindWait, Wait: previewComment()},
 		{Kind: config.KindWait, Wait: &config.Wait{URL: "https://pr-{pr}.example.dev/"}},
 		{Kind: config.KindMatch, Match: &config.Match{Health: &config.Health{Path: "/api/health", Field: "sha"}}},
 	}
@@ -1004,9 +1008,31 @@ func TestRunWaitStepsNeverCallJobs(t *testing.T) {
 func TestRunCommentTextIsExpanded(t *testing.T) {
 	r := newRig(previewTarget())
 	r.realSleeps(50 * time.Millisecond)
-	r.api.comments = []string{"Preview (commit {sha7})"}
+	r.api.comments = []github.Comment{by(bot, "Preview (commit {sha7})")}
 	if o := Run(context.Background(), r.in); o.Exit != 2 {
 		t.Fatalf("a comment with the raw placeholder matched: %+v", o)
+	}
+}
+
+// A comment with the text by someone other than the step's author never releases the wait: the target times out,
+// not tested, and runs no job. The status reason carries no login; the person is told whose comment was skipped.
+func TestRunForgedCommentDoesNotReleaseTheWait(t *testing.T) {
+	r := newRig(previewTarget())
+	r.realSleeps(50 * time.Millisecond)
+	r.api.comments = []github.Comment{by("mallory", "Preview (commit aaaaaaa) is ready")}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 2 || o.State != "error" {
+		t.Fatalf("outcome %+v", o)
+	}
+	if r.jobs.calls() != 0 {
+		t.Error("jobs ran after a forged comment")
+	}
+	reason := lastDesc(t, r.log).Reason
+	if !strings.HasPrefix(reason, "target timeout (50ms)") || strings.Contains(reason, "mallory") {
+		t.Errorf("status reason %q", reason)
+	}
+	if !strings.Contains(o.Reason, `is by "mallory", not "deploy-bot[bot]"`) {
+		t.Errorf("reason %q does not say whose comment was skipped", o.Reason)
 	}
 }
 

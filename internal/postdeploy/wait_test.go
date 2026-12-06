@@ -3,6 +3,7 @@ package postdeploy
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 
 type fakeAPI struct {
 	runs     func(n int) ([]github.Run, error)
-	comments func(n int) ([]string, error)
+	comments func(n int) ([]github.Comment, error)
 	calls    int
 }
 
@@ -20,7 +21,7 @@ func (f *fakeAPI) RunsForCommit(context.Context, string, string, string) ([]gith
 	f.calls++
 	return f.runs(f.calls)
 }
-func (f *fakeAPI) IssueComments(context.Context, string, string, int) ([]string, error) {
+func (f *fakeAPI) IssueComments(context.Context, string, string, int) ([]github.Comment, error) {
 	f.calls++
 	return f.comments(f.calls)
 }
@@ -198,19 +199,101 @@ func TestWaitWorkflowReturnsPersistentError(t *testing.T) {
 	}
 }
 
+const bot = "deploy-bot[bot]"
+
+func by(login, body string) github.Comment { return github.Comment{Body: body, Login: login} }
+
 func TestWaitCommentOnThirdPoll(t *testing.T) {
-	api := &fakeAPI{comments: func(n int) ([]string, error) {
+	api := &fakeAPI{comments: func(n int) ([]github.Comment, error) {
 		if n < 3 {
-			return []string{"hello"}, nil
+			return []github.Comment{by(bot, "hello")}, nil
 		}
-		return []string{"hello", "please /deploy now"}, nil
+		return []github.Comment{by(bot, "hello"), by(bot, "please /deploy now")}, nil
 	}}
 	p, sleeps := fakePoll()
-	if err := WaitComment(context.Background(), api, p, subj, "/deploy"); err != nil {
+	if _, err := WaitComment(context.Background(), api, p, subj, "/deploy", []string{bot}); err != nil {
 		t.Fatal(err)
 	}
 	if api.calls != 3 || *sleeps != 2 {
 		t.Errorf("calls %d sleeps %d", api.calls, *sleeps)
+	}
+}
+
+// Anyone can comment on a public pull request. A comment with the text by someone else, even an earlier one, never
+// ends the wait; the allowed author's comment, when it comes, does.
+func TestWaitCommentSkipsOtherAuthors(t *testing.T) {
+	forged := []github.Comment{
+		by("mallory", "Preview (commit aaaaaaa)"),
+		by("deploy-bot", "Preview (commit aaaaaaa)"),            // the app's name without [bot] is a user's login
+		by("deploy-bot[bot]x", "Preview (commit aaaaaaa)"),      // not the same login
+		by("", "Preview (commit aaaaaaa)"),                      // a deleted account
+		by(bot, "Preview (commit bbbbbbb) for an older commit"), // the right author, not the text
+	}
+	api := &fakeAPI{comments: func(n int) ([]github.Comment, error) {
+		if n < 3 {
+			return forged, nil
+		}
+		return append(slices.Clone(forged), by(bot, "Preview (commit aaaaaaa)")), nil
+	}}
+	p, sleeps := fakePoll()
+	if _, err := WaitComment(context.Background(), api, p, subj, "Preview (commit aaaaaaa)", []string{bot}); err != nil {
+		t.Fatal(err)
+	}
+	if api.calls != 3 || *sleeps != 2 {
+		t.Errorf("calls %d sleeps %d: a comment by another author ended the wait", api.calls, *sleeps)
+	}
+}
+
+// Logins are compared without regard to case, as GitHub compares them, and any listed author counts.
+func TestWaitCommentAuthorIgnoresCase(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	api := &fakeAPI{comments: func(n int) ([]github.Comment, error) {
+		if n > 1 {
+			cancel() // a second poll means the first did not match
+		}
+		return []github.Comment{by("Deploy-Bot[BOT]", "ready")}, nil
+	}}
+	p, _ := fakePoll()
+	if _, err := WaitComment(ctx, api, p, subj, "ready", []string{"alpha", "deploy-bot[bot]"}); err != nil {
+		t.Fatal(err)
+	}
+	if api.calls != 1 {
+		t.Errorf("calls %d, want the first poll to match", api.calls)
+	}
+}
+
+// When only another author posted the text, the wait runs to its end and says whose comment it skipped, quoted and
+// bounded, so a missing [bot] in the config is easy to spot.
+func TestWaitCommentSaysWhoseCommentItSkipped(t *testing.T) {
+	cause := errors.New("target timeout")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	api := &fakeAPI{comments: func(n int) ([]github.Comment, error) {
+		if n == 2 {
+			cancel(cause)
+		}
+		return []github.Comment{by("deploy-bot\n"+strings.Repeat("x", 60), "ready")}, nil
+	}}
+	p, _ := fakePoll()
+	seen, err := WaitComment(ctx, api, p, subj, "ready", []string{bot})
+	if !errors.Is(err, cause) {
+		t.Fatalf("err %v", err)
+	}
+	if !strings.Contains(seen, `a comment with the text is by "deploy-bot\n`) || strings.Contains(seen, "\n") ||
+		strings.Count(seen, "x") > 40 || !strings.Contains(seen, `"deploy-bot[bot]"`) {
+		t.Errorf("seen %q", seen)
+	}
+}
+
+// A wait with no author would accept anyone's comment: it fails at once, whatever built it.
+func TestWaitCommentWithoutAuthorFailsClosed(t *testing.T) {
+	api := &fakeAPI{comments: func(int) ([]github.Comment, error) {
+		return []github.Comment{by("mallory", "ready")}, nil
+	}}
+	p, _ := fakePoll()
+	_, err := WaitComment(context.Background(), api, p, subj, "ready", nil)
+	if err == nil || !strings.Contains(err.Error(), "author") || api.calls != 0 {
+		t.Fatalf("err %v calls %d", err, api.calls)
 	}
 }
 
