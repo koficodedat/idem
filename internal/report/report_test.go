@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/metrics"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 var t0 = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
@@ -471,5 +472,38 @@ func TestNotTestedRunsAreCountedWithTheirStop(t *testing.T) {
 	b, _ := json.Marshal(Build([]metrics.Line{job("gamma", "e2e", 10, nil)}, t0.Add(-time.Hour), t0))
 	if strings.Contains(string(b), "notTested") || strings.Contains(string(b), "workCpuP50") {
 		t.Errorf("empty new figures must be omitted: %s", b)
+	}
+}
+
+// A replay of a metrics log as 0.3.1 and 0.3.2 write it (design §4.8.9): runs limits.run cut short, before 0.3.2 as
+// cancelled-deadline and since as not tested with stop run-deadline, both count in the deadline rate. A job a clock or
+// a signal stopped, old (timedOut) or new (stop), did not finish its work: it stays out of the work per run.
+func TestReplayOfAMixedMetricsLog(t *testing.T) {
+	run := func(outcome, stop string) metrics.Line {
+		return metrics.Line{V: 1, Kind: metrics.KindRun, Repo: "gamma", Run: "r", Mode: "observe", Outcome: outcome, Stop: stop, At: t0}
+	}
+	ls := []metrics.Line{
+		run(sched.OutcomePass, ""),
+		run(sched.OutcomeCancelledDead, ""),         // 0.3.1: the deadline cut the run short
+		run(sched.OutcomeNotTested, "run-deadline"), // 0.3.2: the same, not tested
+		run(sched.OutcomeNotTested, "timeout"),
+		run(sched.OutcomeNotTested, "interrupt"),
+		job("gamma", "e2e", 400, func(l *metrics.Line) { l.WorkCPU = 1100 }),
+		job("gamma", "e2e", 420, func(l *metrics.Line) { l.WorkCPU = 1200 }),
+		job("gamma", "e2e", 540, func(l *metrics.Line) { // 0.3.1: stopped at its timeout, no stop field
+			l.CPUMean, l.TimedOut, l.Outcome = 10, true, sched.OutcomeLoadAffected
+		}),
+		job("gamma", "e2e", 30, func(l *metrics.Line) { l.WorkCPU, l.Stop, l.Outcome = 40, "interrupt", sched.OutcomeNotTested }),
+		job("gamma", "e2e", 480, func(l *metrics.Line) { l.WorkCPU, l.Stop, l.Outcome = 50, "timeout", sched.OutcomeNotTested }),
+	}
+	rp := Build(ls, t0.Add(-time.Hour), t0).Repos[0]
+	if rp.RunCount != 5 || rp.CancelledDeadlineRate < 0.399 || rp.CancelledDeadlineRate > 0.401 {
+		t.Errorf("runs %d, deadline rate %v: want 5, 0.4", rp.RunCount, rp.CancelledDeadlineRate)
+	}
+	if rp.NotTested != 3 || rp.NotTestedBy[whyTooSlow] != 2 || rp.NotTestedBy[whyInterrupted] != 1 {
+		t.Errorf("not tested %d %v", rp.NotTested, rp.NotTestedBy)
+	}
+	if w := rp.Jobs[0].WorkP50; w != 1100 {
+		t.Errorf("work per run %v, want 1100: the median of the two finished runs only", w)
 	}
 }

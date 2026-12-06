@@ -154,6 +154,9 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 						rp.NotTestedBy = map[string]int{}
 					}
 					rp.NotTestedBy[notTestedWhy(l.Stop)]++
+					if l.Stop == "run-deadline" {
+						dead++ // since 0.3.2 limits.run cutting a run short is not tested, no longer cancelled-deadline
+					}
 				case sched.OutcomeBusy:
 					busy++
 				case sched.OutcomeCancelledDead:
@@ -206,7 +209,9 @@ func aggregate(name string, ls []metrics.Line) Job {
 		}
 		j.Runs++
 		dur = append(dur, float64(l.DurMs)/1000)
-		if w := l.Work(); w > 0 && l.Stop == "" {
+		// A job a clock or a signal stopped did not finish its work: a line since 0.3.2 has a stop, an older one only
+		// timedOut.
+		if w := l.Work(); w > 0 && l.Stop == "" && !l.TimedOut {
 			work = append(work, w)
 		}
 		if l.Mode == "enforce" {

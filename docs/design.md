@@ -572,10 +572,10 @@ one line per job per run, kept 90 days with a size cap. **Proposed.** A line hol
 queue wait, run time, peak CPU and memory, the CPU ask and grant, the mean and p90 of the CPU samples and the share
 of samples above 90% of the grant (4.8.4), the job's CPU work in core-seconds (`workCpu`: the mean of its samples
 times its duration; absent with no samples), whether the job timed out (its timeout or the run deadline) and what
-stopped it before a verdict (`stop`: `timeout` or `run-deadline`; on a run line also `interrupt`, a signal), host
+stopped it before a verdict (`stop`: `timeout`, `run-deadline` or `interrupt`, a signal), host
 load (1 minute) at start and end, other load, pool
 capacities, the number of other leases held, the outcome class (pass, gate failure, load-affected, resource
-failure, machine-busy, not tested (§7.1; a job line a clock stopped is not tested too), cancelled at the deadline with
+failure, machine-busy, not tested (§7.1; a job line a clock or a signal stopped is not tested too), cancelled at the deadline with
 N of M jobs passed and K not started; `cancelled-deadline` is a class of a run in which a job also failed by itself,
 §4.8.5), in `observe` the delay
 and the grant `enforce` would have applied, the names of tests that failed in load-affected runs, and a `native`
@@ -585,9 +585,10 @@ logs or paths.
 `idem report [--since 7d] [--json]` prints per repo the runs that were not tested and why ("2 not tested: too
 slow"; also "interrupted" and "could not start"), and per job (a job's runs leave out its machine-busy, not-started and
 cancelled lines, which still count for its queue wait): p50 and p90 duration, the median CPU work of a run in
-core-seconds (runs a clock stopped did only part of theirs and are left out; a line older than `workCpu` uses its
-mean times its duration), queue wait, peak CPU and memory,
-overlap rate, load-affected rate, cancelled-at-deadline rate, machine-busy rate (and how often other load alone
+core-seconds (runs a clock or a signal stopped did only part of theirs and are left out, as are older lines marked
+`timedOut`; a line older than `workCpu` uses its mean times its duration), queue wait, peak CPU and memory,
+overlap rate, load-affected rate, cancelled-at-deadline rate (since 0.3.2 counting the runs not tested at
+`run-deadline`), machine-busy rate (and how often other load alone
 left less than the floor, `ceiling × capacity − other < floor`, as in 4.8.5), and how often the ceiling would have delayed a run. For grants it adds, per job: how many
 runs had a reduced grant and how many of those timed out, their median grant against ask, their p50 duration against the p50 of the job's
 unthrottled runs (no CPU limit, or not throttled; "none" when it has none), and how many runs fell in each row of the learned-ask table
