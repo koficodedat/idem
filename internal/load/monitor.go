@@ -512,6 +512,7 @@ func (m *Monitor) HostBusy() bool {
 type RunEnd struct {
 	OK          bool
 	Busy        bool // a job waited limits.queue and the run was refused
+	NotTested   bool // Docker could not start a job's container and no job failed (design §7.1)
 	DeadlineHit bool
 	Resource    bool
 	Passed      int
@@ -550,7 +551,7 @@ func (m *Monitor) Finish(e RunEnd) string {
 	m.mu.Lock()
 	busy, reduced := m.busy, slices.Contains(slices.Collect(maps.Values(m.reduced)), true)
 	m.mu.Unlock()
-	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
+	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, NotTested: e.NotTested, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
 		Outcome: out, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)

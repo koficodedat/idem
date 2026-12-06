@@ -225,8 +225,19 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	for _, j := range res.Live {
 		rec.Live = append(rec.Live, withSched(jobRec(j), mon))
 	}
-	if runner.IsPrecondition(runErr) || runner.IsNotTested(runErr) {
-		return out, runErr // nothing ran, or nothing that was tested: no record, nothing to post
+	if runner.IsPrecondition(runErr) {
+		return out, runErr // nothing ran: no record, nothing to post
+	}
+	if runner.IsNotTested(runErr) {
+		// Nothing tested: no record and nothing to post, but the metrics log hears of it, as of a refusal.
+		passed := 0
+		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
+			if j.OK {
+				passed++
+			}
+		}
+		mon.Finish(load.RunEnd{NotTested: true, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
+		return out, runErr
 	}
 	if mon.Enabled() {
 		passed, resource := 0, false

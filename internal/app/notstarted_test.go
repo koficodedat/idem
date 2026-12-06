@@ -1,10 +1,16 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/koficodedat/idem/internal/metrics"
+	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 // fakeDockerScript stands in for docker on linux/arm64 with the gate image present. The container of job "boot"
@@ -116,5 +122,46 @@ func TestStepExit127BesideAStartFailureIsAFailure(t *testing.T) {
 	runs, _ := e.store().Runs(sha)
 	if len(runs) != 1 || runs[0].OK || strings.Join(runs[0].Failed, ",") != "step" || strings.Join(runs[0].NotStarted, ",") != "boot" {
 		t.Errorf("run records %+v", runs)
+	}
+}
+
+// A not-tested run still writes its run line, as a refusal does, so `idem report` counts it: not started jobs and
+// its own class, never a gate failure (design §4.8.9).
+func TestNotTestedRunWritesItsRunLine(t *testing.T) {
+	e := setupEnv(t, nil, true)
+	e.useJobs("  boot: {steps: [{run: 'true'}]}\n")
+	head := e.mustGit("rev-parse", "HEAD")
+	bin := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(bin, []byte(fakeDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(filepath.Dir(e.work), "config")
+	_ = os.MkdirAll(filepath.Join(cfgDir, "idem"), 0o755)
+	if err := os.WriteFile(filepath.Join(cfgDir, "idem", "config.yml"), []byte("scheduler: observe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Dir(e.stateDir()))
+	var out strings.Builder
+	a, err := Open(e.work, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Docker.Bin = bin
+	a.sample = func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: 1, Mem: 4 << 30}}, nil
+	}
+	if _, err := a.Run(context.Background(), RunOptions{Sha: head, Parallel: 1}); !runner.IsNotTested(err) {
+		t.Fatalf("err %v, want not tested\n%s", err, out.String())
+	}
+	ls, _ := metrics.Read(filepath.Join(e.stateDir(), "metrics"), time.Now().Add(-time.Hour))
+	var run *metrics.Line
+	for i := range ls {
+		if ls[i].Kind == metrics.KindRun {
+			run = &ls[i]
+		}
+	}
+	if run == nil || run.Outcome != sched.OutcomeNotTested || run.JobsTotal != 1 || run.JobsNotStarted != 1 || run.JobsPassed != 0 {
+		t.Errorf("run line %+v", run)
 	}
 }
