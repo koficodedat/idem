@@ -228,13 +228,20 @@ func (d *CLI) classifyExit(ctx context.Context, name string, code int, err error
 		if n, cerr := strconv.Atoi(c); cerr == nil {
 			return n, nil
 		}
-	case (ierr == nil && st == "created") || (ierr != nil && isNoSuch(ierr)):
+	case (ierr == nil && st == "created") || (ierr != nil && noSuchContainer(ierr)):
 		if line == "" {
 			line = "no message"
 		}
 		return code, &StartError{Code: code, Msg: line}
 	}
 	return code, err
+}
+
+// noSuchContainer reports whether inspect failed because the container does not exist. It is narrower than isNoSuch:
+// a daemon that cannot be reached says "no such file or directory" about its socket.
+func noSuchContainer(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such object") || strings.Contains(msg, "no such container")
 }
 
 // lockedWriter lets a command's stdout and stderr share one writer.

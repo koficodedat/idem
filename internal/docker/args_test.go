@@ -189,3 +189,12 @@ func TestRunArgsCPUsPropertyLoop(t *testing.T) {
 		checkCPUsFlag(t, v, cpusFlag(v))
 	}
 }
+
+// FormatCPUs is safe on its own: values no machine has (+Inf, 1e300, NaN) give a clamped, valid number.
+func TestFormatCPUsClampsWhatNoMachineHas(t *testing.T) {
+	for v, want := range map[float64]string{math.Inf(1): "1048576", 1e300: "1048576", 9.3e16: "1048576", math.NaN(): "0.01", -1: "0.01"} {
+		if got := FormatCPUs(v); got != want {
+			t.Errorf("FormatCPUs(%v) = %q, want %q", v, got, want)
+		}
+	}
+}

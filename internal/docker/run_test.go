@@ -11,13 +11,20 @@ import (
 )
 
 // fakeDocker is a docker stand-in: `run` prints runErr to stderr and exits runCode; `inspect` prints state, or
-// fails with "No such object" when state is empty.
+// fails with "No such object" when state is empty, or with the rest of state when it starts with "!".
 func fakeDocker(t *testing.T, runCode, runErr, state string) *CLI {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "docker")
+	inspect := "echo '" + state + "'"
+	switch {
+	case state == "":
+		inspect = "echo 'Error: No such object: x' >&2; exit 1"
+	case strings.HasPrefix(state, "!"):
+		inspect = "echo '" + state[1:] + "' >&2; exit 1"
+	}
 	script := "#!/bin/sh\ncase \"$1\" in\n" +
 		"  run) echo 'job output'; printf '%s\\n' '" + runErr + "' >&2; exit " + runCode + " ;;\n" +
-		"  inspect) if [ -z '" + state + "' ]; then echo 'Error: No such object: x' >&2; exit 1; fi; echo '" + state + "' ;;\n" +
+		"  inspect) " + inspect + " ;;\n" +
 		"esac\nexit 0\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -25,23 +32,24 @@ func fakeDocker(t *testing.T, runCode, runErr, state string) *CLI {
 	return &CLI{Bin: bin, Host: "test"}
 }
 
-// `docker run` exits 125 for its own errors and 126 or 127 when the runtime could not start the command; a step
-// may exit with those codes too. Whether the container started (inspect says "exited") tells them apart.
+// `docker run` exits 125 for its own errors, and a step may exit 125, 126 or 127 itself. idem's containers run
+// with --init, so a missing or non-executable command is a started container that exited 127 or 126: the step's
+// own failure. Only a container that was never made, or was left in "created", did not start.
 func TestRunTellsAContainerThatNeverStartedFromAStepsExitCode(t *testing.T) {
 	tooPrecise := `invalid argument "1.5087000000000002" for "--cpus" flag: value is too precise`
-	noShell := `docker: Error response from daemon: failed to create task for container: exec: "sh": executable file not found in $PATH`
+	mountFailed := `docker: Error response from daemon: failed to create task for container: error mounting "/x" to rootfs at "/etc/passwd": not a directory`
 	for _, c := range []struct {
 		name, code, stderr, state string
 		want                      int
 		start                     string // the StartError message, "" when the step's own exit code
 	}{
 		{"docker refused a flag", "125", tooPrecise, "", 125, tooPrecise},
-		{"the runtime found no shell", "127", noShell, "created 127", 127, `Error response from daemon: failed to create task for container: exec: "sh": executable file not found in $PATH`},
-		{"the runtime could not exec", "126", "docker: Error response from daemon: permission denied", "created 126", 126, "Error response from daemon: permission denied"},
-		{"no container, 127", "127", "docker: Error response from daemon: no such image", "", 127, "Error response from daemon: no such image"},
+		{"the runtime could not set the container up", "125", mountFailed, "created 127", 125, `Error response from daemon: failed to create task for container: error mounting "/x" to rootfs at "/etc/passwd": not a directory`},
+		{"a container left in created", "127", "docker: Error response from daemon: exec failed", "created 127", 127, "Error response from daemon: exec failed"},
 		{"a step's own 125", "125", "", "exited 125", 125, ""},
 		{"a step's own 126", "126", "", "exited 126", 126, ""},
 		{"a step's own 127", "127", "sh: nosuch: not found", "exited 127", 127, ""},
+		{"no shell in the image (--init started)", "127", "[FATAL tini (7)] exec sh failed: No such file or directory", "exited 127", 127, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := fakeDocker(t, c.code, c.stderr, c.state)
@@ -71,6 +79,16 @@ func TestRun125AfterTheStartIsNotAStartError(t *testing.T) {
 	code, err := d.Run(context.Background(), RunSpec{Name: "idem-r-a-0", Image: "i", Script: "x", NetHolder: "h"}, &bytes.Buffer{})
 	var se *StartError
 	if code != 125 || err == nil || errors.As(err, &se) {
+		t.Errorf("code %d err %v", code, err)
+	}
+}
+
+// Docker failing to answer is not a container that never started: inspect's "no such file or directory" from the
+// socket must not read as "no such container".
+func TestRun125WithoutADaemonIsNotAStartError(t *testing.T) {
+	d := fakeDocker(t, "125", "docker: Cannot connect to the Docker daemon", "!Cannot connect to the Docker daemon at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: no such file or directory")
+	code, err := d.Run(context.Background(), RunSpec{Name: "idem-r-a-0", Image: "i", Script: "x", NetHolder: "h"}, &bytes.Buffer{})
+	if code != 125 || err == nil || IsStartError(err) {
 		t.Errorf("code %d err %v", code, err)
 	}
 }

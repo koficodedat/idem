@@ -116,6 +116,13 @@ func RunArgs(s RunSpec) []string {
 // ask is a raw float such as 1.5087000000000002 (design §4.8.4). Docker's CPU quota is no finer than 0.01 core
 // anyway. Rounding down never raises a limit, so one capped at the VM's CPUs stays within them.
 func FormatCPUs(cpus float64) string {
+	// Clamped first, so the int64 conversion below is always defined (+Inf, NaN, sizes no machine has).
+	switch {
+	case math.IsNaN(cpus) || cpus < 0.01:
+		return "0.01"
+	case cpus > maxFormatCPUs:
+		cpus = maxFormatCPUs
+	}
 	// The small nudge keeps a value such as 0.29, whose float times 100 is 28.999…, at 0.29.
 	n := int64(math.Floor(cpus*100 + 1e-9))
 	if n < 1 {
@@ -127,6 +134,9 @@ func FormatCPUs(cpus float64) string {
 	}
 	return strings.TrimSuffix(fmt.Sprintf("%d.%02d", whole, frac), "0")
 }
+
+// maxFormatCPUs is far above any machine's CPU count; FormatCPUs never formats more.
+const maxFormatCPUs = 1 << 20
 
 // LabelArgs turns labels into sorted --label flags.
 func LabelArgs(labels map[string]string) []string {
