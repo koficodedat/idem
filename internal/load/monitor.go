@@ -491,6 +491,9 @@ func (s *Slot) Done(e JobEnd) {
 	peak, busy, cpus := s.peak, s.sawBusy, s.cpus
 	l, adm := s.entry, s.adm
 	s.mu.Unlock()
+	if s.native {
+		cpus = nil // no container: polling read 0 for it, which says nothing of the CPU its processes used
+	}
 	if s.h != nil {
 		s.h.Release()
 	}

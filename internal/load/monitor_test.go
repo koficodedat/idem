@@ -356,3 +356,26 @@ func TestMostlyThrottledAskIsHeldAtThePoolCeiling(t *testing.T) {
 		t.Errorf("learned cpu ask %v, want 5.1", w.CPU)
 	}
 }
+
+// A native job has no container: the container samples polling takes for it read 0, which is no measure of the CPU
+// its processes used. Its usage has no samples, so a clock stop says "CPU use unknown", and its line no work.
+func TestNativeJobHasNoCPUSamples(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		m := newMon(t, nil, nil)
+		now := t0
+		m.Now = func() time.Time { return now }
+		s, _ := m.Enter(context.Background(), job("a"), native, nil)
+		for range 3 {
+			s.measured(sched.Pool{CPU: 2})
+		}
+		now = now.Add(10 * time.Second)
+		s.Done(JobEnd{TimedOut: true, Stop: "timeout"})
+		u, l := m.Usage("a"), lines(t, m)[0]
+		if native && (u.Samples != 0 || u.Work != 0 || l.WorkCPU != 0 || l.CPUMean != 0) {
+			t.Errorf("native: usage %+v, line work %v mean %v: want no samples", u, l.WorkCPU, l.CPUMean)
+		}
+		if !native && (u.Samples != 3 || u.Work != 20 || l.WorkCPU != 20) {
+			t.Errorf("container: usage %+v, line work %v: want 3 samples, 20 core-seconds", u, l.WorkCPU)
+		}
+	}
+}

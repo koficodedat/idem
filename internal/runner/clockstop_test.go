@@ -22,7 +22,7 @@ import (
 func busyCores(t *testing.T, mode userconfig.Mode, cpu float64) *load.Monitor {
 	t.Helper()
 	take := func(context.Context) (sched.Sample, error) {
-		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 64 << 30}, MemPressure: 2}, nil
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 64 << 30}, VMCap: sched.Pool{CPU: 12, Mem: 32 << 30}, MemPressure: 2}, nil
 	}
 	m := &load.Monitor{Mode: mode, Store: sched.Store{Dir: t.TempDir(), Sample: take, Spacing: time.Millisecond, PollMin: 5 * time.Millisecond,
 		PollMax: 20 * time.Millisecond, Heartbeat: 20 * time.Millisecond}, MetricsDir: t.TempDir(), Repo: "r", Sha: "abc", RunID: "R",
@@ -48,6 +48,7 @@ func runSlow(t *testing.T, mon *load.Monitor, names ...string) (*Result, error) 
 	o.Monitor = mon
 	ex := &blockExec{block: map[string]bool{"slow": true}, fail: map[string]int{"bad": 1}}
 	s := fakeSession(t, o, ex)
+	s.o.Native = false // the jobs stand for containers, which the monitor samples (a native job has no samples)
 	res, err := s.RunJobs(context.Background(), names)
 	mon.Finish(load.RunEnd{})
 	return res, err
