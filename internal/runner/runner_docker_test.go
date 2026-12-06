@@ -507,3 +507,50 @@ func TestBelowTheFloorIsMachineBusy(t *testing.T) {
 		t.Errorf("a container exists for a job that never started: %s", s)
 	}
 }
+
+// A learned CPU ask is a raw float: docker stats says 150.87%, the ask is 150.87/100 = 1.5087000000000002, and a
+// grant equal to the ask is not rounded for admission (design §4.8.3). The container still starts, with --cpus
+// rounded down to 1.5 (design §4.8.4), and the job passes.
+func TestLearnedFractionalAskStartsTheContainer(t *testing.T) {
+	n := dockerCPUs(t)
+	o, out := setup(t, "  unit:\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n")
+	mon, _ := otherLoadMon(t, n, 0, 20*time.Second)
+	percent := 150.87
+	ask := percent / 100
+	if got := strconv.FormatFloat(ask, 'f', -1, 64); got != "1.5087000000000002" {
+		t.Fatalf("fixture: the ask is %s", got)
+	}
+	now := time.Now()
+	for i := range 10 {
+		l := metrics.Line{Kind: metrics.KindJob, Repo: mon.Repo, Job: "unit", Mode: "enforce", Outcome: sched.OutcomePass,
+			PeakCPU: ask, CPUMean: ask, CPUP90: ask, PeakMem: 64 << 20, At: now.Add(-time.Duration(i+1) * time.Minute)}
+		if err := metrics.Append(mon.MetricsDir, l, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o.Monitor, o.Keep = mon, true
+	t.Cleanup(func() { removeKept(t, o.RunID) })
+	res, err := Run(context.Background(), o)
+	mon.Finish(load.RunEnd{OK: err == nil && res.OK})
+	if err != nil || !res.OK {
+		t.Fatalf("%v %+v\n%s\n%s", err, res, out, readLog(t, o.LogDir, "unit"))
+	}
+	if a, _ := mon.Admission("unit"); a.Ask.CPU != ask || a.Grant.CPU != ask || !a.Limited {
+		t.Fatalf("fixture: admitted %+v, want ask and grant %v", a, ask)
+	}
+	ids, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=idem-"+o.RunID+"-unit-").Output()
+	if err != nil || len(strings.Fields(string(ids))) == 0 {
+		t.Fatalf("no kept container for unit: %v", err)
+	}
+	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}}", strings.Fields(string(ids))[0]).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(insp)); got != "1500000000" {
+		t.Errorf("NanoCpus = %s, want 1500000000", got)
+	}
+	if !strings.Contains(readLog(t, o.LogDir, "unit"), "IDEM_CPUS=1\n") {
+		t.Errorf("log:\n%s", readLog(t, o.LogDir, "unit"))
+	}
+}
+

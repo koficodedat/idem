@@ -2,8 +2,11 @@
 package docker
 
 import (
+	"fmt"
+	"math"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // NetHolderImage runs the per-run network holder: busybox 1.37, pinned by index digest. It only needs `ip`
@@ -76,7 +79,7 @@ func RunArgs(s RunSpec) []string {
 		args = append(args, "--shm-size", s.Shm)
 	}
 	if s.CPUs > 0 {
-		args = append(args, "--cpus", strconv.FormatFloat(s.CPUs, 'f', -1, 64))
+		args = append(args, "--cpus", FormatCPUs(s.CPUs))
 	}
 	if s.MemoryBytes > 0 {
 		args = append(args, "--memory", strconv.FormatInt(s.MemoryBytes, 10)+"b")
@@ -106,6 +109,23 @@ func RunArgs(s RunSpec) []string {
 	}
 	// The image's ENTRYPOINT is replaced, so `sh -c` runs the step itself whatever the image declares.
 	return append(args, "--entrypoint", "sh", s.Image, "-c", s.Script)
+}
+
+// FormatCPUs is the --cpus value for a positive CPU limit: rounded down to 0.01 core, and never below 0.01.
+// Docker refuses a value with more than nine decimals ("value is too precise"), and a grant equal to a learned
+// ask is a raw float such as 1.5087000000000002 (design §4.8.4). Docker's CPU quota is no finer than 0.01 core
+// anyway. Rounding down never raises a limit, so one capped at the VM's CPUs stays within them.
+func FormatCPUs(cpus float64) string {
+	// The small nudge keeps a value such as 0.29, whose float times 100 is 28.999…, at 0.29.
+	n := int64(math.Floor(cpus*100 + 1e-9))
+	if n < 1 {
+		n = 1
+	}
+	whole, frac := n/100, n%100
+	if frac == 0 {
+		return strconv.FormatInt(whole, 10)
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%d.%02d", whole, frac), "0")
 }
 
 // LabelArgs turns labels into sorted --label flags.

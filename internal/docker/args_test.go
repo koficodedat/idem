@@ -1,9 +1,12 @@
 package docker
 
 import (
+	"math"
+	"math/rand/v2"
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -98,5 +101,91 @@ func TestRunArgsResourceLimits(t *testing.T) {
 	// The limits come before the image so docker reads them as options.
 	if strings.Index(joined, "--memory") > strings.Index(joined, "i@sha256:aa") {
 		t.Errorf("limits after the image: %s", joined)
+	}
+}
+
+// cpusFlag is the --cpus value RunArgs gives a container limited to cpus ("" without the flag).
+func cpusFlag(cpus float64) string {
+	args := RunArgs(RunSpec{Name: "n", Image: "i@sha256:aa", Script: "x", NetHolder: "h", CPUs: cpus})
+	for i, a := range args {
+		if a == "--cpus" && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// checkCPUsFlag asserts what Docker needs of a --cpus value made from v: at most two decimals, never 0, and parsed
+// back within 0.01 below v (rounded down), or 0.01 for anything smaller.
+func checkCPUsFlag(t *testing.T, v float64, got string) {
+	t.Helper()
+	if _, frac, ok := strings.Cut(got, "."); ok && len(frac) > 2 {
+		t.Errorf("--cpus %s for %v: more than two decimals", got, v)
+	}
+	p, err := strconv.ParseFloat(got, 64)
+	if err != nil {
+		t.Fatalf("--cpus %q for %v: %v", got, v, err)
+	}
+	want := math.Max(v, 0.01)
+	if p < 0.01 || p > want+1e-9 || p <= want-0.01 {
+		t.Errorf("--cpus %s for %v: want within 0.01 at or below %v", got, v, want)
+	}
+}
+
+// A learned CPU ask is a raw float and Docker refuses more than nine decimals ("value is too precise"): the flag is
+// rounded down to 0.01 core whatever the grant (design §4.8.4).
+func TestRunArgsRoundsCPUsDownToHundredths(t *testing.T) {
+	for _, c := range []struct {
+		v    float64
+		want string
+	}{
+		{1.5087000000000002, "1.5"},
+		{3.0288999999999997, "3.02"},
+		{1.3466999999999998, "1.34"},
+		{4.2 * 0.7212, "3.02"},
+		{2.5, "2.5"},
+		{4, "4"},
+		{0.85, "0.85"},
+		{0.29, "0.29"}, // 0.29 × 100 is 28.999…: a plain floor would give 0.28
+		{1.51, "1.51"},
+		{0.001, "0.01"}, // never below Docker's 0.01, never 0
+		{0.0099, "0.01"},
+		{1e-300, "0.01"},
+	} {
+		got := cpusFlag(c.v)
+		if got != c.want {
+			t.Errorf("--cpus for %v = %q, want %q", c.v, got, c.want)
+		}
+		checkCPUsFlag(t, c.v, got)
+	}
+}
+
+// Limits caps the CPU limit at the Docker VM's CPU count; rounding down keeps it there, even from just below.
+func TestRunArgsCPUsStayWithinTheVM(t *testing.T) {
+	for _, n := range []float64{1, 4, 12, 16} {
+		if got := cpusFlag(n); got != strconv.Itoa(int(n)) {
+			t.Errorf("--cpus for a limit of the VM's %v CPUs = %q", n, got)
+		}
+		for _, v := range []float64{n - 1e-12, math.Nextafter(n, 0), n - 0.004} {
+			if p, _ := strconv.ParseFloat(cpusFlag(v), 64); p > n {
+				t.Errorf("--cpus for %v = %v, above the VM's %v CPUs", v, p, n)
+			}
+		}
+	}
+}
+
+// cpusSamples are 200 seeded random limits between 0.01 and 16 cores, the same on every run.
+func cpusSamples() []float64 {
+	r := rand.New(rand.NewPCG(4, 8))
+	out := make([]float64, 200)
+	for i := range out {
+		out[i] = 0.01 + r.Float64()*15.99
+	}
+	return out
+}
+
+func TestRunArgsCPUsPropertyLoop(t *testing.T) {
+	for _, v := range cpusSamples() {
+		checkCPUsFlag(t, v, cpusFlag(v))
 	}
 }

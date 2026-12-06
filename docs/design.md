@@ -438,7 +438,9 @@ The run clock and the queue limit are in 4.8.5.
   log, 4.8.9), as before. The CPU ask is learned from the runs' CPU **use**, not their peak, and from what each run
   was granted (below). With no history, a default per job type applies. **Proposed.**
 - The container gets `--cpus=<grant>` and `--memory` at 125% of the memory ask (memory is never reduced).
-  **Proposed.** A container with a guessed weight stays uncapped.
+  **Proposed.** A container with a guessed weight stays uncapped. The `--cpus` value is rounded down to 0.01 core
+  (at least 0.01) at the Docker boundary, whatever the grant, since Docker refuses more than nine decimals and a
+  grant equal to a learned ask is a raw float.
 - `init` ties Playwright's worker count to the CPU weight rather than a fixed number: the generated e2e step passes
   `--workers "${IDEM_CPUS:-2}"`, and idem sets `IDEM_CPUS` to the whole number of cores in a container job's
   **grant** (at least 1) in `enforce` only (in `observe` a job sees nothing new; native steps and `idem lock`

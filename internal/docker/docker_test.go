@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -255,3 +256,29 @@ func TestReapRemovesDeadRunsVolume(t *testing.T) {
 		d.Remove(ctx, nil, []string{vol})
 	}
 }
+
+// Every 10th sample of the property loop goes through a real `docker run`: only Docker says which --cpus values it
+// takes. Each limit is first capped at the VM's CPUs, as Limits does.
+func TestDockerTakesEveryCPUsFlag(t *testing.T) {
+	_, _, ctx := setup(t)
+	out, err := exec.CommandContext(ctx, "docker", "info", "-f", "{{.NCPU}}").Output()
+	if err != nil {
+		t.Skipf("docker unavailable: %v", err)
+	}
+	ncpu, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range cpusSamples() {
+		v = min(v, ncpu)
+		flag := cpusFlag(v)
+		checkCPUsFlag(t, v, flag)
+		if i%10 != 0 {
+			continue
+		}
+		if b, err := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--cpus", flag, busybox, "true").CombinedOutput(); err != nil {
+			t.Errorf("docker refused --cpus %s (from %v): %v %s", flag, v, err, b)
+		}
+	}
+}
+
