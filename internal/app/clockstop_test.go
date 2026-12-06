@@ -10,20 +10,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/sched"
 )
 
 // slowDockerScript stands in for docker on linux/arm64 with the gate image present. The container of job "hang" runs
 // until idem kills a container (`docker kill` leaves a mark next to the script), then exits 137, as a killed container
-// does. The container of job "bad" exits 3 by itself. Any other container exits 0. A file "started" next to the script
-// says a hang container is running.
+// does. The container of job "bad" exits 3 by itself. Any other container exits 0. Copying job "copy"'s artifacts out
+// takes 2 s. A file "started" next to the script says a hang container is running.
 const slowDockerScript = `#!/bin/sh
 here=$(dirname "$0")
 case "$1" in
   version) echo linux/arm64 ;;
   exec) echo "default dev idem0" ;;
   kill) touch "$here/killed" ;;
+  cp) case "$2" in *-copy-[0-9]*:*) sleep 2 ;; esac ;;
   run)
     case "$*" in
       *--detach*) ;;
@@ -296,5 +298,72 @@ func TestJobTimeoutWithTheSchedulerOffIsAFailure(t *testing.T) {
 	}
 	if runs, _ := e.store().Runs(sha); len(runs) != 1 || runs[0].OK {
 		t.Errorf("run records %+v", runs)
+	}
+}
+
+// useRunLimit commits jobs with limits.run 1s and pushes them, so GitHub has the commit.
+func (e *env) useRunLimit(jobs string) string {
+	e.t.Helper()
+	cfg := "version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  index: " + fakeDigest + "\n  platforms: {linux/arm64: " + fakeDigest + "}\nlimits: {run: 1s}\njobs:\n" + jobs
+	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte(cfg), 0o644)
+	e.mustGit("commit", "-q", "-am", "run limit")
+	e.mustGit("push", "-q", "--no-verify", "origin", "main")
+	return e.mustGit("rev-parse", "HEAD")
+}
+
+// In observe a wait for an exclusive lock counts against limits.run. When the run reaches it while the only job still
+// waits for the lock, no job worked or failed: not tested, exit 3, nothing posted or recorded (design §7.1).
+func TestRunDeadlineDuringALockWaitIsNotTested(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e, _ := slowEnv(t, gh, "scheduler: observe\n", "  a: {steps: [{run: 'true'}]}\n")
+	sha := e.useRunLimit("  locked: {exclusive: shared, steps: [{run: 'true'}]}\n")
+	rel, err := lock.Acquire(context.Background(), filepath.Join(e.stateDir(), "locks"), "shared",
+		lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, func(lock.Holder) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+
+	code, out := e.idemRun("scheduler: observe\n")
+	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: the run reached limits.run before locked started") {
+		t.Fatalf("idem run exited %d, want 3:\n%s", code, out)
+	}
+	if gh.count() != 0 {
+		t.Errorf("posted %v", gh.posts)
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+		t.Errorf("run records written: %+v", runs)
+	}
+	if run := e.metricsRun(); run == nil || run.Outcome != sched.OutcomeNotTested || run.Stop != "run-deadline" {
+		t.Errorf("run line %+v", run)
+	}
+}
+
+// When limits.run falls while idem copies the artifacts of a job whose steps passed, and the copy succeeds, every job
+// passed: in observe the run passes and posts success; with the scheduler off it fails as before.
+func TestRunDeadlineDuringAnArtifactCopy(t *testing.T) {
+	for _, c := range []struct {
+		mode  string
+		code  int
+		state string
+	}{
+		{"scheduler: observe\n", 0, "success"},
+		{schedulerOff, 1, "failure"},
+	} {
+		t.Run(strings.TrimSpace(c.mode), func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			e, _ := slowEnv(t, gh, c.mode, "  a: {steps: [{run: 'true'}]}\n")
+			sha := e.useRunLimit("  copy: {artifacts: [out/], steps: [{run: 'true'}]}\n")
+			code, out := e.idemRun(c.mode)
+			if code != c.code {
+				t.Fatalf("idem run exited %d, want %d:\n%s", code, c.code, out)
+			}
+			if gh.count() != 1 || gh.posts[0]["state"] != c.state {
+				t.Errorf("posts %v, want one %s", gh.posts, c.state)
+			}
+			if runs, _ := e.store().Runs(sha); len(runs) != 1 || runs[0].OK != (c.code == 0) {
+				t.Errorf("run records %+v", runs)
+			}
+		})
 	}
 }

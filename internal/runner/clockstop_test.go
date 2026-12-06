@@ -3,12 +3,14 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/sample"
@@ -177,6 +179,57 @@ func TestSlowErrorNamesEachJob(t *testing.T) {
 	}}
 	want := "not tested: too slow on this machine: e2e ran 8m0s with 5.9 of 12.0 cores; unit ran 1m10s, CPU use unknown when the run reached limits.run"
 	if e.Error() != want || e.Stop() != StopRunDeadline {
+		t.Errorf("%q, stop %s", e.Error(), e.Stop())
+	}
+}
+
+// slowFinishExec passes every step at once and holds finish (copying artifacts, say) for hold, then returns nil:
+// the context it gets is not the one that ends the wait, as containerExec.finish copies past a cancel.
+type slowFinishExec struct{ hold time.Duration }
+
+func (slowFinishExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	return 0, nil
+}
+
+func (f slowFinishExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	time.Sleep(f.hold)
+	return nil, nil
+}
+
+// Design §7.1: when limits.run falls while idem finishes a job whose steps passed and the finish still succeeds, every
+// job passed and its outputs are complete: with the scheduler on the run passes, as limits.run is no verdict. With the
+// scheduler off it is the deadline failure it was.
+func TestDeadlineWhileFinishingAPassedJob(t *testing.T) {
+	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {a: {steps: [{run: x}]}}\n"
+	for _, c := range []struct {
+		name string
+		mon  func(t *testing.T) *load.Monitor
+		pass bool
+	}{
+		{"observe", func(t *testing.T) *load.Monitor { return busyCores(t, userconfig.Observe, 1) }, true},
+		{"off", func(*testing.T) *load.Monitor { return nil }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := sessionOptions(t, yaml)
+			o.Monitor = c.mon(t)
+			s := fakeSession(t, o, slowFinishExec{hold: 500 * time.Millisecond})
+			res, err := s.RunJobs(context.Background(), nil)
+			o.Monitor.Finish(load.RunEnd{})
+			if c.pass && (err != nil || !res.OK) {
+				t.Errorf("err %v, ok %v: every job passed and finished", err, res.OK)
+			}
+			if !c.pass && (!errors.Is(err, ErrRunDeadline) || res.OK) {
+				t.Errorf("off: err %v, ok %v: want the deadline failure as before", err, res.OK)
+			}
+		})
+	}
+}
+
+// When limits.run kept every job from starting and none failed, the run is not tested and says which jobs never
+// started; its stop is the run deadline.
+func TestSlowErrorForJobsThatNeverStarted(t *testing.T) {
+	e := &SlowError{NotStarted: []string{"a", "b"}}
+	if e.Error() != "not tested: too slow on this machine: the run reached limits.run before a, b started" || e.Stop() != StopRunDeadline {
 		t.Errorf("%q, stop %s", e.Error(), e.Stop())
 	}
 }

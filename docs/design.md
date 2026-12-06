@@ -496,9 +496,15 @@ a job still working, which the run stops, is recorded as **cancelled** and is no
 start of its first step's container (a native job's first step process) to the release of its lease. Time in
 which every unfinished job of the run is queued, for the machine or for an exclusive lock, is not counted: the
 clock pauses and resumes. Before this amendment the clock started at the run's first admission and kept running
-while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. Now the run
-deadline can fall only while a job is working. It stops the working jobs; a job still queued at that moment is
-recorded as **not started** and is never named in the failure status. **Proposed.**
+while a later job queued, so `limits.run` (9m) could end a run whose last job was still in a 15m queue. In `enforce`
+the run deadline can now fall only while a job is working, and a run's wall time is at most `limits.run` of work plus
+`limits.queue` per wait. The deadline stops the working jobs; a job still queued at that moment is recorded as **not
+started** and is never named in the failure status. **Proposed.** In `off` and `observe` the clock is unchanged: it
+starts with the run, so a wait for an exclusive lock counts against `limits.run`, and the deadline can fall while no
+job works (in such a wait, or while idem copies a finished job's artifacts). That is what bounds such a wait there:
+`limits.queue` bounds lock waits in `enforce`, where a holder that never lets go would otherwise hold the push forever
+(owner, 2026-12-05), and, in `observe`, only for a post-deploy target, whose clock leaves lock waits out (§4.9). The
+image pull stays outside the clock in every mode (§4.2).
 
 **A clock stop is not tested** (0.3.2). In `observe` and `enforce`, a job stopped by its own `timeout` or by the run
 deadline is **not tested**, not a failure, and is never named in `failed:`. How long a job takes depends on the
@@ -511,12 +517,11 @@ with 5.9 of 12.0 cores" (it says "CPU use unknown" when no sample was taken). A 
 stopped one makes an ordinary failed run (exit 1, failure posted naming only that job); the last line lists the
 stopped job as "too slow, not tested" and the run record lists it under `slow`. Until idem can tell a hang from a slow
 job (a later release), **a job that hangs is not tested too**: its timeout still stops it, the push is still blocked
-(exit 3) and no pass is recorded, so a hang never passes. With the scheduler `off` a clock stop stays a failure. A run's wall time is then at most `limits.run` of work plus `limits.queue`
-per wait. In `off` and `observe` the clock is unchanged: it starts with the run, so a wait for an exclusive lock
-counts against `limits.run`. That is what bounds such a wait there: `limits.queue` bounds lock waits in `enforce`,
-where a holder that never lets go would otherwise hold the push forever (owner, 2026-12-05), and, in `observe`, only
-for a post-deploy target, whose clock leaves lock waits out (§4.9). The image pull stays outside the clock in every
-mode (§4.2).
+(exit 3) and no pass is recorded, so a hang never passes. When the run deadline falls while **no job works**, the
+same rule holds: if every job had passed and idem was only finishing the last one (copying its artifacts), the run
+**passes**; if the deadline kept jobs from starting (a lock wait in `observe`) and no job failed, the run is **not
+tested** ("not tested: too slow on this machine: the run reached limits.run before e2e started", `stop:
+run-deadline`). With the scheduler `off` a clock stop stays a failure, wherever it falls.
 
 #### 4.8.6 Failure classes
 
@@ -915,6 +920,7 @@ failing by itself, a run with such a job is **not tested**: like a precondition 
 record, posts nothing, and exits 2, saying what Docker said. Beside a real failure the run is an ordinary failed run
 that lists the job as not started. A memory-kill retry whose container cannot start is not tested too, and its
 reason keeps the kill: one kill is never the verdict in `enforce` (§4.8.6).
+
 **Clock stops and interrupts are not tested** (0.3.2). With the scheduler on (`observe` or `enforce`), a job stopped by
 its own `timeout` or by `limits.run` is not named in `failed:`: the machine's speed is not the code's verdict. With no
 job failing by itself, the run writes no run or pass record, posts nothing (an earlier status stands) and exits 3, as
@@ -923,7 +929,9 @@ cores (§4.8.5). Beside a real failure the run is an ordinary failed run that li
 hangs is stopped by its timeout and so is not tested too, until idem can detect a hang; the push is still blocked and
 no pass is recorded. A run that Ctrl-C, SIGTERM or SIGHUP (a closed terminal, an agent's tool timeout killing `git
 push`) interrupts is not tested in every mode: no run or pass record, nothing posted, exit 2. With the scheduler
-`off` a clock stop is a failure, as before.
+`off` a clock stop is a failure, as before. If `limits.run` falls while no job works, the run passes when every job
+had passed (idem was copying artifacts) and is not tested when the deadline kept jobs from starting and none failed.
+
 A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't hold a status for it). Posted with the user's GitHub token (`GH_TOKEN`, else `gh auth token`). Post-deploy targets post their own contexts, `idem/<target>` (§4.9); this section's `idem` is unchanged.
 
 ### 7.2 After posting

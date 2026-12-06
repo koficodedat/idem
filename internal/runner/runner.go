@@ -219,6 +219,9 @@ func IsNotTested(err error) bool {
 // A job that hangs ends here too until idem can tell a hang from a slow job; the push is still blocked.
 type SlowError struct {
 	Jobs []JobResult // the stopped jobs, in config order
+	// NotStarted: limits.run fell while no job worked (idem finishing a passed job, a lock wait in observe) and kept
+	// these from starting. Set only when Jobs is empty.
+	NotStarted []string
 }
 
 func (e *SlowError) Error() string {
@@ -229,6 +232,9 @@ func (e *SlowError) Error() string {
 			p += " when the run reached limits.run"
 		}
 		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "the run reached limits.run before "+strings.Join(e.NotStarted, ", ")+" started")
 	}
 	return "not tested: too slow on this machine: " + strings.Join(parts, "; ")
 }
@@ -244,6 +250,9 @@ func (e *SlowError) Names() []string {
 
 // Stop is the run's stop for the metrics log: StopRunDeadline when limits.run stopped a job, else StopTimeout.
 func (e *SlowError) Stop() string {
+	if len(e.Jobs) == 0 {
+		return StopRunDeadline
+	}
 	for _, j := range e.Jobs {
 		if j.Stop == StopRunDeadline {
 			return StopRunDeadline
