@@ -155,7 +155,11 @@ func AcquireEvery(ctx context.Context, dir, name string, me Holder, alive Alive,
 		if now := time.Now(); lastNote.IsZero() || now.Sub(lastNote) >= remindEvery {
 			who := "a run starting up"
 			if holder != nil {
-				who = fmt.Sprintf("%s @ %s, pid %d", holder.Repo, short(holder.Sha), holder.PID)
+				who = holder.Repo
+				if holder.Sha != "" {
+					who += " @ " + short(holder.Sha)
+				}
+				who += fmt.Sprintf(", pid %d", holder.PID)
 			}
 			note(fmt.Sprintf("waiting for %s (%s, %s so far)", name, who, time.Since(started).Round(time.Second)))
 			lastNote = now

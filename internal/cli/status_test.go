@@ -31,6 +31,9 @@ func TestQueuedLineNamesTheJobAndCommit(t *testing.T) {
 			"queued: alpha e2e @ 5555555, heavy lane position 1: waiting for beta e2e @ 3f1c2ab to run alone: its memory ask is over the ceiling (idem load shows who has it)"},
 		{load.WaiterView{Position: 2, Lane: "heavy", LanePosition: 2, Repo: "alpha", Sha: "6666666ffff", Since: since},
 			"queued: alpha @ 6666666 is waiting for the machine, heavy lane position 2 (idem load shows who has it)"},
+		// A waiter with no commit (`idem lock`) prints no " @ ".
+		{load.WaiterView{Position: 1, Repo: "alpha", Job: "h2", Since: since},
+			"queued: alpha h2 is waiting for the machine, position 1 (idem load shows who has it)"},
 	}
 	for _, c := range cases {
 		if got := queuedLine(c.q); got != c.want {

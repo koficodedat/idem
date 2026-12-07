@@ -248,6 +248,22 @@ func TestHeavyHolderAliveKeepsItsLock(t *testing.T) {
 	}
 }
 
+// A holder with no commit (`idem lock`) is named without " @ ".
+func TestWaitNoteSkipsAnEmptySha(t *testing.T) {
+	dir := t.TempDir()
+	writeHolder(t, dir, Holder{PID: 1, RunID: "other", Repo: "alpha", Since: time.Now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	var notes []string
+	if release, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, pidAlive, func(s string) { notes = append(notes, s) }); err == nil {
+		release()
+		t.Fatal("took a held lock")
+	}
+	if len(notes) == 0 || !strings.HasPrefix(notes[0], "waiting for e2e (alpha, pid 1, ") {
+		t.Errorf("notes %q", notes)
+	}
+}
+
 func TestAcquireWaitsForLiveHolder(t *testing.T) {
 	dir := t.TempDir()
 	writeHolder(t, dir, Holder{PID: 1, RunID: "other", Repo: "alpha", Sha: "1234567890", Since: time.Now()})
