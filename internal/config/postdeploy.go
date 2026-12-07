@@ -89,8 +89,12 @@ type Match struct {
 // Entry compares the first capture group of Pattern over File and over the hosted page.
 type Entry struct{ File, Pattern string }
 
-// Health reads a JSON field (default "sha") from Path on the hosted site.
-type Health struct{ Path, Field string }
+// Health reads a JSON object from Path on the hosted site. Its Field (default "sha") must name this commit, and each
+// field of Expect must be there and equal its value: a bool, a number or a string, with its type.
+type Health struct {
+	Path, Field string
+	Expect      map[string]any
+}
 
 // DefaultHealthField is the JSON field a Health check reads when none is set.
 const DefaultHealthField = "sha"
@@ -372,8 +376,32 @@ func validateMatch(at string, m *Match) error {
 			return fmt.Errorf("%s.entry.pattern: needs a capture group", at)
 		}
 	}
-	if m.Health != nil && !strings.HasPrefix(m.Health.Path, "/") {
-		return fmt.Errorf("%s.health.path: %q must start with /", at, m.Health.Path)
+	if m.Health != nil {
+		if !strings.HasPrefix(m.Health.Path, "/") {
+			return fmt.Errorf("%s.health.path: %q must start with /", at, m.Health.Path)
+		}
+		return validateExpect(at+".health.expect", m.Health.Expect)
+	}
+	return nil
+}
+
+// validateExpect allows top-level fields with scalar values only: a value is compared, never searched.
+func validateExpect(at string, expect map[string]any) error {
+	if expect == nil {
+		return nil
+	}
+	if len(expect) == 0 {
+		return fmt.Errorf("%s: name at least one field, as in expect: { ok: true }, or leave expect out", at)
+	}
+	for _, k := range slices.Sorted(maps.Keys(expect)) {
+		if k == "" {
+			return fmt.Errorf("%s: a field name is empty", at)
+		}
+		switch expect[k].(type) {
+		case bool, string, int, float64:
+		default:
+			return fmt.Errorf("%s.%s: want true, false, a number or a string", at, k)
+		}
 	}
 	return nil
 }

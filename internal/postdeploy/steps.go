@@ -227,7 +227,7 @@ func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *mat
 		if field == "" {
 			field = config.DefaultHealthField
 		}
-		if ok, msg := CheckHealth(body, field, a.in.Subject.Sha); !ok {
+		if ok, msg := CheckHealth(body, field, m.Health.Expect, a.in.Subject.Sha); !ok {
 			return msg, nil
 		}
 	}

@@ -1014,6 +1014,44 @@ func TestRunCommentTextIsExpanded(t *testing.T) {
 	}
 }
 
+// A health check with expect: a site that is up and names this commit but is not ok is no match, and the status says
+// why in a few words. A non-2xx answer is no match either, whatever its body.
+func TestRunHealthExpect(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		code       int
+		exit       int
+		reason     string
+	}{
+		{"ok", `{"ok":true,"sha":"aaaaaaa"}`, 0, 0, ""},
+		{"not ok", `{"ok":false,"sha":"aaaaaaa"}`, 0, 2, `health field "ok" is false, want true; target timeout`},
+		{"no ok", `{"sha":"aaaaaaa"}`, 0, 2, `health response has no "ok" field; target timeout`},
+		{"not JSON", `up`, 0, 2, `health response is not JSON; target timeout`},
+		{"503 with ok", `{"ok":true,"sha":"aaaaaaa"}`, 503, 2, `hosted /api/health answered HTTP 503; target timeout`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tg := previewTarget()
+			tg.Steps[3].Match = &config.Match{Health: &config.Health{Path: "/api/health", Field: "sha", Expect: map[string]any{"ok": true}}}
+			r := newRig(tg)
+			r.realSleeps(50 * time.Millisecond)
+			r.site.pages["https://pr-7.example.dev/api/health"] = tc.body
+			if tc.code != 0 {
+				r.site.status["https://pr-7.example.dev/api/health"] = tc.code
+			}
+			o := Run(context.Background(), r.in)
+			if o.Exit != tc.exit {
+				t.Fatalf("outcome %+v", o)
+			}
+			if tc.exit == 0 {
+				return
+			}
+			if reason := lastDesc(t, r.log).Reason; !strings.HasPrefix(reason, tc.reason) {
+				t.Errorf("status reason %q, want it to start %q", reason, tc.reason)
+			}
+		})
+	}
+}
+
 // A comment with the text by someone other than the step's author never releases the wait: the target times out,
 // not tested, and runs no job. The status reason carries no login; the person is told whose comment was skipped.
 func TestRunForgedCommentDoesNotReleaseTheWait(t *testing.T) {

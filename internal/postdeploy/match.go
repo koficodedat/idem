@@ -3,7 +3,9 @@ package postdeploy
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -56,11 +58,26 @@ func capture(re *regexp.Regexp, b []byte) (string, bool) {
 	return string(m[1]), true
 }
 
-// CheckHealth reads field from the JSON body. Its value must be a prefix of sha, at least 7 characters long.
-func CheckHealth(body []byte, field, sha string) (ok bool, msg string) {
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
+// CheckHealth reads the JSON object in body. Each field of expect must be there and equal its value, with its JSON
+// type, and field must hold a prefix of sha, at least 7 characters long. The expected fields are checked first, in
+// name order: a site that says it is not ok says the most.
+func CheckHealth(body []byte, field string, expect map[string]any, sha string) (ok bool, msg string) {
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
 		return false, "health response is not JSON"
+	}
+	doc, isObject := parsed.(map[string]any)
+	if !isObject {
+		return false, "health response is not a JSON object"
+	}
+	for _, k := range slices.Sorted(maps.Keys(expect)) {
+		got, found := doc[k]
+		switch {
+		case !found:
+			return false, fmt.Sprintf("health response has no %q field", k)
+		case !sameJSON(got, expect[k]):
+			return false, fmt.Sprintf("health field %q is %s, want %s", k, shown(got), shown(expect[k]))
+		}
 	}
 	v, found := doc[field]
 	if !found {
@@ -77,4 +94,32 @@ func CheckHealth(body []byte, field, sha string) (ok bool, msg string) {
 		return false, fmt.Sprintf("health sha %s is not this commit (%s…)", quote(s), short(sha))
 	}
 	return true, ""
+}
+
+// sameJSON reports whether a decoded JSON value equals an expected one from the config: a bool, a string or a number
+// (an int from YAML equals the same float64 from JSON).
+func sameJSON(got, want any) bool {
+	switch w := want.(type) {
+	case int:
+		g, isNum := got.(float64)
+		return isNum && g == float64(w)
+	case float64:
+		g, isNum := got.(float64)
+		return isNum && g == w
+	case bool, string:
+		return got == want
+	}
+	return false
+}
+
+// shown is a JSON value for a message: a string quoted, anything else as JSON; either cut to maxQuoted characters.
+func shown(v any) string {
+	if s, isStr := v.(string); isStr {
+		return quote(s)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "an unreadable value"
+	}
+	return clip(string(b), maxQuoted)
 }

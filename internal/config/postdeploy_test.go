@@ -120,6 +120,12 @@ func TestPostDeployErrors(t *testing.T) {
 		{"author not a login", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: \"alpha beta\"}\n"), `post-deploy.alpha.steps[1].wait.author: "alpha beta" is not a GitHub login`},
 		{"author empty login", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: [alpha, \"\"]}\n"), `post-deploy.alpha.steps[1].wait.author: "" is not a GitHub login`},
 		{"author placeholder", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: \"{pr}\"}\n"), `post-deploy.alpha.steps[1].wait.author: "{pr}" is not a GitHub login`},
+		{"expect empty", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {}}}\n"), "post-deploy.alpha.steps[0].match.health.expect: name at least one field"},
+		{"expect a list", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: [ok]}}\n"), "post-deploy.alpha.steps[0]: match: "},
+		{"expect a nested value", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: {a: 1}}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
+		{"expect a list value", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: [1]}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
+		{"expect null", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: null}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
+		{"expect empty key", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {\"\": true}}}\n"), `post-deploy.alpha.steps[0].match.health.expect: a field name is empty`},
 		{"author mapping", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: {login: alpha}}\n"), "post-deploy.alpha.steps[1]: wait: author: one login or a list of logins"},
 		{"match none", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {}\n"), "post-deploy.alpha.steps[0].match: "},
 		{"bad pattern", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {entry: {file: a, pattern: '('}}\n"), "post-deploy.alpha.steps[0].match.entry.pattern: "},
@@ -173,6 +179,19 @@ func TestPostDeployWaitURLValid(t *testing.T) {
 	y := pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - wait: {url: \"https://{sha7}.example.dev/up\"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
 	if _, err := Parse([]byte(y)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// expect keeps each value's YAML type: true is a bool, "true" a string, 2 a number.
+func TestPostDeployHealthExpect(t *testing.T) {
+	y := pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /api/health, field: build, expect: {ok: true, status: \"true\", v: 2, w: 1.5}}}\n      - jobs: [e2e-hosted]\n")
+	c, err := Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &Health{Path: "/api/health", Field: "build", Expect: map[string]any{"ok": true, "status": "true", "v": 2, "w": 1.5}}
+	if got := c.Targets["alpha"].Steps[0].Match.Health; !reflect.DeepEqual(got, want) {
+		t.Errorf("health = %#v, want %#v", got, want)
 	}
 }
 

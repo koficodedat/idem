@@ -57,10 +57,58 @@ func TestCheckHealth(t *testing.T) {
 		{"default field name unused", `{"sha":"9a0b1c2d"}`, "commit", false, `no "commit"`},
 	}
 	for _, c := range cases {
-		ok, msg := CheckHealth([]byte(c.body), c.field, sha)
+		ok, msg := CheckHealth([]byte(c.body), c.field, nil, sha)
 		if ok != c.ok || !strings.Contains(msg, c.msg) {
 			t.Errorf("%s: got %v %q; want ok=%v msg containing %q", c.name, ok, msg, c.ok, c.msg)
 		}
+	}
+}
+
+// expect: each field must be there and equal its value, with its JSON type.
+func TestCheckHealthExpect(t *testing.T) {
+	const sha = "9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b"
+	okTrue := map[string]any{"ok": true}
+	cases := []struct {
+		name, body string
+		expect     map[string]any
+		ok         bool
+		msg        string
+	}{
+		{"ok true", `{"ok":true,"sha":"9a0b1c2"}`, okTrue, true, ""},
+		{"ok false", `{"ok":false,"sha":"9a0b1c2"}`, okTrue, false, `health field "ok" is false, want true`},
+		{"ok missing", `{"sha":"9a0b1c2"}`, okTrue, false, `health response has no "ok" field`},
+		{"ok a string", `{"ok":"true","sha":"9a0b1c2"}`, okTrue, false, `health field "ok" is "true", want true`},
+		{"ok null", `{"ok":null,"sha":"9a0b1c2"}`, okTrue, false, `health field "ok" is null, want true`},
+		{"not JSON", `<html>ok</html>`, okTrue, false, "health response is not JSON"},
+		{"a JSON list", `[{"ok":true}]`, okTrue, false, "health response is not a JSON object"},
+		{"expect checked before sha", `{"ok":false,"sha":"3f1c2ab"}`, okTrue, false, `"ok" is false`},
+		{"sha still checked", `{"ok":true,"sha":"3f1c2ab"}`, okTrue, false, "is not this commit"},
+		{"string value", `{"status":"pass","sha":"9a0b1c2"}`, map[string]any{"status": "pass"}, true, ""},
+		{"string mismatch", `{"status":"fail","sha":"9a0b1c2"}`, map[string]any{"status": "pass"}, false, `health field "status" is "fail", want "pass"`},
+		{"int equals float", `{"v":2.0,"sha":"9a0b1c2"}`, map[string]any{"v": 2}, true, ""},
+		{"number mismatch", `{"v":3,"sha":"9a0b1c2"}`, map[string]any{"v": 2}, false, `health field "v" is 3, want 2`},
+		{"string is not a number", `{"v":"2","sha":"9a0b1c2"}`, map[string]any{"v": 2}, false, `health field "v" is "2", want 2`},
+		{"two fields", `{"ok":true,"db":"up","sha":"9a0b1c2"}`, map[string]any{"ok": true, "db": "up"}, true, ""},
+		{"first field in order fails", `{"ok":false,"db":"down","sha":"9a0b1c2"}`, map[string]any{"ok": true, "db": "up"}, false, `"db" is "down"`},
+	}
+	for _, c := range cases {
+		ok, msg := CheckHealth([]byte(c.body), "sha", c.expect, sha)
+		if ok != c.ok || !strings.Contains(msg, c.msg) {
+			t.Errorf("%s: got %v %q; want ok=%v msg containing %q", c.name, ok, msg, c.ok, c.msg)
+		}
+	}
+}
+
+// What the site sent for an expected field is bounded in the message, whatever its type.
+func TestCheckHealthExpectBoundsWhatItSaw(t *testing.T) {
+	big := `{"ok":{"note":"` + strings.Repeat("y", 200) + `\n"},"sha":"9a0b1c2"}`
+	_, msg := CheckHealth([]byte(big), "sha", map[string]any{"ok": true}, strings.Repeat("9", 40))
+	if strings.Count(msg, "y") > 40 || strings.Contains(msg, "\n") || !strings.Contains(msg, "…") {
+		t.Errorf("message %q: want what the site sent cut to 40 characters", msg)
+	}
+	_, msg = CheckHealth([]byte(`{"ok":"`+strings.Repeat("z", 200)+`"}`), "sha", map[string]any{"ok": true}, strings.Repeat("9", 40))
+	if strings.Count(msg, "z") > 40 || !strings.Contains(msg, `"…`) {
+		t.Errorf("message %q: want the string quoted and cut", msg)
 	}
 }
 
@@ -71,7 +119,7 @@ func TestCheckQuotesAndBoundsHostedText(t *testing.T) {
 	if strings.Contains(msg, "\n") || strings.Count(msg, "x") > 40 || !strings.Contains(msg, `"…`) {
 		t.Errorf("entry message %q: want the hosted name quoted and cut", msg)
 	}
-	_, msg = CheckHealth([]byte(`{"sha":"`+strings.Repeat("f", 60)+`\u0007"}`), "sha", strings.Repeat("a", 40))
+	_, msg = CheckHealth([]byte(`{"sha":"`+strings.Repeat("f", 60)+`\u0007"}`), "sha", nil, strings.Repeat("a", 40))
 	if strings.ContainsRune(msg, 7) || strings.Count(msg, "f") > 40 || !strings.Contains(msg, `"…`) {
 		t.Errorf("health message %q: want the hosted sha quoted and cut", msg)
 	}

@@ -160,6 +160,28 @@ func TestPostDeployCommentWaitNeedsAnAuthor(t *testing.T) {
 	}
 }
 
+// A health expect lists; one with a value that is not a plain scalar is refused with where and why.
+func TestPostDeployHealthExpectIsValidated(t *testing.T) {
+	health := func(expect string) string {
+		return strings.Replace(targetsConfig, "steps: [{match: {run: 'true'}}, {jobs: [e2e]}]",
+			"steps: [{match: {health: {path: /api/health, expect: "+expect+"}}}, {jobs: [e2e]}]", 1)
+	}
+	targetsRepoWith(t, health("{ok: true}"))
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"post-deploy"}, &out, &errOut); code != ExitOK || out.String() != "production\npreview\n" {
+		t.Fatalf("exit %d, listed %q: %s", code, out.String(), errOut.String())
+	}
+	targetsRepoWith(t, health("{ok: [true]}"))
+	out.Reset()
+	errOut.Reset()
+	if code := Execute([]string{"post-deploy", "production"}, &out, &errOut); code != ExitUsage {
+		t.Fatalf("exit %d, want %d", code, ExitUsage)
+	}
+	if want := "post-deploy.production.steps[0].match.health.expect.ok: want true, false, a number or a string"; !strings.Contains(errOut.String(), want) {
+		t.Errorf("stderr %q, want %q", errOut.String(), want)
+	}
+}
+
 func TestPostDeployExitCodes(t *testing.T) {
 	for exit, want := range map[int]int{0: ExitOK, 1: ExitFailed, 2: ExitUsage, 3: ExitRefused} {
 		if got := exitCode(exit); got != want {
