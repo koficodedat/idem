@@ -55,8 +55,9 @@ may start a job with fewer cores than it asked for). The hang rule below is new 
 - **Heavy jobs run one at a time.** A job is heavy when `.idem.yml` says `heavy: true`. With `heavy` unset, it is
   heavy when its runs usually take at least 600 core-seconds of CPU (an e2e suite); `heavy: false` keeps it light. Heavy jobs from every repo and worktree wait in one FIFO. A heavy
   container gets a CPU quota at the ceiling (10.2 cores on a 12-CPU Docker VM at 85%) and a lower CPU weight.
-- **Light jobs never wait for CPU** (install, lint, typecheck, most unit suites). They start as soon as their memory
-  fits, and under contention they get more CPU than the heavy job.
+- **Light jobs never wait for CPU** (install, lint, typecheck, most unit suites). They do not wait for the heavy
+  lane; they start when their memory fits and the light jobs ahead of them have started. Under contention they get
+  more CPU than the heavy job.
 - **Memory decides admission**, as before: no more than 85% of each pool, other programs' memory counted, a job whose
   memory alone is over the ceiling runs alone, and a memory kill is retried once with 1.5 times the memory.
 - **CPU load from outside idem never delays a job.** It only sizes `IDEM_CPUS`, the worker count idem suggests to a
