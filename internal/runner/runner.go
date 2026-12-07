@@ -226,8 +226,10 @@ type Result struct {
 	Index    string
 }
 
-// Failed lists the failed jobs in config order: not skipped, not started, not cancelled and not stopped by a clock.
-// With the scheduler off, a job working when the run deadline fell, or stopped by its timeout, is failed.
+// Failed lists the failed jobs in config order: those sched.Judge finds failed by their own step, or killed for
+// memory. Never a job skipped, not started, cancelled, stopped by a clock or a signal, or one idem or Docker failed
+// whose step did not fail (IdemFailed). With the scheduler off, a job working when the run deadline fell, or stopped
+// by its timeout, is failed.
 func (r *Result) Failed(order []string) []string {
 	return r.pick(order, JobResult.Failure)
 }
@@ -767,10 +769,10 @@ func runStop(ctx context.Context) string {
 }
 
 // stoppedBy says how the run's end, which has come, stops a job that was working. cancelled: another job's queue
-// limit ended the run after a job had failed, so this job is cancelled, not failed (design §4.8.5); the run deadline
-// is a real timeout of the working job, and a failure as before. stopped: the job's metrics line carries the
-// cancelled mark, for that or a refusal. A job a refusal stops stays failed in the result (the run exits 3 and
-// nothing is posted), but a cut-short run is not a sample.
+// limit ended the run after a job had failed, so this job is cancelled, not failed (design §4.8.5). stopped: the
+// job's metrics line carries the cancelled mark, for that or a refusal: a cut-short run is not a sample. A job a
+// refusal stops has no exit and no stop, so sched.Judge makes it not tested (the run exits 3 and nothing is posted).
+// The run deadline is neither: it is the job's stop (runStop), a failure only with the scheduler off.
 func (o Options) stoppedBy(ctx context.Context) (cancelled, stopped bool) {
 	cause := context.Cause(ctx)
 	cancelled = o.Monitor.Enabled() && errors.Is(cause, ErrQueueAfterFailure)
