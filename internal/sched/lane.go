@@ -82,9 +82,10 @@ func LaneCap(s Sample, ceiling float64) float64 { return HeavyQuota(laneCPUs(s),
 // and at least 1, at most max(1, floor(cap)), where cap is ceiling percent of the VM's CPUs. It is advice and decides
 // nothing; others are the leases held when the job starts, its own not among them.
 func IdemCPUs(s Sample, others []Lease, ceiling float64) int {
-	limit := math.Floor(s.VMCap.CPU*ceiling/100 + 1e-9)
+	capCPUs := s.VMCap.CPU * ceiling / 100
+	limit := math.Floor(capCPUs + 1e-9)
 	hostOther, _ := Other(s, others)
-	free := limit - hostOther.CPU
+	free := capCPUs - hostOther.CPU
 	for _, l := range others {
 		free -= l.Measured.CPU
 	}

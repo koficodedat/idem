@@ -23,6 +23,8 @@ func TestIdemCPUsAdvice(t *testing.T) {
 		want      int
 	}{
 		{"cap 10.2, other 3.9, no other idem", 12, 3.9, 0, 0, 6},
+		// The cap is floored after the other load is taken from it, not before: 10.2 - 3.1 is 7.1, so 7 (not 10 - 3.1).
+		{"cap 10.2, other 3.1 -> 7", 12, 3.1, 0, 0, 7},
 		{"other 9.0: at least 2", 12, 9, 0, 0, 2},
 		{"other 0: the cap, 10", 12, 0, 0, 0, 10},
 		{"VM 2 (cap 1.7)", 2, 0, 0, 0, 1},
