@@ -78,7 +78,6 @@ import (
 	"github.com/koficodedat/idem/internal/load"
 	idemlock "github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/metrics"
-	"github.com/koficodedat/idem/internal/sched"
 )
 
 // soakImage is the tiny public image the docker tests use, by digest.
@@ -525,6 +524,9 @@ func (s *soakSuite) work(name, mode string, timeout time.Duration, extra string)
 
 const soakLight = "  %s:\n    heavy: false\n    steps:\n      - run: 'sleep 2; echo light'\n"
 
+// soakLightQueue is the longest a light job may queue in the three-repo burst: the release's light-queue target.
+const soakLightQueue = 10 * time.Second
+
 func soakUser(queue time.Duration) string {
 	return "scheduler: enforce\nqueue: " + soakSecs(queue) + "\n"
 }
@@ -697,14 +699,15 @@ func TestSoak(t *testing.T) {
 				wins = append(wins, win{n, h.At.Add(-time.Duration(h.DurMs) * time.Millisecond), h.At})
 			}
 			// Each lane spaces its own admissions (design §4.8.3): the three light jobs come a light spacing apart,
-			// and a decision without a fresh reading takes a machine sample first. The bound allows three turns of the
-			// light spacing plus 5 s each (measured: 4.1, 5.1 and 6.2 s on a 12-CPU Mac).
+			// after one machine sample for the first decision. The bound is the release's light-queue target, 10 s
+			// (measured: 4.1, 5.1 and 6.2 s on a 12-CPU Mac); the machine-wide 3 s spacing this replaced queued the
+			// last light job 14.7 s, which it must catch.
 			l := repos[i].job("light"+n, since)
 			if l.WaitedFor == load.WaitedHeavy {
 				t.Errorf("light job of %s waited for the heavy lane", n)
 			}
-			if turn := time.Duration(len(names)) * (sched.DefaultLightSpacing + 5*time.Second); time.Duration(l.QueueMs)*time.Millisecond >= turn {
-				t.Errorf("light job of %s queued %d ms, want under %s", n, l.QueueMs, turn)
+			if time.Duration(l.QueueMs)*time.Millisecond >= soakLightQueue {
+				t.Errorf("light job of %s queued %d ms, want under %s", n, l.QueueMs, soakLightQueue)
 			}
 			t.Logf("%s: exit %d; heavy outcome %s queued %d ms (waited for %q); light queued %d ms", n, code, h.Outcome, h.QueueMs, h.WaitedFor, l.QueueMs)
 		}
