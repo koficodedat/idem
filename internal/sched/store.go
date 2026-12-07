@@ -44,6 +44,8 @@ type Store struct {
 
 	// clock is what a reading's age is judged by; nil means time.Now. Tests set it.
 	clock func() time.Time
+	// slept, when set, hears every wait a waiter chooses between passes, before it waits. Tests set it.
+	slept func(time.Duration)
 }
 
 func (s Store) now() time.Time {
@@ -702,6 +704,9 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 				return nil, ctx.Err()
 			}
 			sleep = max(sleep-time.Since(start), 0)
+		}
+		if s.slept != nil {
+			s.slept(sleep)
 		}
 		timer := time.NewTimer(sleep)
 		select {

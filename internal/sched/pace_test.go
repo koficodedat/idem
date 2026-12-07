@@ -11,16 +11,20 @@ import (
 
 // Since 0.4 a wait for admission counts against limits.run in every mode (design §4.8.5), so admission must cost the
 // spacing and little else. Four jobs that all fit enter at once on an idle machine, with the default poll interval
-// (1 s, doubling to 5 s) and a short spacing: each is admitted a spacing after the one before, not at the next poll.
-// Before, a job waiting only for the spacing polled at 1 s, 2 s, 4 s; a queued one learned it was the head only at
-// its next poll; and a loser of the race for the admit lock retried after 1 s.
+// (1 s, doubling to 5 s) and a short spacing: each is admitted at least a spacing after the one before, and no waiter
+// ever waits longer than a spacing between passes (it waits what is left of the spacing, or a short queued poll), never
+// the doubling poll. Before, a job waiting only for the spacing polled at 1 s, 2 s, 4 s, and a queued one learned it
+// was the head only at its next poll. What is checked are the leases' admission times and the waits the waiters
+// chose, not how long the test took, so a busy machine cannot fail it. The admit lock's own 50 ms retry is
+// lock.AcquireEvery's (TestAcquireEveryRetriesAtItsInterval).
 func TestAdmissionsComeASpacingApart(t *testing.T) {
 	const spacing = 100 * time.Millisecond
-	s := Store{Dir: t.TempDir(), Spacing: spacing, Heartbeat: 20 * time.Millisecond,
-		Sample: func(context.Context) (Sample, error) { return Sample{}, nil }}
-	start := time.Now()
 	var mu sync.Mutex
-	var at []time.Duration
+	var waits []time.Duration
+	s := Store{Dir: t.TempDir(), Spacing: spacing, Heartbeat: 20 * time.Millisecond,
+		Sample: func(context.Context) (Sample, error) { return Sample{}, nil },
+		slept:  func(d time.Duration) { mu.Lock(); waits = append(waits, d); mu.Unlock() }}
+	var at []time.Time
 	var wg sync.WaitGroup
 	for i := range 4 {
 		wg.Add(1)
@@ -37,25 +41,33 @@ func TestAdmissionsComeASpacingApart(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			at = append(at, time.Since(start))
+			at = append(at, h.Lease().Admitted)
 			mu.Unlock()
 			t.Cleanup(h.Release)
 		}()
 	}
 	wg.Wait()
-	slices.Sort(at)
+	slices.SortFunc(at, func(a, b time.Time) int { return a.Compare(b) })
 	if len(at) != 4 {
 		t.Fatalf("admitted %d of 4", len(at))
 	}
-	// The spacing itself holds (design §4.8.3)...
+	// The spacing itself holds (design §4.8.3), by the leases' own admission times...
 	for i := 1; i < len(at); i++ {
-		if gap := at[i] - at[i-1]; gap < spacing-10*time.Millisecond {
+		if gap := at[i].Sub(at[i-1]); gap < spacing-10*time.Millisecond {
 			t.Errorf("admissions %d and %d came %s apart, under the %s spacing: %v", i-1, i, gap, spacing, at)
 		}
 	}
-	// ...and admission costs little more: three spacings plus a small constant.
-	if last := at[3]; last > 3*spacing+400*time.Millisecond {
-		t.Errorf("the fourth admission came at %s, want under %s: %v", last, 3*spacing+400*time.Millisecond, at)
+	// ...and no waiter waited longer than what is left of a spacing (plus the 5 ms margin for the file times' grain).
+	mu.Lock()
+	defer mu.Unlock()
+	if len(waits) == 0 {
+		t.Fatal("no waiter waited: the four jobs were never spaced")
+	}
+	for _, d := range waits {
+		if d > spacing+5*time.Millisecond {
+			t.Errorf("a waiter waited %s between passes, more than the %s spacing: %v", d, spacing, waits)
+			break
+		}
 	}
 }
 
