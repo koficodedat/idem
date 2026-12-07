@@ -11,7 +11,7 @@ test-docker:
 	if [ $$status -ne 0 ]; then cat "$$log"; else grep -E '^(ok|FAIL|\?) ' "$$log"; fi; \
 	if grep -qE '^ *--- SKIP' "$$log"; then \
 		echo; echo "SKIPPED (these did not pass):"; grep -B1 -E '^ *--- SKIP' "$$log" | grep -v '^--$$'; \
-		if [ -n "$$IDEM_DOCKER_REQUIRE" ]; then echo "IDEM_DOCKER_REQUIRE is set: a skip fails"; status=1; fi; \
+		case "$$IDEM_DOCKER_REQUIRE" in 1|true) echo "IDEM_DOCKER_REQUIRE is set: a skip fails"; status=1 ;; esac; \
 	fi; \
 	rm -f "$$log"; exit $$status
 
