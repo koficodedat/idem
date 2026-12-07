@@ -185,6 +185,53 @@ func TestEnforceRefusesWhenTheMachineStaysBusy(t *testing.T) {
 	}
 }
 
+// Design §4.8.5: since 0.4 a wait for the machine counts against limits.run in enforce. Another repo holds the only
+// room past the run's limit: the run ends at limits.run with the job not started, waiting for memory. Before 0.4 the
+// enforce clock paused while the job waited, and the run went on until the room came.
+func TestWaitingForRoomIsPartOfTheRunLimit(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	defer mon.Finish(load.RunEnd{})
+	h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release() // before TempDir's cleanup: the heartbeat writes until Release returns
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 500ms}\njobs: {a: {steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	s := fakeSession(t, o, &countExec{})
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrRunDeadline) || load.IsRefusal(err) || res == nil || res.OK {
+		t.Fatalf("waited for room past a 0.5 s run limit: err %v", err)
+	}
+	if j := jobNamed(res, "a"); !j.NotStarted || !strings.HasPrefix(j.Waiting, "memory: ") {
+		t.Errorf("a %+v: want not started, waiting for memory", j)
+	}
+}
+
+// An idle machine in enforce, with the default poll interval and admissions spaced 100 ms apart: admission costs the
+// spacing and little else, so a 1 s run starts both jobs and the deadline stops the one still working. Before, the
+// loser of the race for the admit lock retried after 1 s and waited out the run: "b waited 1s and never started".
+func TestAdmissionLeavesTheRunItsTime(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	dir := t.TempDir()
+	mon := &load.Monitor{Mode: userconfig.Enforce, Store: sched.Store{Dir: dir + "/sched", Sample: take, Spacing: 100 * time.Millisecond,
+		Heartbeat: 20 * time.Millisecond}, MetricsDir: dir + "/metrics", Repo: "r", Sha: "abc", RunID: "R", Poll: 10 * time.Millisecond,
+		Take: take, Queue: 20 * time.Second, Ceiling: 0.85, Now: time.Now}
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 1s}\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: x}]}\n")
+	o.Monitor = mon
+	s := fakeSession(t, o, &blockExec{block: map[string]bool{"b": true}})
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrRunDeadline) || res == nil {
+		t.Fatalf("err %v", err)
+	}
+	order := []string{"a", "b"}
+	if ns, sl := res.NotStarted(order), res.Slow(order); len(ns) != 0 || !reflect.DeepEqual(sl, []string{"b"}) || !jobNamed(res, "a").OK {
+		t.Errorf("not started %v, stopped %v: want a passed and b stopped while it worked", ns, sl)
+	}
+}
+
 func TestRunLimitStillAppliesOnceAdmitted(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)

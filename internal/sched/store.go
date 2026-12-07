@@ -168,10 +168,14 @@ func (s Store) newTicket(ctx context.Context, who lock.Holder, t *Ticket) (*Tick
 	return t, nil
 }
 
+// admitRetry is how often a waiter tries the admit lock again. It is held for a few file reads and writes (never for
+// a machine sample), and every wait for it counts against limits.run (design §4.8.5).
+const admitRetry = 50 * time.Millisecond
+
 func (s Store) lock(ctx context.Context, who lock.Holder, note func(string)) (func(), error) {
 	me := lock.Holder{PID: os.Getpid(), RunID: who.RunID, Repo: who.Repo, Sha: who.Sha}
 	// The admit lock guards scheduler files only: its holder is alive while its process is, whatever its containers do.
-	return lock.Acquire(ctx, s.Dir, "admit", me, func(h lock.Holder) bool { return pidAlive(h.PID) }, note)
+	return lock.AcquireEvery(ctx, s.Dir, "admit", me, func(h lock.Holder) bool { return pidAlive(h.PID) }, note, admitRetry)
 }
 
 type ticketEntry struct {
@@ -599,8 +603,9 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	if t.tried == nil {
 		t.tried = map[string]time.Time{}
 	}
+	var pre *presample // the machine as read for the next decision, without the admit lock
 	for {
-		h, w, err := s.try(ctx, t, place, ask, decide)
+		h, w, err := s.tryWith(ctx, t, place, ask, decide, pre)
 		if err != nil {
 			t.Cancel()
 			return nil, err
@@ -616,17 +621,47 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 			}
 			continue
 		}
+		if w.sample {
+			pre = s.presample(ctx) // without the admit lock; then try again at once
+			if err := ctx.Err(); err != nil {
+				t.Cancel()
+				return nil, err // a sample that ended after the queue deadline must not admit
+			}
+			continue
+		}
+		if w.decided {
+			pre = nil // each decision reads the machine anew
+		}
 		if now := time.Now(); w.key != lastKey || now.Sub(lastNote) >= remindEvery {
 			note(w.why)
 			lastKey, lastNote = w.key, now
 		}
-		timer := time.NewTimer(wait)
+		// A wait on the spacing or on the tickets ahead ends at a known time, or at the latest a spacing after the
+		// head is admitted: sleep that long, not the doubling poll, whose time would count against limits.run.
+		sleep, double := wait, true
+		if w.pace > 0 {
+			sleep, double = w.pace, false
+		}
+		if w.key == "spacing" && s.Sample != nil && (pre == nil || time.Until(pre.at.Add(sampleFresh)) < sleep) {
+			// The head waits only for the spacing: it reads the machine meanwhile, so the decision when the spacing ends
+			// does not wait for a sample (seconds with Docker) on top of it. The sample is then at most a spacing old.
+			start := time.Now()
+			if pre = s.presample(ctx); ctx.Err() != nil {
+				t.Cancel()
+				return nil, ctx.Err()
+			}
+			sleep = max(sleep-time.Since(start), 0)
+		}
+		timer := time.NewTimer(sleep)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			t.Cancel()
 			return nil, ctx.Err()
 		case <-timer.C:
+		}
+		if !double {
+			continue
 		}
 		if wait *= 2; wait > or(s.PollMax, DefaultPollMax) {
 			wait = or(s.PollMax, DefaultPollMax)
@@ -636,14 +671,64 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 
 // waiting is why a job has no lease yet. key is what makes a new note worth printing: the kind of reason plus who
 // holds the machine, not the numbers in the text. kind is written to the ticket. clear, when not empty, is what the
-// waiter clears before it tries again, at once (no reason is given then).
+// waiter clears before it tries again, at once (no reason is given then). sample asks the waiter to read the machine,
+// without the admit lock, and try again at once (no reason either). decided says the pass read its sample. pace, when
+// set, is when to try again: what is left of the spacing, or for a job queued behind others in its lane queuedPoll
+// (no longer than the spacing).
 type waiting struct {
 	why, key, kind string
 	clear          cleanup
+	sample         bool
+	decided        bool
+	pace           time.Duration
 }
 
-// try is one pass under the admit lock: a lease, or the reason there is none yet.
+// queuedPoll is how often a job queued behind others in its lane looks again, at most: a pass that ends there reads
+// a few files and no sample, and the sooner the job finds it is the head, the sooner it samples during the spacing.
+const queuedPoll = 500 * time.Millisecond
+
+// sampleFresh is the oldest machine sample a decision may read (design §4.8.3: memory and pressure as they are now).
+const sampleFresh = 5 * time.Second
+
+// presample is a machine sample a waiter took without the admit lock, and the leases as they were read just before
+// it: a lease never reports use the sample does not show (measuredBefore).
+type presample struct {
+	sm     Sample
+	before []Lease
+	at     time.Time
+}
+
+// presample reads the leases, then the machine. Bounded: a wedged docker must not hold the waiter for limits.queue.
+func (s Store) presample(ctx context.Context) *presample {
+	var before []Lease
+	for _, f := range s.leaseFiles() {
+		before = append(before, f.asLease())
+	}
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// A partial sample (host read, Docker down) is still passed: Admission refuses on missing capacity and says so.
+	sm, _ := s.Sample(sctx)
+	return &presample{sm: sm, before: before, at: time.Now()}
+}
+
+// try is one pass of a waiter, sampling the machine without the admit lock first when the pass needs it.
 func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision) (*Handle, waiting, error) {
+	var pre *presample
+	for {
+		h, w, err := s.tryWith(ctx, t, place, ask, decide, pre)
+		if err != nil || !w.sample {
+			return h, w, err
+		}
+		if pre = s.presample(ctx); ctx.Err() != nil {
+			return nil, waiting{}, ctx.Err()
+		}
+	}
+}
+
+// tryWith is one pass under the admit lock: a lease, or the reason there is none yet. A decision reads pre, the
+// machine as sampled before the pass; with none, or one older than sampleFresh, the pass asks for a sample instead.
+// The sample is never taken under the lock: it can take seconds, and every other waiter would wait them out.
+func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision, pre *presample) (*Handle, waiting, error) {
 	rel, err := s.lock(ctx, t.who, nil)
 	if err != nil {
 		return nil, waiting{}, err
@@ -691,7 +776,8 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		}
 		why := fmt.Sprintf(prefix+"%s%s, position %d", holderName(who.Repo, who.Job, who.Sha),
 			ranFor(time.Since(who.Since)), len(ahead)+1)
-		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued})
+		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued,
+			pace: min(or(s.Spacing, DefaultSpacing), queuedPoll)})
 	}
 	// A memory ask over the ceiling on its own is admitted only when no other lease is held (design §4.8.3). While
 	// the other lane's head waits for that, this lane starts nothing new, or the moment might never come.
@@ -707,26 +793,25 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		if t.kind == KindOversized {
 			kind = KindOversized
 		}
-		return note(waiting{why: why, key: "spacing", kind: kind})
+		// The waiter tries again just as the spacing ends (a few ms after, for the file times' grain).
+		left := or(s.Spacing, DefaultSpacing) - since + 5*time.Millisecond
+		return note(waiting{why: why, key: "spacing", kind: kind, pace: left})
 	}
-	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
-	// young lease that starts using its memory while the sample is taken so still counts at its memory ask (design §4.8.3).
 	// A holder that is gone is cleared first (design §4.8.3, "A holder that is gone"): try returns what to clear, and
 	// AdmitAs clears it without the admit lock, then tries again.
 	before, found := s.scan()
 	if c := s.due(found, t, time.Now()); !c.empty() {
 		return nil, waiting{clear: c}, nil
 	}
+	// What each lease measured is read before the machine is (presample): a lease never reports use the sample does
+	// not show. A lease admitted since, or a young lease that starts using its memory while the sample is taken, so
+	// still counts at its memory ask (design §4.8.3).
 	var sm Sample
 	if s.Sample != nil {
-		// A partial sample (host read, Docker down) is still passed: Admission refuses on missing capacity and says so.
-		// Bounded: a wedged docker must not hold the admit lock, and with it the whole queue, for limits.queue.
-		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		sm, _ = s.Sample(sctx)
-		cancel()
-		if err := ctx.Err(); err != nil {
-			return nil, waiting{}, err // a sample that ended after the queue deadline must not admit
+		if pre == nil || time.Since(pre.at) > sampleFresh {
+			return nil, waiting{sample: true}, nil
 		}
+		sm, before = pre.sm, pre.before
 	}
 	leases := measuredBefore(s.reread(before), before)
 	if err := ctx.Err(); err != nil {
@@ -743,7 +828,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 			}
 		}
 		sort.Strings(ids)
-		return note(waiting{why: d.Why, key: d.Kind + "|" + strings.Join(ids, ","), kind: d.Kind})
+		return note(waiting{why: d.Why, key: d.Kind + "|" + strings.Join(ids, ","), kind: d.Kind, decided: true})
 	}
 	h, err := s.start(t.who, t.leaseFor(place, ask, d))
 	if err != nil {
