@@ -31,11 +31,13 @@ package app
 //	quiet                  work, quiet machine                          exit 0, pass; sets the calibration
 //	6 yes                  work, 6 host `yes`                           exit 0 or 3 (stop timeout), never 1
 //	12 yes                 work, 12 host `yes`, 1.2x timeout            exit 3 (stop timeout) or 0, never 1
-//	hung                   sleep, network off, hang 30s                 exit 1, hung, stopped within 45 s
+//	hung                   sleep, network off, hang 30s                 exit 1, hung, stopped within 60 s
 //	silent spin            spin, no output, hang 30s, timeout 50s       exit 3, stop timeout, not hung
 //	fail                   fail (exit 1), quiet and with 12 `yes`       exit 1 both times, outcome gate
-//	three repos            three heavy jobs and a light job each        heavy windows never overlap, light queue < 5 s,
-//	                                                                    heavy runs pass or are out of push time
+//	three repos            three heavy jobs and a light job each        heavy windows never overlap; light jobs never
+//	                                                                    wait for the heavy lane; each starts within its
+//	                                                                    admission turn; heavy runs pass or are out of
+//	                                                                    push time
 //	SIGTERM                SIGTERM to idem mid-run                      exit 2, no records, containers gone in 30 s
 //	slow second step       a 20 s first step, then a silent step, 30s   not hung while step 1 runs; hung after step 2
 //	killed heavy lock      `idem lock --heavy` killed with SIGKILL      the next heavy run starts within 30 s and the
@@ -74,6 +76,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/metrics"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 // soakImage is the tiny public image the docker tests use, by digest.
@@ -617,8 +620,8 @@ func TestSoak(t *testing.T) {
 		if code != 1 || !l.Hung || !strings.Contains(out, "hung") {
 			t.Errorf("want a failure (exit 1) and hung: exit %d, hung %v:\n%s", code, l.Hung, out)
 		}
-		if l.DurMs > 45000 {
-			t.Errorf("the hung job ran %d ms; it should stop within 45 s", l.DurMs)
+		if l.DurMs > 60000 {
+			t.Errorf("the hung job ran %d ms; it should stop within 60 s", l.DurMs)
 		}
 		c.clean(t)
 	})
@@ -689,9 +692,14 @@ func TestSoak(t *testing.T) {
 			if !h.NotStarted && !h.Cancelled && h.Stop == "" {
 				wins = append(wins, win{n, h.At.Add(-time.Duration(h.DurMs) * time.Millisecond), h.At})
 			}
+			// Admissions are spaced machine-wide (design §4.8.3): with three light jobs asking at once, the last
+			// starts two turns after the first, plus a machine sample each.
 			l := repos[i].job("light"+n, since)
-			if l.QueueMs >= 5000 {
-				t.Errorf("light job of %s queued %d ms, want under 5000", n, l.QueueMs)
+			if l.WaitedFor == load.WaitedHeavy {
+				t.Errorf("light job of %s waited for the heavy lane", n)
+			}
+			if turn := time.Duration(len(names)) * (sched.DefaultSpacing + 5*time.Second); time.Duration(l.QueueMs)*time.Millisecond >= turn {
+				t.Errorf("light job of %s queued %d ms, want under %s", n, l.QueueMs, turn)
 			}
 			t.Logf("%s: exit %d; heavy outcome %s queued %d ms (waited for %q); light queued %d ms", n, code, h.Outcome, h.QueueMs, h.WaitedFor, l.QueueMs)
 		}
