@@ -382,7 +382,11 @@ lane too. The holder rewrites heartbeat and measurements every 5 s. A lease is s
 **Mixed versions during an upgrade.** A 0.4 lease leaves `Ask` and `Grant` zero and writes `Weight` as the quota
 for a heavy lease (10.2 cores on a 12-CPU VM at 85%), else 1 core, and the memory ask. 0.3 reads a lease with zero
 ask and grant by its weight during the 30 s ramp, and by what it measures after that, so a busy heavy job keeps a
-0.3 job waiting. While both run, the queue is one FIFO to 0.3, so a light job can wait behind a heavy ticket. A lease written before 0.4 has no
+0.3 job waiting. A heavy job that is idle for a moment after its ramp (between steps, or waiting on a server it
+started) does not: 0.3 can then admit a large job beside it, and the two overlap. 0.3 has no lanes, so no rule
+written by 0.4 can stop that. **The one-heavy-job rule holds only once no 0.3 idem remains on the machine:** with
+`scheduler: enforce`, upgrade every idem a pushing shell can find before relying on it. While both run, the queue is
+one FIFO to 0.3, so a light job can wait behind a heavy ticket. A lease written before 0.4 has no
 lane: 0.4 reads it as heavy when its CPU ask or grant (or, older still, its weight) is at least half the Docker VM's
 CPUs, and as light otherwise. The ask counts too, so a 0.3 job running on a reduced grant still holds the heavy slot. A
 ticket with no lane is light. The git hooks find idem on `PATH`, so mixed versions last until every shell and agent
@@ -618,12 +622,23 @@ hold:
    takes longer than 10 s, is a gap;
 3. there was no gap, and no two samples were more than 15 s apart (a sleeping Mac, a stalled Docker, a stalled
    idem). A gap starts the window again;
-4. the host's memory pressure stayed below critical and its swap-out rate within the admission gate (4.8.3), and the
+4. the container's block I/O did not grow: its own `io.stat` (`rbytes` and `wbytes`, summed over devices) read the
+   same in every sample;
+5. the host's memory pressure stayed below critical and its swap-out rate within the admission gate (4.8.3), and the
    container's own `io.pressure` and `memory.pressure` (`some avg60`) stayed under 10%. **Proposed.**
 
-The container's figures come from one read of its own cgroup files each sample, not from `docker stats`, which sums
-containers by name and reads 0 between steps. An image that cannot serve the read (no `cat`) gets no hang
-detection: every sample is a gap.
+The container's figures come from one read of its own cgroup files each sample (`cpu.stat`, `io.stat`,
+`io.pressure`, `memory.pressure`), not from `docker stats`, which sums containers by name and reads 0 between steps.
+An image that cannot serve the read (no `cat`) gets no hang detection: every sample is a gap.
+
+**Low CPU is not the same as no progress.** A job with no network and no output that still makes progress does so
+through its CPU or its disk. An I/O-bound job (a large copy, a database restore, an index build that waits on the
+disk) uses little CPU but shows `io.stat` growing in every interval, so condition 4 keeps it from being hung; if the
+disk is slow, `io.pressure` keeps it out too. Reads served from the page cache do not reach `io.stat`, but they cost
+CPU. What is left is a job whose processes use under 5% of a core, read and write nothing and talk to nobody for 3
+minutes: they are sleeping or polling. That is a hang, or a wait on purpose that `hang:` covers. A job that does real
+work in short bursts under 0.05 cores on average, with no output and no I/O, would be stopped; the first `enforce`
+weeks review every hang to find one (4.8.10).
 
 The window is 3 minutes by default, set per job with `hang: 5m` or turned off with `hang: off` in `.idem.yml`
 (optional; a repo that uses it raises its `idem:` minimum). **Proposed:** 3m, 0.05 cores, 10 s and 10%. It is shorter than the
@@ -633,9 +648,10 @@ It is measured on the monotonic clock, which does not advance while the machine 
 What a hang means depends on whether the job can reach the network (§4.4):
 
 - **`network: false`: a failure.** Exit 1, the job is named in `failed:`, the run record marks it `hung`, and the
-  failure status §7.1 requires is posted. The message: "e2e: hung: no output and no CPU use for 3m0s; if it waits on
-  purpose, raise or turn off `hang:` in .idem.yml". Under verdict purity this is the code's answer: the job used no
-  CPU, so nothing was starving it; it had no network to wait on; and idem did not stop it for the machine's sake.
+  failure status §7.1 requires is posted. The message: "e2e: hung: no output, CPU or disk use for 3m0s; if it waits
+  on purpose, raise or turn off `hang:` in .idem.yml". Under verdict purity this is the code's answer: the job used no
+  CPU and no disk, so nothing was starving it; it had no network to wait on; and idem did not stop it for the
+  machine's sake.
   Only the job's own processes hold it: a deadlock, or a test runner kept alive by an open handle after its tests.
 - **`network: true`: not tested.** The job may be waiting on a registry or a hosted site, which says nothing about
   the code. Exit 3, no run or pass record, nothing posted, `stop: no-progress` in the metrics log: "not tested: audit
@@ -670,11 +686,10 @@ alone exceeds the ceiling is admitted only when no other lease is held. Neither 
 
 - **A native run** takes the lane its job has (4.8.4: `heavy:`, or the job's container history), so a native e2e
   waits for a container e2e of another repo and the other way round. It gets no CPU quota or weight (there is no
-  container) and no `IDEM_CPUS`. Hang detection reads the summed CPU time of the step's process group every 5 s;
-  when idem cannot read it, that step has no hang detection. The sum covers only live processes, so a child that
-  exited drops out, and Linux `ps` counts CPU time in whole seconds: a new pid in the group therefore counts as
-  activity and restarts the window, so a build of many short processes never reads idle. A native run never posts
-  (§4.7), so its hang verdict shapes only its run record.
+  container) and no `IDEM_CPUS`. **Hang detection is container-only in 0.4**: a native step runs to its timeout.
+  The host has no cgroup per step, and sampling the process group's live processes misses children that start and
+  exit between samples, so a flat reading would not show that the step did nothing. A native run never posts
+  (§4.7), so nothing rests on it beyond its run record.
 - **`idem lock`** takes a light lease for its `--mem` (else learned, else 1 GiB). `--cpu` is accepted and ignored
   since 0.4. The command gets no `IDEM_CPUS` and no hang detection: it is the repo's own, and idem only holds the lock
   and the lease. Without `--heavy` it has no timeout. `idem load` shows the holder and its age.
@@ -1278,7 +1293,9 @@ before implementation.
 - **Scheduler (§4.8):** pure and table-driven: the admission decision (both pools, memory ceiling, ramp, lanes and
   the heavy-lane width), FIFO per lane across repos, lease and ticket staleness, mixed-version lease reading, the lane
   rule, the hang rule, the verdict function, outcome classification, report aggregation. Property tests: no CPU
-  reading changes admission; a light job never waits for a heavy one; the memory sum stays under the ceiling, except
+  reading changes admission; a light job never waits for the heavy slot (a light head whose memory fits is admitted
+  whatever the heavy lane holds or queues; waits for memory or a shared lock stay allowed); the memory sum stays
+  under the ceiling, except
   while one job whose memory ask alone is over it runs alone; a job
   is a failure only when its own command failed or it hung with the network off, and passes only when every step
   exited 0. **Replay:** the verdict function recomputes every job line of a metrics log fixture (neutral names, one
