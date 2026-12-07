@@ -138,6 +138,10 @@ files, not git. While you try a new target, set a low `timeout`: `match` polls e
   commit. `expect: {ok: true}` adds that each listed top-level field equals its value, with its JSON type (`true`,
   not `"true"`; numbers by exact value). A health endpoint with no JSON shows nothing about the commit; check its
   status with `wait: {url: …}`.
+- **Silent steps (idem 0.4):** the hang rule applies in `observe` too. A job with no network that is silent for 3m on
+  purpose now fails: set `hang:` (which raises `idem:` to 0.4). A post-deploy `run:` step silent for 3m ends the
+  target as `not tested: no progress`; wait for a URL with `wait: {url: …}`, or move the step into a job with
+  `hang:`.
 
 - **Guards:** the working tree is clean. A `pull_request` target needs HEAD to be the head of one open PR into the
   default branch, the branch to contain `origin/<default>`, and a trusted `idem` success on HEAD. A `push` target needs

@@ -333,8 +333,12 @@ History. The 2026-12-05 grants amendment let a container job whose whole CPU ask
 grant, and made the `enforce` run clock count only working time. 0.4 replaces both. 0.3.2 made a clock stop or a
 signal **not tested** (§7.1); that stands.
 
-**Upgrading from 0.3.** No config change is needed.
+**Upgrading from 0.3.** No config change is needed unless a job or a post-deploy step waits silently for 3 minutes
+or more.
 
+- The hang rule (4.8.6) applies in `observe` too. A job with no network that is silent for 3m on purpose now fails:
+  set `hang:` (which raises `idem:` to 0.4). A post-deploy `run:` step silent for 3m ends the target as
+  `not tested: no progress`; wait for a URL with `wait: {url: …}`, or move the step into a job with `hang:`.
 - `scheduler:` keeps its values and its default, `observe`; `enforce` stays opt-in. The new verdict rules (the hang
   rule, 4.8.6) apply in both, as the 0.3.2 clock rule does.
 - `.idem.yml`: `weight: {cpu: …}` is accepted and ignored; `weight: {mem: …}` still pins the memory ask (a job with
