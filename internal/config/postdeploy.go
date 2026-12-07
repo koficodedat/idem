@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -58,21 +59,41 @@ type Wait struct {
 // Logins is one GitHub login or a list of them. In YAML it is a string or a sequence of strings.
 type Logins []string
 
-// UnmarshalYAML takes one login or a list.
+// UnmarshalYAML takes one login or a list. Each must be a YAML string: author: true would otherwise become the
+// login "true".
 func (l *Logins) UnmarshalYAML(n *yaml.Node) error {
 	switch n.Kind {
 	case yaml.ScalarNode:
-		*l = Logins{n.Value}
+		s, err := loginNode(n)
+		if err != nil {
+			return err
+		}
+		*l = Logins{s}
 		return nil
 	case yaml.SequenceNode:
-		var s []string
-		if err := n.Decode(&s); err != nil {
-			return fmt.Errorf("author: %w", err)
+		out := make(Logins, 0, len(n.Content))
+		for _, e := range n.Content {
+			if e.Kind != yaml.ScalarNode {
+				return errors.New("author: one login or a list of logins")
+			}
+			s, err := loginNode(e)
+			if err != nil {
+				return err
+			}
+			out = append(out, s)
 		}
-		*l = s
+		*l = out
 		return nil
 	}
 	return errors.New("author: one login or a list of logins")
+}
+
+// loginNode is a scalar's value if YAML reads it as a string.
+func loginNode(n *yaml.Node) (string, error) {
+	if n.ShortTag() != "!!str" {
+		return "", fmt.Errorf("author: %s is not a string: quote the login, as in author: \"%s\"", n.Value, n.Value)
+	}
+	return n.Value, nil
 }
 
 // login is a GitHub login: a user's or organization's (letters, digits, '-', and '_' for a managed user), or an
@@ -385,6 +406,21 @@ func validateMatch(at string, m *Match) error {
 	return nil
 }
 
+// maxExactFloat is 2^53: from there a float64 no longer holds every whole number, so the value YAML read may not be
+// the one written.
+const maxExactFloat = 1 << 53
+
+// checkExpectFloat refuses a float that cannot compare safely with a JSON number.
+func checkExpectFloat(v float64) error {
+	switch {
+	case math.IsInf(v, 0) || math.IsNaN(v):
+		return errors.New("not a finite number: a JSON number is always finite; quote it if the site sends a string")
+	case math.Abs(v) >= maxExactFloat && v == math.Trunc(v):
+		return errors.New("a whole number this large loses digits as a float: write it as an integer, or quote it if the site sends a string")
+	}
+	return nil
+}
+
 // validateExpect allows top-level fields with scalar values only: a value is compared, never searched.
 func validateExpect(at string, expect map[string]any) error {
 	if expect == nil {
@@ -397,8 +433,12 @@ func validateExpect(at string, expect map[string]any) error {
 		if k == "" {
 			return fmt.Errorf("%s: a field name is empty", at)
 		}
-		switch expect[k].(type) {
-		case bool, string, int, float64:
+		switch v := expect[k].(type) {
+		case bool, string, int:
+		case float64:
+			if err := checkExpectFloat(v); err != nil {
+				return fmt.Errorf("%s.%s: %w", at, k, err)
+			}
 		default:
 			return fmt.Errorf("%s.%s: want true, false, a number or a string", at, k)
 		}

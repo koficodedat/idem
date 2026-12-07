@@ -1052,6 +1052,30 @@ func TestRunHealthExpect(t *testing.T) {
 	}
 }
 
+// A hostile health body (bidi override, C1 CSI) reaches neither the posted status nor the console raw.
+func TestRunHostileHealthBodyStaysEscaped(t *testing.T) {
+	for _, body := range []string{
+		`{"ok":{"m":"` + hostile + `"},"sha":"aaaaaaa"}`,
+		`{"ok":"` + hostile + `","sha":"aaaaaaa"}`,
+		`{"ok":true,"sha":"` + rlo + `aaaaaa` + csi + `"}`,
+	} {
+		tg := previewTarget()
+		tg.Steps[3].Match = &config.Match{Health: &config.Health{Path: "/api/health", Field: "sha", Expect: map[string]any{"ok": true}}}
+		r := newRig(tg)
+		r.realSleeps(50 * time.Millisecond)
+		r.site.pages["https://pr-7.example.dev/api/health"] = body
+		o := Run(context.Background(), r.in)
+		if o.Exit != 2 {
+			t.Fatalf("outcome %+v", o)
+		}
+		for where, s := range map[string]string{"status": strings.Join(r.log.posts, "\n"), "console": r.out.String(), "reason": o.Reason} {
+			if hasHostile(s) {
+				t.Errorf("body %s: the %s carries a hostile rune: %q", body, where, s)
+			}
+		}
+	}
+}
+
 // A comment with the text by someone other than the step's author never releases the wait: the target times out,
 // not tested, and runs no job. The status reason carries no login; the person is told whose comment was skipped.
 func TestRunForgedCommentDoesNotReleaseTheWait(t *testing.T) {

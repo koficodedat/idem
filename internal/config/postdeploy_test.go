@@ -126,6 +126,15 @@ func TestPostDeployErrors(t *testing.T) {
 		{"expect a list value", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: [1]}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
 		{"expect null", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: null}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
 		{"expect empty key", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {\"\": true}}}\n"), `post-deploy.alpha.steps[0].match.health.expect: a field name is empty`},
+		// A value that can never compare safely with a JSON number is refused with what to write instead.
+		{"expect inf", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: .inf}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.v: not a finite number`},
+		{"expect nan", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: .nan}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.v: not a finite number`},
+		{"expect huge float", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: 9007199254740993.0}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.v: a whole number this large`},
+		{"expect huge float says what to write", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: 1e300}}}\n"), `write it as an integer, or quote it if the site sends a string`},
+		// author: true would otherwise become the login "true": a login is a string.
+		{"author a bool", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: true}\n"), `post-deploy.alpha.steps[1]: wait: author: true is not a string: quote the login`},
+		{"author a number", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: 123}\n"), `author: 123 is not a string: quote the login`},
+		{"author list with a bool", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: [alpha, yes, false]}\n"), `author: false is not a string: quote the login`},
 		{"author mapping", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: {login: alpha}}\n"), "post-deploy.alpha.steps[1]: wait: author: one login or a list of logins"},
 		{"match none", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {}\n"), "post-deploy.alpha.steps[0].match: "},
 		{"bad pattern", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {entry: {file: a, pattern: '('}}\n"), "post-deploy.alpha.steps[0].match.entry.pattern: "},
@@ -204,6 +213,8 @@ func TestPostDeployCommentAuthorForms(t *testing.T) {
 		{`"github-actions[bot]"`, Logins{"github-actions[bot]"}},
 		{"Alpha-Bot", Logins{"Alpha-Bot"}},
 		{`"Deploy-Bot[BOT]"`, Logins{"Deploy-Bot[BOT]"}}, // compared without regard to case, suffix too
+		{`"123"`, Logins{"123"}},
+		{`[alpha, "true", yes]`, Logins{"alpha", "true", "yes"}}, // yes is a string in YAML 1.2
 		{`[alpha, "beta-ci[bot]", gamma_corp]`, Logins{"alpha", "beta-ci[bot]", "gamma_corp"}},
 	} {
 		y := pdTarget(pdJobs, "    on: pull_request\n    url: https://example.dev\n    steps:\n      - wait: {comment: hi, author: "+tc.author+"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")

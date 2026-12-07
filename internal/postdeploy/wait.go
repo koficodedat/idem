@@ -160,7 +160,7 @@ func WaitComment(ctx context.Context, api API, p Poll, s Subject, text string, a
 			return false, err
 		}
 		for _, c := range comments {
-			if !slices.ContainsFunc(authors, func(a string) bool { return strings.EqualFold(a, c.Login) }) {
+			if !slices.ContainsFunc(authors, func(a string) bool { return sameLogin(a, c.Login) }) {
 				if skipped == "" && strings.Contains(c.Body, text) {
 					skipped = fmt.Sprintf("a comment with the text is by %s, not %s", quote(c.Login), quoteAll(authors))
 				}
@@ -173,6 +173,17 @@ func WaitComment(ctx context.Context, api API, p Poll, s Subject, text string, a
 		return false, nil
 	})
 	return skipped, err
+}
+
+// sameLogin compares logins without regard to ASCII case only. GitHub logins are ASCII; Unicode folding would let a
+// lookalike such as the Kelvin sign match "k".
+func sameLogin(want, got string) bool {
+	for i := 0; i < len(got); i++ {
+		if got[i] >= 0x80 {
+			return false
+		}
+	}
+	return strings.EqualFold(want, got)
 }
 
 // quoteAll quotes each login and joins them with " or ".

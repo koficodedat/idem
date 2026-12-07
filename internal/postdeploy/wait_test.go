@@ -263,6 +263,33 @@ func TestWaitCommentAuthorIgnoresCase(t *testing.T) {
 	}
 }
 
+// GitHub logins are ASCII: case folds only for ASCII, so a lookalike that Unicode folds to a letter of the author's
+// login (the Kelvin sign to k, the long s to s) is another login.
+func TestWaitCommentAuthorFoldsASCIIOnly(t *testing.T) {
+	for _, tc := range []struct{ author, forged string }{
+		{"kilo-bot[bot]", string(rune(0x212a)) + "ilo-bot[bot]"},    // the Kelvin sign
+		{"sierra-bot[bot]", string(rune(0x17f)) + "ierra-bot[bot]"}, // the long s
+	} {
+		author, forged := tc.author, tc.forged
+		if !strings.EqualFold(author, forged) {
+			t.Fatalf("%q does not fold to %q: the test proves nothing", forged, author)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		api := &fakeAPI{comments: func(n int) ([]github.Comment, error) {
+			if n > 1 {
+				cancel()
+			}
+			return []github.Comment{by(forged, "ready")}, nil
+		}}
+		p, _ := fakePoll()
+		_, err := WaitComment(ctx, api, p, subj, "ready", []string{author})
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("login %q released the wait for author %q (err %v)", forged, author, err)
+		}
+	}
+}
+
 // When only another author posted the text, the wait runs to its end and says whose comment it skipped, quoted and
 // bounded, so a missing [bot] in the config is easy to spot.
 func TestWaitCommentSaysWhoseCommentItSkipped(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"regexp"
@@ -67,7 +68,10 @@ func CheckHealth(body []byte, field string, expect map[string]any, sha string) (
 	var parsed any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber() // numbers compare exactly, never through a rounded float64
-	if err := dec.Decode(&parsed); err != nil || dec.More() {
+	if err := dec.Decode(&parsed); err != nil {
+		return false, "health response is not JSON"
+	}
+	if _, err := dec.Token(); err != io.EOF { // one value and nothing after it, not even a stray ] or }
 		return false, "health response is not JSON"
 	}
 	doc, isObject := parsed.(map[string]any)
@@ -110,24 +114,36 @@ func sameJSON(got, want any) bool {
 	case int:
 		w = big.NewRat(int64(x), 1)
 	case float64:
-		w = new(big.Rat).SetFloat64(x)
+		// The decimal the config wrote (0.1, not the binary value nearest it); nil for Inf or NaN.
+		w, _ = new(big.Rat).SetString(strconv.FormatFloat(x, 'g', -1, 64))
 	case bool, string:
 		return got == want
 	default:
 		return false
 	}
 	n, isNum := got.(json.Number)
-	if !isNum || w == nil {
+	// A longer number than any value worth expecting is refused unread: parsing a 4 MiB one exactly takes seconds.
+	if !isNum || w == nil || len(n) > maxNumber {
 		return false
 	}
 	g, parsed := new(big.Rat).SetString(n.String())
 	return parsed && g.Cmp(w) == 0
 }
 
-// shown is a JSON value for a message: a string quoted, anything else as JSON; either cut to maxQuoted characters.
+// maxNumber bounds the digits of a JSON number sameJSON compares.
+const maxNumber = 64
+
+// shown is a JSON value for a message. A string is quoted (escaping every control, format and other unprintable
+// rune) and cut; an object or a list is named by its kind only, since its text could carry anything; a number, true,
+// false or null is ASCII and is cut.
 func shown(v any) string {
-	if s, isStr := v.(string); isStr {
-		return quote(s)
+	switch x := v.(type) {
+	case string:
+		return quote(x)
+	case map[string]any:
+		return "an object"
+	case []any:
+		return "a list"
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
