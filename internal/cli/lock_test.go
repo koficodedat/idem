@@ -92,6 +92,22 @@ func TestLockLineRecordsTheCommandsExit(t *testing.T) {
 	}
 }
 
+// A command a signal killed that idem did not send failed by itself: its line records the exit Go reports (-1), as a
+// job's step does natively, so the line judges a failure and not a not-tested run.
+func TestLockLineRecordsACommandKilledBySignal(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"lock", "e2e", "--", "sh", "-c", "kill -ABRT $$"}, &out, &errOut); code == 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	ls, _ := metrics.Read(filepath.Join(state, "idem", "metrics"), time.Now().Add(-time.Hour))
+	if len(ls) != 1 || ls[0].Exit == nil || *ls[0].Exit != -1 || ls[0].Stop != "" || ls[0].Outcome != "gate" {
+		t.Errorf("metrics: %+v", ls)
+	}
+}
+
 func TestLockOffTouchesNothingExtra(t *testing.T) {
 	state := t.TempDir()
 	cfg := t.TempDir()

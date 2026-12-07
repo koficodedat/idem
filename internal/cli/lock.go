@@ -164,7 +164,9 @@ func newLock() *cobra.Command {
 				// idem stopped it: how it then exited says nothing of the command (one that traps SIGTERM exits 0).
 			case werr == nil:
 				end.OK, end.Exit = true, new(int)
-			case errors.As(werr, &ee) && ee.ExitCode() >= 0:
+			case errors.As(werr, &ee):
+				// A signal idem did not send (SIGSEGV, SIGABRT) is the command's own failure: Go reports it as -1,
+				// which is recorded as is, as a job's native step records it.
 				code := ee.ExitCode()
 				end.Exit = &code
 			}
