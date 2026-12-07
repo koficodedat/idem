@@ -17,6 +17,41 @@ import (
 
 func pidAlive(h Holder) bool { return h.PID == os.Getpid() || h.PID == 1 }
 
+// AcquireEvery retries at its own interval: the scheduler's admit lock is held for a few file reads, so its waiters
+// retry every 50 ms instead of every second (a wait for admission counts against limits.run, design §4.8.5).
+func TestAcquireEveryRetriesAtItsInterval(t *testing.T) {
+	dir := t.TempDir()
+	rel, err := Acquire(context.Background(), dir, "admit", Holder{PID: os.Getpid(), RunID: "a"}, pidAlive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tried := make(chan struct{})
+	var once sync.Once
+	type got struct {
+		at  time.Time
+		err error
+	}
+	done := make(chan got, 1)
+	go func() {
+		rel2, err := AcquireEvery(context.Background(), dir, "admit", Holder{PID: os.Getpid(), RunID: "b"}, pidAlive,
+			func(string) { once.Do(func() { close(tried) }) }, 20*time.Millisecond)
+		done <- got{time.Now(), err}
+		if rel2 != nil {
+			rel2()
+		}
+	}()
+	<-tried // the waiter found the lock held and now sleeps its interval
+	released := time.Now()
+	rel()
+	g := <-done
+	if g.err != nil {
+		t.Fatal(g.err)
+	}
+	if d := g.at.Sub(released); d > 500*time.Millisecond {
+		t.Errorf("took the lock %s after it was released, want about 20 ms", d)
+	}
+}
+
 // Design §4.8.5: a job still waiting for a lock when the run ends names who holds it, as "beta e2e @ 3f1c2ab".
 func TestHeldNamesTheHolder(t *testing.T) {
 	dir := t.TempDir()

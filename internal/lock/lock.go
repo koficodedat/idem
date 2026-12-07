@@ -76,8 +76,15 @@ func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) s
 func Path(dir, name string) string { return filepath.Join(dir, name+".lock") }
 
 // Acquire waits for the lock and takes it. It returns a release function, or ctx's error if ctx ends first.
-// note, when non-nil, receives progress lines ("waiting for e2e …", "removed a stale lock …").
+// note, when non-nil, receives progress lines ("waiting for e2e …", "removed a stale lock …"). While the lock is held
+// it tries again every second.
 func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note func(string)) (func(), error) {
+	return AcquireEvery(ctx, dir, name, me, alive, note, pollEvery)
+}
+
+// AcquireEvery is Acquire that tries again every poll while the lock is held: shorter for a lock held only briefly,
+// such as the scheduler's admit lock, whose waiters' time counts against limits.run (design §4.8.5).
+func AcquireEvery(ctx context.Context, dir, name string, me Holder, alive Alive, note func(string), poll time.Duration) (func(), error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -153,7 +160,7 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 			note(fmt.Sprintf("waiting for %s (%s, %s so far)", name, who, time.Since(started).Round(time.Second)))
 			lastNote = now
 		}
-		sleep(ctx, pollEvery)
+		sleep(ctx, poll)
 	}
 }
 
