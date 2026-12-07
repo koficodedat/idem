@@ -482,8 +482,10 @@ spaces its own.
 
 **The reading behind a decision.** A decision reads one machine reading: a sample, and what each lease had measured
 just before it, so a lease never reports memory the sample does not show. The reading is at most 5 s old, counted
-from the end of its sample (**Proposed**). The run's monitor reads the machine every 5 s and keeps its reading for the
-run's waiters; a waiter decides on that reading while it is fresh enough, and otherwise samples the machine itself,
+from the end of its sample (**Proposed**), on both the monotonic and the wall clock: on a Mac the monotonic clock
+stops while the machine sleeps, so a reading taken just before a sleep would read as a moment old after it wakes. A
+wall clock stepped back leaves the monotonic age to decide. The run's monitor reads the machine every 5 s and keeps
+its reading for the run's waiters; a waiter decides on that reading while it is fresh enough, and otherwise samples the machine itself,
 outside the admit lock: before the monitor's first reading, after a partial one (Docker not answering), and after a
 refused decision when no newer reading has come, since each decision reads the machine anew. Within the 5 s:
 

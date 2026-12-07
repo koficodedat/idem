@@ -41,6 +41,16 @@ type Store struct {
 	// Zero values mean the §4.8.3 defaults: heavy admissions 3 s apart (Spacing) and light ones 1 s apart
 	// (LightSpacing, never more than Spacing), a 5 s heartbeat, polling from 1 s to 5 s.
 	Spacing, LightSpacing, Heartbeat, PollMin, PollMax time.Duration
+
+	// clock is what a reading's age is judged by; nil means time.Now. Tests set it.
+	clock func() time.Time
+}
+
+func (s Store) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
 }
 
 // SpacingPrefix starts the note of a head that waits only for the spacing between admissions.
@@ -662,7 +672,7 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 			continue
 		}
 		if w.sample {
-			pre = s.presample(ctx, decided, time.Now()) // without the admit lock; then try again at once
+			pre = s.presample(ctx, decided, s.now()) // without the admit lock; then try again at once
 			if err := ctx.Err(); err != nil {
 				t.Cancel()
 				return nil, err // a sample that ended after the queue deadline must not admit
@@ -682,12 +692,12 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		if w.pace > 0 {
 			sleep, double = w.pace, false
 		}
-		if w.key == "spacing" && s.Sample != nil && (pre == nil || time.Until(pre.At.Add(sampleFresh)) < sleep) {
+		if w.key == "spacing" && s.Sample != nil && (pre == nil || !fresh(pre.At, s.now().Add(sleep))) {
 			// The head waits only for the spacing: it reads the machine meanwhile, so the decision when the spacing ends
 			// does not wait for a sample (seconds with Docker) on top of it. A kept reading serves only if it is still
 			// fresh when the spacing ends.
 			start := time.Now()
-			if pre = s.presample(ctx, decided, start.Add(sleep)); ctx.Err() != nil {
+			if pre = s.presample(ctx, decided, s.now().Add(sleep)); ctx.Err() != nil {
 				t.Cancel()
 				return nil, ctx.Err()
 			}
@@ -732,6 +742,13 @@ const queuedPoll = 500 * time.Millisecond
 // and pressure as they are now). It holds for a waiter's own sample and for a kept one alike, and it is the monitor's
 // poll interval, so a running monitor's newest reading is almost always within it. Proposed.
 const sampleFresh = 5 * time.Second
+
+// fresh reports whether a reading that ended at r is at most sampleFresh old at at, on both clocks: the monotonic
+// one, which stops while a Mac sleeps, and the wall clock, which does not. A wall clock stepped back (a negative wall
+// age) leaves the monotonic age to decide.
+func fresh(r, at time.Time) bool {
+	return at.Sub(r) <= sampleFresh && at.Round(0).Sub(r.Round(0)) <= sampleFresh
+}
 
 // Reading is one sample of the machine and the leases as they were read just before it: a lease never reports use the
 // sample does not show (measuredBefore). At is when the sample ended.
@@ -779,7 +796,7 @@ func (s Store) Read(ctx context.Context, take func(context.Context) (Sample, err
 		before = append(before, f.asLease())
 	}
 	sm, err := take(ctx)
-	r := Reading{Sample: sm, Before: before, At: time.Now()}
+	r := Reading{Sample: sm, Before: before, At: s.now()}
 	if err == nil {
 		s.Readings.put(r)
 	}
@@ -790,7 +807,7 @@ func (s Store) Read(ctx context.Context, take func(context.Context) (Sample, err
 // last refused decision (so each decision reads the machine anew) and is still within sampleFresh at until, else a
 // new one. Bounded: a wedged docker must not hold the waiter for limits.queue.
 func (s Store) presample(ctx context.Context, after, until time.Time) *Reading {
-	if r, ok := s.Readings.newest(); ok && r.At.After(after) && until.Sub(r.At) <= sampleFresh {
+	if r, ok := s.Readings.newest(); ok && r.At.After(after) && fresh(r.At, until) {
 		return &r
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -808,7 +825,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		if err != nil || !w.sample {
 			return h, w, err
 		}
-		if pre = s.presample(ctx, time.Time{}, time.Now()); ctx.Err() != nil {
+		if pre = s.presample(ctx, time.Time{}, s.now()); ctx.Err() != nil {
 			return nil, waiting{}, ctx.Err()
 		}
 	}
@@ -908,7 +925,7 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	// never as old as the reading.
 	var sm Sample
 	if s.Sample != nil {
-		if pre == nil || time.Since(pre.At) > sampleFresh {
+		if pre == nil || !fresh(pre.At, s.now()) {
 			return nil, waiting{sample: true}, nil
 		}
 		sm, before = pre.Sample, pre.Before
