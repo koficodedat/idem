@@ -44,6 +44,44 @@ func TestLearnCPUAskDoesNotReorderItsInput(t *testing.T) {
 	}
 }
 
+// Design §4.8.4: heavy when the median CPU work of the last 10 passed runs is at least 600 core-seconds. The callers
+// pick the runs (load.laneFor); this is the median over the last ten, oldest first.
+func TestHeavyByWork(t *testing.T) {
+	n := func(k int, v float64) []float64 {
+		out := make([]float64, k)
+		for i := range out {
+			out[i] = v
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		works []float64
+		want  bool
+	}{
+		{"no runs: light", nil, false},
+		{"10 at 700: heavy", n(10, 700), true},
+		{"6 at 700, 4 at 100: median 700", append(n(4, 100), n(6, 700)...), true},
+		{"5 and 5: median 400", append(n(5, 700), n(5, 100)...), false},
+		{"exactly 600: heavy", n(3, 600), true},
+		{"one run at 599: light", []float64{599}, false},
+		{"a 0.3.1 line read as 800", []float64{800}, true},
+		{"only the last ten count", append(n(5, 5000), n(10, 100)...), false},
+		{"odd count: the middle one", []float64{100, 700, 900}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HeavyByWork(tc.works); got != tc.want {
+				t.Errorf("HeavyByWork(%v) = %v, want %v", tc.works, got, tc.want)
+			}
+		})
+	}
+	in := []float64{900, 100, 700}
+	HeavyByWork(in)
+	if in[0] != 900 || in[1] != 100 || in[2] != 700 {
+		t.Errorf("input reordered: %v", in)
+	}
+}
+
 func TestLearnMem(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
