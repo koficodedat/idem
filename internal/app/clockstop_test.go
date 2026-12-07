@@ -422,6 +422,24 @@ func TestFailureBesideAWaitAtTheDeadlineSaysFailed(t *testing.T) {
 	}
 }
 
+// `idem run` ends the same way: after a failure beside the run deadline its last line says FAILED, then the deadline.
+// In observe, so the failing job starts at once (an enforce admission reads the real machine here).
+func TestRunFailureBesideTheDeadlineEndsFailed(t *testing.T) {
+	e, _ := slowEnv(t, newFakeGitHub(t), "scheduler: observe\n", "  a: {steps: [{run: 'true'}]}\n")
+	e.useRunLimit("  bad: {steps: [{run: 'true'}]}\n  locked: {exclusive: shared, steps: [{run: 'true'}]}\n")
+	rel, err := lock.Acquire(context.Background(), filepath.Join(e.stateDir(), "locks"), "shared",
+		lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, func(lock.Holder) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	code, out := e.idemRun("scheduler: observe\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if last := lines[len(lines)-1]; code != 1 || last != "idem: FAILED (run exceeded 1s)" {
+		t.Fatalf("idem run exited %d, last line %q, want 1 and FAILED:\n%s", code, last, out)
+	}
+}
+
 // When limits.run falls while idem copies the artifacts of a job whose steps passed, and the copy succeeds, every job
 // passed: in observe the run passes and posts success; with the scheduler off it fails as before. enforce, on the
 // same wall clock since 0.4, passes too (run in this process, where the machine reading can be given).

@@ -130,7 +130,9 @@ func newRun() *cobra.Command {
 				}
 			}
 			if runErr != nil {
-				return &ExitError{Code: ExitFailed, Err: runErr}
+				// FAILED first, whatever else ended the run (the run deadline, a queue limit after the failure), as the
+				// hook's footer says it: a reader must not take a failure for a time problem.
+				return &ExitError{Code: ExitFailed, Err: fmt.Errorf("FAILED (%w)", runErr)}
 			}
 			if !ok {
 				return &ExitError{Code: ExitFailed}
