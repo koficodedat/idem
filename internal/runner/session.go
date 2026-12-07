@@ -28,8 +28,8 @@ type Session struct {
 	cleanup   func()
 	runCtx    context.Context // ends with the run clock or a fatal job
 	cancelRun context.CancelCauseFunc
-	clock     *workClock // limits.run; nil when the session has none
-	info      Result     // the image a container session runs: Platform, Digest, Index
+	clock     *runClock // limits.run; nil when the session has none
+	info      Result    // the image a container session runs: Platform, Digest, Index
 
 	mu      sync.Mutex
 	state   map[string]*JobResult // every job decided in this session
@@ -102,14 +102,9 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	o.ended = func() bool { return s.runCtx.Err() != nil }
 	o.cause = func() error { return context.Cause(s.runCtx) }
 	o.failures, o.failing = s.failures, s.markFailing
-	s.clock = runClock(o, s.cancelRun)
-	if o.Monitor.Enforcing() {
-		o.work = s.clock.Begin // each job's working time, from its first step to the release of its lease
-	} else {
-		// off and observe: from here, as before (design §4.8.5); never ended. In observe nothing else bounds a wait
-		// for an exclusive lock, so the clock must.
-		s.clock.Begin()
-	}
+	// limits.run runs from here in every mode, waits included (design §4.8.5). In observe nothing else bounds a wait
+	// for an exclusive lock, so the clock must.
+	s.clock = newRunClock(o, s.cancelRun)
 	s.o = o
 	if o.Native {
 		s.ex = &nativeExec{o: o}
@@ -124,14 +119,14 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	return s, nil
 }
 
-// runClock is the run's limits.run clock: RunLimit when set, else the config's. A negative RunLimit means no clock
-// (nil): a post-deploy target has its own.
-func runClock(o Options, cancel context.CancelCauseFunc) *workClock {
+// newRunClock starts the run's limits.run clock: RunLimit when set, else the config's. A negative RunLimit means no
+// clock (nil): a post-deploy target has its own.
+func newRunClock(o Options, cancel context.CancelCauseFunc) *runClock {
 	limit := o.RunLimit
 	if limit == 0 {
 		limit = o.Config.Limits.Run
 	}
-	return newWorkClock(limit, time.Now, cancel)
+	return startRunClock(limit, cancel)
 }
 
 // Close removes the workspace and the containers (unless Keep) and stops the run clock. It is safe to call twice.
@@ -276,8 +271,13 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 	res.Duration = time.Since(started)
 
 	s.sync(c)
+	var rd runDeadline
+	if errors.As(context.Cause(c.ctx), &rd) {
+		res.Deadline = rd.limit
+	}
 	// limits.run fell after every job had passed (idem was finishing the last one: artifacts, outputs): nothing was
-	// cut short, and with the scheduler on the clock is no verdict (design §7.1). The run passed.
+	// cut short, and with the scheduler on the clock is no verdict (design §7.1). The run passed. A wall clock can fall
+	// while no job works, so this is what keeps such a run a pass (Review Focus 3).
 	allPassed := res.OK && o.Monitor.Enabled() && errors.Is(context.Cause(c.ctx), ErrRunDeadline)
 	if err := c.ctx.Err(); err != nil && !allPassed {
 		res.OK = false

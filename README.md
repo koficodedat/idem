@@ -69,7 +69,8 @@ may start a job with fewer cores than it asked for). The hang rule below is new 
 In `observe` and `enforce` a job stopped by its own `timeout` or by `limits.run` is **not tested**, not failed: how
 long a job takes says how busy the machine was, not whether the code works. With no job failing by itself, the push
 is blocked with exit 3 ("not tested: too slow on this machine: e2e reached its 8m0s timeout, ran 8m0s with 5.9 of
-12.0 cores", or "not tested: out of push time: e2e waited 6m10s for the e2e lock"), nothing is recorded or posted,
+12.0 cores", or "not tested: out of push time (limits.run 9m0s): e2e waited 6m10s for the e2e lock, held by beta e2e
+@ 3f1c2ab, and never started"), nothing is recorded or posted,
 and an earlier status stands; push again when the machine is quieter. A job with no output and no CPU use for 3
 minutes (`hang:` per job, or `hang: off`) is **hung**: a failure when the job has no network, not tested when it has
 (it may be waiting on the network). A busy job with no output is not hung. A run interrupted by Ctrl-C, SIGTERM or

@@ -185,20 +185,6 @@ func TestEnforceRefusesWhenTheMachineStaysBusy(t *testing.T) {
 	}
 }
 
-func TestWaitingForRoomIsNotPartOfTheRunLimit(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
-	mon, _ := enforceMon(t, take, 20*time.Second)
-	h, _ := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
-	released := make(chan struct{})
-	t.Cleanup(func() { <-released })                                                       // the lease's heartbeat writes until Release returns: wait, before TempDir's cleanup
-	go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
-	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 500ms}\njobs: {a: {steps: [{run: 'sleep 0.1'}]}}\n"
-	res, err := runNative(t, yaml, mon, 2)
-	if err != nil || !res.OK {
-		t.Fatalf("waited 0.7 s with a 0.5 s run limit and the run still counted the wait: %v %+v", err, res)
-	}
-}
-
 func TestRunLimitStillAppliesOnceAdmitted(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
@@ -450,70 +436,98 @@ func TestLockBeforeTheLaneCannotDeadlock(t *testing.T) {
 	mon.Finish(load.RunEnd{OK: true})
 }
 
-// funcExec runs each job's steps through a func of the job's name.
-type funcExec struct{ steps map[string]func() int }
-
-func (f *funcExec) step(_ context.Context, job *config.Job, _ int, _ config.Step, _ io.Writer) (int, error) {
-	if fn := f.steps[job.Name]; fn != nil {
-		return fn(), nil
+// Design §4.8.5: since 0.4 limits.run is wall time in enforce too, and a wait for an exclusive lock counts. Another
+// repo holds the lock past the run's limit: the run ends at limits.run, not at limits.queue, and the job never
+// started. No job failed, so the run is not tested, and the message says what the job waited for and who held it.
+// Before 0.4 the enforce clock paused while every job waited, so the run waited out limits.queue and was refused as
+// machine busy.
+func TestEnforceClockCountsWaits(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, _ := enforceMon(t, take, 4*time.Second)
+	defer mon.Finish(load.RunEnd{})
+	res, err := runHeldLock(t, mon)
+	if !errors.Is(err, ErrRunDeadline) || load.IsRefusal(err) || res == nil || res.OK {
+		t.Fatalf("err = %v: want the run deadline, not a refusal", err)
 	}
-	return 0, nil
-}
-func (f *funcExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
-	return nil, nil
-}
-
-// The reported bug (design §4.8.5): the clock started at the run's first admission and ended the run while a later
-// job was still queued for the machine.
-func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
-	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
-	mon, _ := enforceMon(t, take, 20*time.Second)
-	defer mon.Finish(load.RunEnd{OK: true})
-	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 400ms}\n"+
-		"jobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: x}]}\n")
-	o.Monitor = mon
-	ex := &funcExec{steps: map[string]func() int{
-		"a": func() int {
-			// Another repo's job takes the whole machine while a runs, and keeps it past the run limit.
-			h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
-			if err != nil {
-				t.Error(err)
-				return 1
-			}
-			released := make(chan struct{})
-			t.Cleanup(func() { <-released }) // the heartbeat writes until Release returns: wait, before TempDir's cleanup
-			go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }()
-			return 0
-		},
-		"b": func() int { time.Sleep(50 * time.Millisecond); return 0 },
-	}}
-	s := fakeSession(t, o, ex)
-	res, err := s.RunJobs(context.Background(), nil)
-	if err != nil || !res.OK {
-		t.Fatalf("b queued 0.7 s behind another repo with a 0.4 s run limit, and the queue was charged: %v %+v", err, res)
+	order := []string{"e2e"}
+	if ns := res.NotStarted(order); !reflect.DeepEqual(ns, order) {
+		t.Errorf("not started %v", ns)
+	}
+	if j := jobNamed(res, "e2e"); j.Waiting != "the e2e lock, held by gamma e2e @ deadbee" || j.Failure() {
+		t.Errorf("e2e %+v", j)
+	}
+	u := res.Untested(order)
+	var se *SlowError
+	if !errors.As(u, &se) || len(se.Jobs) != 0 || len(se.Waiting) != 1 || se.Waiting[0].Name != "e2e" || se.Stop() != StopRunDeadline {
+		t.Fatalf("untested %#v", u)
+	}
+	msg := u.Error()
+	if !strings.HasPrefix(msg, "not tested: out of push time (limits.run 200ms): e2e waited ") ||
+		!strings.HasSuffix(msg, " for the e2e lock, held by gamma e2e @ deadbee, and never started") || strings.Contains(msg, "too slow") {
+		t.Errorf("message %q", msg)
+	}
+	if se.HangHint() != "" {
+		t.Errorf("a job that never started cannot be hung: %q", se.HangHint())
 	}
 }
 
-// In enforce a wait for an exclusive lock is off the clock: it is bounded by limits.queue instead (design §4.8.5).
-func TestEnforceLeavesLockWaitsOffTheClock(t *testing.T) {
+// onWaitView calls on with each wait the view is told of, on the waiting job's goroutine.
+type onWaitView struct {
+	ui.Plain
+	on func(why string)
+}
+
+func (v *onWaitView) Waiting(_, why string) { v.on(why) }
+
+// A heavy job still waiting for the heavy lane when the run deadline falls never started; the message names the lane
+// and its holder, as the live view did.
+func TestHeavyLaneWaitAtTheDeadline(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
-	defer mon.Finish(load.RunEnd{OK: true})
-	res, err := runHeldLock(t, mon, 500*time.Millisecond)
-	if err != nil || !res.OK {
-		t.Fatalf("waited 0.5 s for a lock with a 0.2 s run limit, and the wait was charged: %v %+v", err, res)
+	defer mon.Finish(load.RunEnd{})
+	h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef", Job: "e2e"},
+		sched.OnHost, sched.Heavy, oneJob.Mem, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release() // before TempDir's cleanup: the heartbeat writes until Release returns
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {heavy: true, steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	var s *Session
+	var once sync.Once
+	o.View = &onWaitView{Plain: ui.Plain{W: io.Discard}, on: func(why string) {
+		if strings.HasPrefix(why, sched.HeavyQueuedPrefix) {
+			// The deadline falls while the job waits for the lane: the clock's own cancel, at a known moment.
+			once.Do(func() { s.cancelRun(runDeadline{9 * time.Minute}) })
+		}
+	}}
+	s = fakeSession(t, o, &countExec{})
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrRunDeadline) || res == nil {
+		t.Fatalf("err = %v", err)
+	}
+	if j := jobNamed(res, "e2e"); !j.NotStarted || j.Waiting != "the heavy lane behind gamma e2e @ deadbee" {
+		t.Errorf("e2e %+v", j)
+	}
+	u := res.Untested([]string{"e2e"})
+	if !IsSlow(u) || !strings.HasPrefix(u.Error(), "not tested: out of push time (limits.run 9m0s): e2e waited ") ||
+		!strings.HasSuffix(u.Error(), " for the heavy lane behind gamma e2e @ deadbee, and never started") {
+		t.Errorf("untested %v", u)
 	}
 }
 
-// off and observe are exactly as before: the clock starts when the session opens, so a lock wait counts. In
-// observe nothing else bounds a lock wait, so a holder that never lets go must still end the run at limits.run.
-func TestOffAndObserveClockStartsAtOpen(t *testing.T) {
+// In every mode the clock starts when the session opens, so a lock wait counts. Nothing else bounds a lock wait in
+// observe, and in enforce limits.queue is longer than limits.run here: a holder that never lets go must end the run
+// at limits.run.
+func TestClockStartsAtOpenInEveryMode(t *testing.T) {
 	observe := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
 		Poll: 10 * time.Millisecond, Take: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil }}
 	defer observe.Finish(load.RunEnd{})
-	for name, mon := range map[string]*load.Monitor{"no monitor": nil, "mode off": {Mode: userconfig.Off}, "observe": observe} {
-		res, err := runHeldLock(t, mon, 0)
-		if !errors.Is(err, ErrRunDeadline) || res.OK {
+	enforce, _ := enforceMon(t, func(context.Context) (sched.Sample, error) { return roomFor(4), nil }, 4*time.Second)
+	defer enforce.Finish(load.RunEnd{})
+	for name, mon := range map[string]*load.Monitor{"no monitor": nil, "mode off": {Mode: userconfig.Off}, "observe": observe, "enforce": enforce} {
+		res, err := runHeldLock(t, mon)
+		if !errors.Is(err, ErrRunDeadline) || load.IsRefusal(err) || res.OK {
 			t.Errorf("%s: a lock held for good did not end the run at limits.run: err = %v", name, err)
 		}
 	}
@@ -544,21 +558,15 @@ func TestTargetLockWaitIsBoundedByTheQueueInObserve(t *testing.T) {
 	}
 }
 
-// runHeldLock runs one exclusive job with limits.run 200ms while another repo holds its lock for hold, or, when hold
-// is 0, until the test ends. The run itself is given at most 5 s, so a run with no clock fails instead of hanging.
-func runHeldLock(t *testing.T, mon *load.Monitor, hold time.Duration) (*Result, error) {
+// runHeldLock runs one exclusive job with limits.run 200ms while another repo's e2e holds its lock until the test
+// ends. The run itself is given at most 5 s, so a run with no clock fails instead of hanging.
+func runHeldLock(t *testing.T, mon *load.Monitor) (*Result, error) {
 	t.Helper()
-	return runHeld(t, mon, hold, 0)
+	return runHeldLockAs(t, mon, 0)
 }
 
-// runHeldLockAs is runHeldLock with the lock held for good and the given RunLimit (-1: a target's session), given at
-// most 1 s.
+// runHeldLockAs is runHeldLock with the given RunLimit (-1: a target's session), given at most 1 s when set.
 func runHeldLockAs(t *testing.T, mon *load.Monitor, runLimit time.Duration) (*Result, error) {
-	t.Helper()
-	return runHeld(t, mon, 0, runLimit)
-}
-
-func runHeld(t *testing.T, mon *load.Monitor, hold, runLimit time.Duration) (*Result, error) {
 	t.Helper()
 	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {e2e: {exclusive: e2e, steps: [{run: x}]}}\n")
 	o.Monitor, o.RunLimit = mon, runLimit
@@ -567,17 +575,12 @@ func runHeld(t *testing.T, mon *load.Monitor, hold, runLimit time.Duration) (*Re
 		limit = time.Second
 		o.Pause = func() func() { return nil } // a target's clock: the wait is off it
 	}
-	rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, o.Alive, nil)
+	holder := lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef", Job: "e2e"}
+	rel, err := lock.Acquire(context.Background(), o.LockDir, "e2e", holder, o.Alive, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hold > 0 {
-		released := make(chan struct{})
-		t.Cleanup(func() { <-released }) // the lock file goes when rel returns: wait, before TempDir's cleanup
-		go func() { defer close(released); time.Sleep(hold); rel() }()
-	} else {
-		t.Cleanup(rel)
-	}
+	t.Cleanup(rel)
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	s := fakeSession(t, o, &countExec{})
@@ -785,7 +788,10 @@ func TestQueuedJobAtTheDeadlineIsNotStarted(t *testing.T) {
 	if w := jobNamed(res, slow[0]); w.Stop != StopRunDeadline || !strings.Contains(w.Reason, "stopped at limits.run (300ms), not tested") || !strings.Contains(w.Reason, "not tested") {
 		t.Errorf("working job %+v: want the deadline as its cause", w)
 	}
-	if u := res.Untested(order); !IsSlow(u) || !strings.Contains(u.Error(), "not tested: too slow on this machine: "+slow[0]+" ran ") {
+	// Since 0.4 the wait counts and the message says what each job was doing: one worked, the other waited (for
+	// memory, once its first note came).
+	if u := res.Untested(order); !IsSlow(u) || !strings.HasPrefix(u.Error(), "not tested: out of push time (limits.run 300ms): "+slow[0]+" ran ") ||
+		!strings.Contains(u.Error(), "; "+notStarted[0]+" waited ") || !strings.HasSuffix(u.Error(), " and never started") {
 		t.Errorf("untested %v", u)
 	}
 	q := jobNamed(res, notStarted[0])
@@ -964,10 +970,12 @@ func TestJobsAfterTheRunEndedNeverStart(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 			order := o.Config.JobOrder
-			// c normally passes before the deadline; on a slow machine its admission may outlast it (then it is not
-			// started too). b, in the next phase, never starts either way.
+			// a and c are admitted one after the other. Since 0.4 the wait for admission is on the clock in enforce too,
+			// and the loser of the race for the admit lock may wait out the deadline: then a, or c, is not started too,
+			// and a is not stopped. b, in the next phase, never starts either way.
 			ns, f, sl := res.NotStarted(order), res.Failed(order), res.Slow(order)
-			if !slices.Contains(ns, "b") || len(f) != 0 || !reflect.DeepEqual(sl, []string{"a"}) || len(res.Cancelled(order)) != 0 {
+			aDone := reflect.DeepEqual(sl, []string{"a"}) || (len(sl) == 0 && slices.Contains(ns, "a"))
+			if !slices.Contains(ns, "b") || len(f) != 0 || !aDone || len(res.Cancelled(order)) != 0 {
 				t.Errorf("not started %v, failed %v, stopped %v, cancelled %v", ns, f, sl, res.Cancelled(order))
 			}
 			if ex.ran("b") != 0 {
@@ -983,36 +991,23 @@ func TestJobsAfterTheRunEndedNeverStart(t *testing.T) {
 	}
 }
 
-// A job admitted after the run's time is used up (the timer fired just as the last working job ended) never
-// starts: it is not started, not cancelled after starting, and its step never runs.
-func TestJobAdmittedAfterTheTimeIsUsedUpIsNotStarted(t *testing.T) {
+// A job admitted just as the run deadline fell (the session's run has ended, and the job's context has not heard
+// yet) never starts: it is not started, not cancelled after starting, and its step never runs.
+func TestJobAdmittedAfterTheRunEndedIsNotStarted(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
 	mon, _ := enforceMon(t, take, 5*time.Second)
 	t.Cleanup(mon.Stop)
 	cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n"))
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-	f := newFake()
-	clock := newWorkClock(time.Hour, f.now, cancel)
-	end := clock.Begin()
-	f.at(time.Hour) // the whole limit used by an earlier job...
-	end()           // ...which ended just before its timer fired: the run is still on
-	if ctx.Err() != nil {
-		t.Fatal("fixture: the run ended with nothing working")
-	}
 	o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
 		View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {},
-		work: clock.Begin, ended: func() bool { return ctx.Err() != nil }}
+		ended: func() bool { return true }, cause: func() error { return runDeadline{time.Hour} }}
 	ex := &countExec{}
-	r := runJob(ctx, o, ex, cfg.Jobs["a"])
-	if !r.NotStarted || r.Cancelled || r.OK || !r.NotTested {
+	r := runJob(context.Background(), o, ex, cfg.Jobs["a"])
+	if !r.NotStarted || r.Cancelled || r.OK || !r.NotTested || !strings.Contains(r.Reason, "run exceeded 1h0m0s") {
 		t.Errorf("%+v: want not started", r)
 	}
 	if ex.steps["a"] != 0 {
-		t.Errorf("the step ran %d times after the time was used up", ex.steps["a"])
-	}
-	if !errors.Is(context.Cause(ctx), ErrRunDeadline) {
-		t.Errorf("cause %v", context.Cause(ctx))
+		t.Errorf("the step ran %d times after the run ended", ex.steps["a"])
 	}
 	// The job's line is marked, and the run is not load-affected by a job that never started.
 	if out := mon.Finish(load.RunEnd{OK: false, Total: 1, NotStarted: 1}); out == sched.OutcomeLoadAffected {

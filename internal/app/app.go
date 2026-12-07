@@ -224,10 +224,11 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		// No job failed by itself, and Docker could not start a job's container or a clock (a job's timeout, limits.run)
 		// stopped one: the run is not tested, not failed. Like a precondition, nothing is recorded or posted, so an
 		// earlier status stands (design §7.1).
+		// Untested names the jobs limits.run kept from starting, and what each waited for (design §4.8.5).
 		u := res.Untested(c.JobOrder)
 		if u == nil && errors.Is(runErr, runner.ErrRunDeadline) && mon.Enabled() && len(res.Failed(c.JobOrder)) == 0 {
-			// limits.run fell while no job worked (a lock wait in observe, a phase that never started): no job failed.
-			u = &runner.SlowError{NotStarted: notStarted}
+			// limits.run ended the run and no job failed, though none is listed as stopped or not started.
+			u = &runner.SlowError{Limit: res.Deadline}
 		}
 		if u != nil {
 			runErr = u
@@ -314,12 +315,13 @@ func jobRec(j runner.JobResult) record.JobRec {
 	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop, Hung: j.Hung}
 }
 
-// Stopped names the jobs that are neither passed nor failed, for the last line: "too slow, not tested: e2e; not
-// started: b; cancelled: c; not tested: build (idem failed)", or "".
+// Stopped names the jobs that are neither passed nor failed, for the last line: "not tested: e2e; not started: b;
+// cancelled: c; not tested: build (idem failed)", or "". A job a clock stopped is not tested (design §4.8.5): its
+// timeout or limits.run says how fast the machine was, and the message above it says which.
 func Stopped(res *runner.Result, order []string) string {
 	var parts []string
 	if s := res.Slow(order); len(s) > 0 {
-		parts = append(parts, "too slow, not tested: "+strings.Join(s, ", "))
+		parts = append(parts, "not tested: "+strings.Join(s, ", "))
 	}
 	if ns := res.NotStarted(order); len(ns) > 0 {
 		parts = append(parts, "not started: "+strings.Join(ns, ", "))

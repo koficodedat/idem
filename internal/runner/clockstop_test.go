@@ -29,7 +29,7 @@ func busyCores(t *testing.T, mode userconfig.Mode, cpu float64) *load.Monitor {
 		Poll: 10 * time.Millisecond, Take: take, Queue: 5 * time.Second, Ceiling: 0.85, Now: time.Now}
 	m.Stats = func(context.Context) ([]sample.RunStat, error) {
 		var out []sample.RunStat
-		for _, j := range []string{"slow", "bad", "ok"} {
+		for _, j := range []string{"slow", "bad", "ok", "e2e"} {
 			out = append(out, sample.RunStat{ContainerStat: sample.ContainerStat{Name: "idem-R-" + j + "-0", CPU: cpu}, Run: "R"})
 		}
 		return out, nil
@@ -76,7 +76,7 @@ func TestJobTimeoutIsNotTested(t *testing.T) {
 			if !errors.As(u, &se) || se.Stop() != StopTimeout || !reflect.DeepEqual(se.Names(), []string{"slow"}) {
 				t.Fatalf("untested %v", u)
 			}
-			if !strings.HasPrefix(u.Error(), "not tested: too slow on this machine: slow ran ") || !strings.HasSuffix(u.Error(), "ms with 5.9 of 12.0 cores") ||
+			if !strings.HasPrefix(u.Error(), "not tested: too slow on this machine: slow reached its 200ms timeout, ran ") || !strings.HasSuffix(u.Error(), "ms with 5.9 of 12.0 cores") ||
 				strings.Contains(u.Error(), "\n") {
 				t.Errorf("message %q", u.Error())
 			}
@@ -172,35 +172,111 @@ func TestRanWithSaysWhatIsUnknown(t *testing.T) {
 	}
 }
 
-// The run's message names each stopped job and, for limits.run, says so.
+// Design §4.8.5: the run's message says what each unfinished job was doing. A job its own timeout stopped was too
+// slow on this machine; one working or waiting when the run deadline fell ran out of push time.
 func TestSlowErrorNamesEachJob(t *testing.T) {
-	e := &SlowError{Jobs: []JobResult{
-		{Name: "e2e", Stop: StopTimeout, Ran: 8 * time.Minute, Usage: load.Usage{CPU: 5.9, Cores: 12, Samples: 90}},
-		{Name: "unit", Stop: StopRunDeadline, Ran: 70 * time.Second},
+	e := &SlowError{Limit: 9 * time.Minute, Jobs: []JobResult{
+		{Name: "e2e", Stop: StopTimeout, Limit: 8 * time.Minute, Ran: 8 * time.Minute, Usage: load.Usage{CPU: 5.9, Cores: 12, Samples: 90}},
+		{Name: "unit", Stop: StopRunDeadline, Limit: 9 * time.Minute, Ran: 70 * time.Second},
+	}, Waiting: []JobResult{
+		{Name: "lint", NotStarted: true, Duration: 6*time.Minute + 10*time.Second, Waiting: "the e2e lock, held by beta e2e @ 3f1c2ab"},
 	}}
-	want := "not tested: too slow on this machine: e2e ran 8m0s with 5.9 of 12.0 cores; unit ran 1m10s, CPU use unknown when the run reached limits.run"
+	want := "not tested: too slow on this machine: e2e reached its 8m0s timeout, ran 8m0s with 5.9 of 12.0 cores; " +
+		"out of push time (limits.run 9m0s): unit ran 1m10s, CPU use unknown; lint waited 6m10s for the e2e lock, held by beta e2e @ 3f1c2ab, and never started"
 	if e.Error() != want || e.Stop() != StopRunDeadline {
+		t.Errorf("%q, stop %s", e.Error(), e.Stop())
+	}
+	// Only timeouts: too slow, and the stop is the timeout.
+	e = &SlowError{Jobs: e.Jobs[:1]}
+	if e.Error() != "not tested: too slow on this machine: e2e reached its 8m0s timeout, ran 8m0s with 5.9 of 12.0 cores" || e.Stop() != StopTimeout {
 		t.Errorf("%q, stop %s", e.Error(), e.Stop())
 	}
 }
 
-// slowFinishExec passes every step at once and holds finish (copying artifacts, say) for hold, then returns nil:
-// the context it gets is not the one that ends the wait, as containerExec.finish copies past a cancel.
-type slowFinishExec struct{ hold time.Duration }
+// Design §4.8.5: a job its own timeout stopped is too slow on this machine, and the message names the timeout.
+func TestOwnTimeoutSaysTooSlow(t *testing.T) {
+	res, err := runSlow(t, busyCores(t, userconfig.Enforce, 5.9), "slow", "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := res.Untested([]string{"slow", "bad", "ok"})
+	if !IsSlow(u) || !strings.HasPrefix(u.Error(), "not tested: too slow on this machine: slow reached its 200ms timeout, ran ") ||
+		!strings.HasSuffix(u.Error(), " with 5.9 of 12.0 cores") || strings.Contains(u.Error(), "push time") {
+		t.Errorf("untested %v", u)
+	}
+	if j := jobNamed(res, "slow"); j.Limit != 200*time.Millisecond {
+		t.Errorf("slow %+v: want its timeout as the limit", j)
+	}
+}
+
+// Design §4.8.5: a job still working when the run deadline falls ran out of push time; the message names limits.run,
+// not the machine's speed.
+func TestDeadlineWhileWorkingSaysOutOfPushTime(t *testing.T) {
+	mon := busyCores(t, userconfig.Enforce, 5.9)
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 300ms}\njobs: {e2e: {steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	s := fakeSession(t, o, &blockExec{block: map[string]bool{"e2e": true}})
+	s.o.Native = false // a container job, which the monitor samples
+	res, err := s.RunJobs(context.Background(), nil)
+	mon.Finish(load.RunEnd{})
+	if !errors.Is(err, ErrRunDeadline) || res == nil {
+		t.Fatalf("err %v", err)
+	}
+	u := res.Untested([]string{"e2e"})
+	var se *SlowError
+	if !errors.As(u, &se) || se.Stop() != StopRunDeadline || !strings.HasPrefix(u.Error(), "not tested: out of push time (limits.run 300ms): e2e ran ") ||
+		!strings.HasSuffix(u.Error(), " with 5.9 of 12.0 cores") || strings.Contains(u.Error(), "too slow") {
+		t.Errorf("untested %v", u)
+	}
+	if j := jobNamed(res, "e2e"); j.Stop != StopRunDeadline || j.Limit != 300*time.Millisecond || j.Waiting != "" {
+		t.Errorf("e2e %+v", j)
+	}
+}
+
+// With the scheduler off the clock is as in 0.3.2: from the session's start, and a stop is a failure. A job working
+// at the deadline is failed, not out of push time; a lock wait the deadline ends is no "out of push time" either.
+func TestOffClockUnchanged(t *testing.T) {
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 300ms}\njobs: {e2e: {steps: [{run: x}]}}\n")
+	s := fakeSession(t, o, &blockExec{block: map[string]bool{"e2e": true}})
+	res, err := s.RunJobs(context.Background(), nil)
+	order := []string{"e2e"}
+	if !errors.Is(err, ErrRunDeadline) || res.OK || !reflect.DeepEqual(res.Failed(order), order) || res.Untested(order) != nil {
+		t.Fatalf("off, working at the deadline: err %v, failed %v, untested %v", err, res.Failed(order), res.Untested(order))
+	}
+	if j := jobNamed(res, "e2e"); j.Stop != "" || j.StoppedBy != StopRunDeadline || j.Reason != "run stopped: run exceeded 300ms" {
+		t.Errorf("e2e %+v", j)
+	}
+
+	res, err = runHeldLock(t, nil)
+	if !errors.Is(err, ErrRunDeadline) || res.OK {
+		t.Fatalf("off, a lock held for good: err %v", err)
+	}
+	if u := res.Untested(order); IsSlow(u) || len(res.NotStarted(order)) != 0 {
+		t.Errorf("off, a lock wait at the deadline: untested %v, not started %v", u, res.NotStarted(order))
+	}
+}
+
+// slowFinishExec passes every step at once and holds finish (copying artifacts, say) until the run ends, then returns
+// nil, as containerExec.finish copies past a cancel.
+type slowFinishExec struct{}
 
 func (slowFinishExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
 	return 0, nil
 }
 
-func (f slowFinishExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
-	time.Sleep(f.hold)
+func (slowFinishExec) finish(ctx context.Context, _ *config.Job, _ bool) (map[string]string, error) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+	}
 	return nil, nil
 }
 
-// Design §7.1: when limits.run falls while idem finishes a job whose steps passed and the finish still succeeds, every
-// job passed and its outputs are complete: with the scheduler on the run passes, as limits.run is no verdict. With the
-// scheduler off it is the deadline failure it was.
-func TestDeadlineWhileFinishingAPassedJob(t *testing.T) {
+// Review Focus 3, design §7.1: with a wall clock the deadline can fall while no job works. When it falls while idem
+// finishes the last job, whose steps passed, and the finish still succeeds, every job passed and its outputs are
+// complete: with the scheduler on (enforce too, since 0.4 on the same wall clock) the run passes, as limits.run is no
+// verdict. With the scheduler off it is the deadline failure it was.
+func TestDeadlineAfterAllPassedStillPasses(t *testing.T) {
 	yaml := "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 200ms}\njobs: {a: {steps: [{run: x}]}}\n"
 	for _, c := range []struct {
 		name string
@@ -208,12 +284,13 @@ func TestDeadlineWhileFinishingAPassedJob(t *testing.T) {
 		pass bool
 	}{
 		{"observe", func(t *testing.T) *load.Monitor { return busyCores(t, userconfig.Observe, 1) }, true},
+		{"enforce", func(t *testing.T) *load.Monitor { return busyCores(t, userconfig.Enforce, 1) }, true},
 		{"off", func(*testing.T) *load.Monitor { return nil }, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			o := sessionOptions(t, yaml)
 			o.Monitor = c.mon(t)
-			s := fakeSession(t, o, slowFinishExec{hold: 500 * time.Millisecond})
+			s := fakeSession(t, o, slowFinishExec{})
 			res, err := s.RunJobs(context.Background(), nil)
 			o.Monitor.Finish(load.RunEnd{})
 			if c.pass && (err != nil || !res.OK) {
@@ -226,11 +303,17 @@ func TestDeadlineWhileFinishingAPassedJob(t *testing.T) {
 	}
 }
 
-// When limits.run kept every job from starting and none failed, the run is not tested and says which jobs never
-// started; its stop is the run deadline.
+// When limits.run kept every job from starting and none failed, the run is not tested and says, for each job, how
+// long it waited and for what; its stop is the run deadline. A job of a later phase waited for nothing.
 func TestSlowErrorForJobsThatNeverStarted(t *testing.T) {
-	e := &SlowError{NotStarted: []string{"a", "b"}}
-	if e.Error() != "not tested: too slow on this machine: the run reached limits.run before a, b started" || e.Stop() != StopRunDeadline {
+	e := &SlowError{Limit: 9 * time.Minute, Waiting: []JobResult{
+		{Name: "a", NotStarted: true, Duration: 2 * time.Second},
+		{Name: "b", NotStarted: true, Duration: 5 * time.Minute, Waiting: "memory: vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)"},
+		{Name: "c", NotStarted: true},
+	}}
+	want := "not tested: out of push time (limits.run 9m0s): a waited 2s and never started; " +
+		"b waited 5m0s for memory: vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB), and never started; c never started"
+	if e.Error() != want || e.Stop() != StopRunDeadline || e.HangHint() != "" {
 		t.Errorf("%q, stop %s", e.Error(), e.Stop())
 	}
 }

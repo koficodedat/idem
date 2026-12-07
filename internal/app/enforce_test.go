@@ -157,14 +157,15 @@ func TestStoppedNamesNotStartedAndCancelledJobs(t *testing.T) {
 		{Name: "a", Reason: "exit code 1", Exit: &one}, // its own exit: a failure (sched.Judge)
 		{Name: "c", Cancelled: true},
 		{Name: "b", NotStarted: true, NotTested: true},
+		{Name: "g", Stop: runner.StopTimeout, StoppedBy: runner.StopTimeout}, // its timeout stopped it: not tested (design §4.8.5)
 		{Name: "d", OK: true},
 		// Its step exited 0, then idem could not hash its outputs: not tested, and listed as such beside a's failure.
 		{Name: "e", Reason: "outputs not hashed", Exit: &zero, NotTested: true},
 		// Its step exited 1 before idem failed: its own failure stands.
 		{Name: "f", Reason: "exit code 1", Exit: &one, NotTested: true},
 	}}
-	order := []string{"a", "b", "c", "d", "e", "f"}
-	if got := Stopped(res, order); got != "not started: b; cancelled: c; not tested: e (idem failed)" {
+	order := []string{"a", "b", "c", "d", "e", "f", "g"}
+	if got := Stopped(res, order); got != "not tested: g; not started: b; cancelled: c; not tested: e (idem failed)" {
 		t.Errorf("%q", got)
 	}
 	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a", "f"}) {

@@ -20,7 +20,8 @@ const (
 	HookFailed  = 1
 	HookRefused = 2
 	// HookBusy: the machine had no room within limits.queue, a job was killed for memory twice, or a clock stopped a
-	// job (too slow on this machine), with no job failing by itself (design §4.8.5, §7.1).
+	// job or kept it from starting (too slow on this machine, out of push time), with no job failing by itself (design
+	// §4.8.5, §7.1).
 	// Distinct from HookRefused so a script can tell "try again later" from "fix something".
 	HookBusy = 3
 )
@@ -72,7 +73,8 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 		a.View.Footer("idem: " + err.Error() + " The push is cancelled; nothing was recorded or posted.")
 		return HookBusy
 	case runner.IsSlow(err):
-		// A clock stopped a job and no job failed by itself: the machine's speed, not the code's verdict (design §7.1).
+		// A clock stopped a job or kept it from starting, and no job failed by itself: the machine's speed or the push's
+		// time budget, not the code's verdict (design §4.8.5, §7.1).
 		var slow *runner.SlowError
 		errors.As(err, &slow)
 		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled. Push again when the machine is quieter" + slow.HangHint())

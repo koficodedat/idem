@@ -91,7 +91,8 @@ func newRun() *cobra.Command {
 				return &ExitError{Code: ExitRefused, Err: runErr} // the machine ended it: not a failed gate, nothing recorded
 			}
 			if runner.IsSlow(runErr) {
-				// A clock stopped a job and no job failed: too slow on this machine, not tested (design §7.1).
+				// A clock stopped a job or kept it from starting, and no job failed: too slow on this machine, or out of push
+				// time, not tested (design §4.8.5, §7.1).
 				var slow *runner.SlowError
 				errors.As(runErr, &slow)
 				return &ExitError{Code: ExitRefused, Err: fmt.Errorf("%w; nothing was recorded or posted%s", runErr, slow.HangHint())}

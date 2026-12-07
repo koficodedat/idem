@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -220,7 +221,7 @@ func TestJobTimeoutIsNotTestedThroughRunAndHook(t *testing.T) {
 			sha := e.mustGit("rev-parse", "HEAD")
 
 			code, out := e.idemRun(mode)
-			if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: hang ran 1") || !strings.Contains(out, "nothing was recorded or posted") {
+			if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: hang reached its 1s timeout, ran 1") || !strings.Contains(out, "nothing was recorded or posted") {
 				t.Fatalf("idem run exited %d, want 3 and the job named:\n%s", code, out)
 			}
 			if strings.Contains(out, "FAILED") {
@@ -276,7 +277,7 @@ func TestRunDeadlineIsNotTested(t *testing.T) {
 	sha := e.mustGit("rev-parse", "HEAD")
 
 	code, out := e.idemRun("scheduler: observe\n")
-	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: hang ran ") || !strings.Contains(out, "when the run reached limits.run") {
+	if code != 3 || !strings.Contains(out, "not tested: out of push time (limits.run 1s): hang ran ") || strings.Contains(out, "too slow") {
 		t.Fatalf("idem run exited %d, want 3:\n%s", code, out)
 	}
 	if gh.count() != 0 {
@@ -291,14 +292,15 @@ func TestRunDeadlineIsNotTested(t *testing.T) {
 }
 
 // A job that fails by itself beside one its timeout stopped makes an ordinary failed run: exit 1, the failure posted
-// naming only that job, the run record listing the stopped one apart, and the last line saying it was too slow.
+// naming only that job, the run record listing the stopped one apart, and the last line saying it was not tested
+// (design §4.8.5).
 func TestRealFailureBesideATimeoutIsPosted(t *testing.T) {
 	gh := newFakeGitHub(t)
 	e, _ := slowEnv(t, gh, "scheduler: observe\n", "  hang: {timeout: 1s, steps: [{run: 'true'}]}\n  bad: {steps: [{run: 'true'}]}\n")
 	sha := e.mustGit("rev-parse", "HEAD")
 
 	code, out := e.idemRun("scheduler: observe\n")
-	if code != 1 || !strings.Contains(out, "FAILED") || !strings.Contains(out, "too slow, not tested: hang") {
+	if code != 1 || !strings.Contains(out, "FAILED") || !strings.Contains(out, "; not tested: hang") || strings.Contains(out, "too slow, not tested") {
 		t.Fatalf("idem run exited %d, want 1:\n%s", code, out)
 	}
 	if gh.count() != 1 || gh.posts[0]["state"] != "failure" || !strings.HasSuffix(gh.posts[0]["description"], "failed: bad") {
@@ -327,41 +329,53 @@ func TestJobTimeoutWithTheSchedulerOffIsAFailure(t *testing.T) {
 	}
 }
 
-// useRunLimit commits jobs with limits.run 1s and pushes them, so GitHub has the commit.
+// useRunLimit commits jobs with limits.run 1s (and limits.queue 5s) and pushes them, so GitHub has the commit.
 func (e *env) useRunLimit(jobs string) string {
 	e.t.Helper()
-	cfg := "version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  index: " + fakeDigest + "\n  platforms: {linux/arm64: " + fakeDigest + "}\nlimits: {run: 1s}\njobs:\n" + jobs
+	cfg := "version: 1\nimage:\n  ref: ghcr.io/o/r-ci\n  index: " + fakeDigest + "\n  platforms: {linux/arm64: " + fakeDigest + "}\nlimits: {run: 1s, queue: 5s}\njobs:\n" + jobs
 	os.WriteFile(filepath.Join(e.work, ".idem.yml"), []byte(cfg), 0o644)
 	e.mustGit("commit", "-q", "-am", "run limit")
 	e.mustGit("push", "-q", "--no-verify", "origin", "main")
 	return e.mustGit("rev-parse", "HEAD")
 }
 
-// In observe a wait for an exclusive lock counts against limits.run. When the run reaches it while the only job still
-// waits for the lock, no job worked or failed: not tested, exit 3, nothing posted or recorded (design §7.1).
-func TestRunDeadlineDuringALockWaitIsNotTested(t *testing.T) {
-	gh := newFakeGitHub(t)
-	e, _ := slowEnv(t, gh, "scheduler: observe\n", "  a: {steps: [{run: 'true'}]}\n")
-	sha := e.useRunLimit("  locked: {exclusive: shared, steps: [{run: 'true'}]}\n")
-	rel, err := lock.Acquire(context.Background(), filepath.Join(e.stateDir(), "locks"), "shared",
-		lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, func(lock.Holder) bool { return true }, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rel()
+// Design §4.8.5: a wait for an exclusive lock counts against limits.run in every mode; in enforce since 0.4, when the
+// clock stopped pausing while every job waited. When the run reaches it while the only job still waits for the lock,
+// no job worked or failed: not tested, exit 3 from `idem run` and the pre-push hook, nothing posted or recorded
+// (design §7.1). The message says how long the job waited, for which lock and who held it. Before 0.4 an enforce run
+// waited out limits.queue (5s here) and was refused as machine busy.
+func TestEnforceClockCountsWaits(t *testing.T) {
+	for _, mode := range []string{"scheduler: observe\n", "scheduler: enforce\n"} {
+		t.Run(strings.TrimSpace(mode), func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			e, _ := slowEnv(t, gh, mode, "  a: {steps: [{run: 'true'}]}\n")
+			sha := e.useRunLimit("  locked: {exclusive: shared, steps: [{run: 'true'}]}\n")
+			rel, err := lock.Acquire(context.Background(), filepath.Join(e.stateDir(), "locks"), "shared",
+				lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, func(lock.Holder) bool { return true }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rel()
 
-	code, out := e.idemRun("scheduler: observe\n")
-	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: the run reached limits.run before locked started") || strings.Contains(out, hangHint) {
-		t.Fatalf("idem run exited %d, want 3:\n%s", code, out)
-	}
-	if gh.count() != 0 {
-		t.Errorf("posted %v", gh.posts)
-	}
-	if runs, _ := e.store().Runs(sha); len(runs) != 0 {
-		t.Errorf("run records written: %+v", runs)
-	}
-	if run := e.metricsRun(); run == nil || run.Outcome != sched.OutcomeNotTested || run.Stop != "run-deadline" {
-		t.Errorf("run line %+v", run)
+			want := regexp.MustCompile(`not tested: out of push time \(limits\.run 1s\): locked waited [0-9.]+m?s for the shared lock, held by gamma @ deadbee, and never started`)
+			code, out := e.idemRun(mode)
+			if code != 3 || !want.MatchString(out) || strings.Contains(out, hangHint) || strings.Contains(out, "machine busy") {
+				t.Fatalf("idem run exited %d, want 3:\n%s", code, out)
+			}
+			if run := e.metricsRun(); run == nil || run.Outcome != sched.OutcomeNotTested || run.Stop != "run-deadline" {
+				t.Errorf("run line %+v", run)
+			}
+			code, out = e.idemHook(sha, "other")
+			if code != 3 || !want.MatchString(out) || !strings.Contains(out, "the push is cancelled") {
+				t.Errorf("pre-push exited %d, want 3:\n%s", code, out)
+			}
+			if gh.count() != 0 {
+				t.Errorf("posted %v", gh.posts)
+			}
+			if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+				t.Errorf("run records written: %+v", runs)
+			}
+		})
 	}
 }
 

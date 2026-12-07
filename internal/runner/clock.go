@@ -6,112 +6,57 @@ import (
 	"time"
 )
 
-// workClock is limits.run (design §4.8.5). In enforce it counts only time in which at least one job of the run is
-// working, from the start of its first step to the release of its lease. Time in which every unfinished job is
-// queued, for the machine or for an exclusive lock, is left out: the clock pauses and resumes, so the run deadline
-// can fall only while a job is working. In off and observe the session begins it once at Open and never ends it.
-type workClock struct {
+// runClock is limits.run (design §4.8.5): wall time from the start of the run, in every mode. The session starts it
+// when it opens, after the image pull, and it ends the run through cancel at its limit, whatever the run's jobs are
+// doing then: waits for memory, for the heavy lane and for exclusive locks count. Since 0.4 it never pauses (before,
+// enforce counted only the time in which a job worked). What the deadline means is the caller's to say: a run in
+// which every job had passed when it fell still passes (Session.RunJobs), and with the scheduler on a job it stopped
+// is not tested.
+type runClock struct {
 	mu      sync.Mutex
-	now     func() time.Time
 	limit   time.Duration
-	used    time.Duration // working time before since
-	since   time.Time     // when working last went from 0 to 1
-	working int           // jobs working now
-	expired bool
 	timer   *time.Timer
-	gen     int // bumped whenever the timer is stopped or set, so a stale firing does nothing
+	stopped bool // by Close, or by the deadline itself
 	cancel  context.CancelCauseFunc
 }
 
-// newWorkClock returns a stopped clock that ends the run through cancel once limit of working time is used. now
-// reads the time; time.Now outside tests. The deadline itself is a real timer, so now only decides how much time a
-// pause leaves. A negative limit means no clock: nil, whose methods do nothing.
-func newWorkClock(limit time.Duration, now func() time.Time, cancel context.CancelCauseFunc) *workClock {
+// startRunClock starts a clock that ends the run through cancel once limit has passed. A negative limit means no
+// clock: nil, whose methods do nothing (a post-deploy target has its own, design §4.9).
+func startRunClock(limit time.Duration, cancel context.CancelCauseFunc) *runClock {
 	if limit < 0 {
 		return nil
 	}
-	if now == nil {
-		now = time.Now
-	}
-	return &workClock{now: now, limit: limit, cancel: cancel}
-}
-
-// Begin marks one job as working until the returned end is called. Jobs work in parallel, so the clock counts the
-// working jobs and runs while any is: overlapping work counts once. Calling an end more than once counts once.
-// When the time is already used up (the last working job ended just as its timer fired), Begin ends the run before
-// it returns, so the job sees the run is over before its first step.
-func (c *workClock) Begin() (end func()) {
-	if c == nil {
-		return func() {}
-	}
-	c.mu.Lock()
-	c.working++
-	if c.working == 1 && !c.expired {
-		if c.used >= c.limit {
-			c.expire()
-		} else {
-			c.since = c.now()
-			c.arm()
-		}
-	}
-	c.mu.Unlock()
-	var once sync.Once
-	return func() { once.Do(c.end) }
-}
-
-func (c *workClock) end() {
+	c := &runClock{limit: limit, cancel: cancel}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.working--
-	if c.working == 0 && !c.expired {
-		c.used += c.now().Sub(c.since)
-		c.stopTimer()
-	}
+	c.timer = time.AfterFunc(limit, c.fire)
+	return c
 }
 
-// stop stops the timer for good: the session is closing.
-func (c *workClock) stop() {
+// fire ends the run, unless the clock was stopped first: a timer that fires just as Close stops it, and waits for
+// the lock, must not end a run that is over.
+func (c *runClock) fire() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.expired = true
-	c.stopTimer()
+	if c.stopped {
+		return
+	}
+	c.stopped = true
+	c.cancel(runDeadline{c.limit})
 }
 
-// arm sets the timer to the time that remains. The caller holds mu, the clock is running and time remains.
-func (c *workClock) arm() {
-	c.stopTimer()
-	g := c.gen
-	c.timer = time.AfterFunc(c.limit-c.used, func() { c.fire(g) })
-}
-
-func (c *workClock) stopTimer() {
-	c.gen++
+// stop stops the clock for good: the session is closing. It is safe to call twice.
+func (c *runClock) stop() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopped = true
 	if c.timer != nil {
 		c.timer.Stop()
-		c.timer = nil
 	}
-}
-
-// fire ends the run, unless the timer that called it was stopped or replaced after it was set: the last working
-// job may end just as its timer fires, and with nothing working the deadline must not fall (design §4.8.5).
-func (c *workClock) fire(gen int) {
-	c.mu.Lock()
-	if gen != c.gen || c.expired || c.working == 0 {
-		c.mu.Unlock()
-		return
-	}
-	c.timer = nil
-	c.expire()
-	c.mu.Unlock()
-}
-
-// expire ends the run. The caller holds mu, and keeps holding it until the run is cancelled: a Begin that finds the
-// clock expired then knows the run has ended, so its job never starts a step.
-func (c *workClock) expire() {
-	c.expired = true
-	c.stopTimer()
-	c.cancel(runDeadline{c.limit})
 }
