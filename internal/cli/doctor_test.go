@@ -25,9 +25,30 @@ func TestWeightCPUNote(t *testing.T) {
 		t.Errorf("mem-only weight: note %q", n)
 	}
 	some := &config.Config{Jobs: map[string]*config.Job{"a": {Name: "a"}, "b": {Name: "b", Weight: &config.Weight{CPU: 4, Mem: 1 << 30}}}, JobOrder: []string{"a", "b"}}
-	want := "weight.cpu is ignored since idem 0.4; use heavy: true for a heavy job"
+	want := "job b sets weight.cpu, which idem 0.4 ignores; set heavy: true on a heavy job"
 	if n := weightCPUNote(some); n != want {
 		t.Errorf("note %q, want %q", n, want)
+	}
+	two := &config.Config{Jobs: map[string]*config.Job{"a": {Name: "a", Weight: &config.Weight{CPU: 2}}, "b": {Name: "b", Weight: &config.Weight{CPU: 4}}}, JobOrder: []string{"a", "b"}}
+	want = "jobs a, b set weight.cpu, which idem 0.4 ignores; set heavy: true on a heavy job"
+	if n := weightCPUNote(two); n != want {
+		t.Errorf("note %q, want %q", n, want)
+	}
+}
+
+// A note is neither a pass nor a problem: it has no check mark.
+func TestDoctorPrintsANoteWithoutACheckMark(t *testing.T) {
+	for _, c := range []struct {
+		c    check
+		want string
+	}{
+		{check{ok: true, what: "git"}, "  ✓ git\n"},
+		{check{ok: true, note: true, what: "job b sets weight.cpu"}, "  note: job b sets weight.cpu\n"},
+		{check{what: "git", problem: "missing", fix: "install it"}, "  ✗ git: missing\n      → install it\n"},
+	} {
+		if got := checkLine(c.c); got != c.want {
+			t.Errorf("got %q, want %q", got, c.want)
+		}
 	}
 }
 
@@ -61,7 +82,7 @@ func doctorWhats(t *testing.T, jobs string) string {
 }
 
 func TestDoctorNotesWeightCPU(t *testing.T) {
-	const note = "weight.cpu is ignored since idem 0.4"
+	const note = "job a sets weight.cpu, which idem 0.4 ignores"
 	if got := doctorWhats(t, "  a: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n"); !strings.Contains(got, note) {
 		t.Errorf("no note for weight.cpu:\n%s", got)
 	}
