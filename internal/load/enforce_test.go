@@ -285,11 +285,12 @@ func TestDefaultGuessStaysAGuessEvenIfHistoryAppearsMidEnter(t *testing.T) {
 // enforcing is a monitor in enforce mode over an in-memory machine, with the store polling fast.
 func enforcing(t *testing.T, take func(context.Context) (sched.Sample, error)) *Monitor {
 	t.Helper()
-	m := warm(t, newMon(t, take, nil))
+	// Set before warm starts the poller, which reads them.
+	m := newMon(t, take, nil)
 	m.Mode = userconfig.Enforce
 	m.Now = nil // real time: leases are stamped with it
 	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
-	return m
+	return warm(t, m)
 }
 
 // hostLoad is an idle machine with cpu cores of other load on the host.
