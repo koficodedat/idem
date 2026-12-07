@@ -311,8 +311,9 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 		return &v
 	}
 	all := slices.Concat(res.Jobs, res.Live)
-	// A job its own timeout stopped, and no job that failed by itself: too slow on this machine, not tested (design
-	// §4.9, §7.1). Never a failure, before the gate point or after it.
+	// A job its own timeout stopped, or one with the network on that hung, and no job that failed by itself: too slow
+	// on this machine, or no progress, not tested (design §4.9, §7.1). Never a failure, before the gate point or after
+	// it.
 	if !slices.ContainsFunc(all, failed) {
 		var order []string
 		for _, j := range all {
@@ -320,7 +321,7 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 		}
 		var se *runner.SlowError
 		if errors.As(res.Untested(order), &se) {
-			v := tooSlow(se)
+			v := slowVerdict(se)
 			return &v
 		}
 	}
@@ -403,8 +404,9 @@ func (a *attempt) run(ctx context.Context, i int, script string) *verdict {
 	case r.OK:
 		return nil
 	case r.Stop != "":
-		// Its timeout stopped it: too slow on this machine, not tested, before the gate point or after it.
-		v := tooSlow(&runner.SlowError{Jobs: []runner.JobResult{r}})
+		// Its timeout stopped it, or it hung (a run step has the network on): too slow on this machine, or no
+		// progress, not tested, before the gate point or after it.
+		v := slowVerdict(&runner.SlowError{Jobs: []runner.JobResult{r}})
 		return &v
 	case r.NotTested:
 		v := notTested(fmt.Sprintf("run step %d could not run: %s", i+1, reasonOr(r.Reason)))
