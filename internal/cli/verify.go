@@ -8,9 +8,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/koficodedat/idem/internal/app"
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/verify"
+	"github.com/koficodedat/idem/internal/version"
 )
 
 func newVerify() *cobra.Command {
@@ -54,7 +56,7 @@ func newVerify() *cobra.Command {
 				}
 				wait = d
 			}
-			c, err := config.Load(config.FileName)
+			c, err := app.LoadConfig(config.FileName, version.Version)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: fmt.Errorf("%w (verify runs in a checkout of the commit being verified)", err)}
 			}

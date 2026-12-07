@@ -93,13 +93,36 @@ func (a *App) Config(sha string) (*config.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
 	}
+	c, err := ParseConfig(data, a.Version)
+	if err != nil {
+		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
+	}
+	return c, nil
+}
+
+// ParseConfig parses a .idem.yml for idem version v. When the strict decode fails it reads the `idem:` minimum
+// alone first: a config written for a newer idem may use keys this one does not know, so it asks for the upgrade
+// instead of naming the key (design §5).
+func ParseConfig(data []byte, v string) (*config.Config, error) {
 	c, err := config.Parse(data)
 	if err != nil {
-		// A config written for a newer idem may use keys this one does not know: ask for the upgrade first.
-		if verr := a.CheckVersion(&config.Config{Idem: config.Minimum(data)}); verr != nil {
-			return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), verr)
+		if verr := checkMinimum(v, config.Minimum(data)); verr != nil {
+			return nil, verr
 		}
-		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
+		return nil, err
+	}
+	return c, nil
+}
+
+// LoadConfig is ParseConfig of the file at path, for the commands that read the working tree's .idem.yml.
+func LoadConfig(path, v string) (*config.Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := ParseConfig(data, v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
 }
@@ -109,11 +132,16 @@ var ErrTooOld = errors.New("idem is too old for this commit")
 
 // CheckVersion refuses an idem older than the config's minimum (design §5). Development builds pass.
 func (a *App) CheckVersion(c *config.Config) error {
-	if c.Idem == "" || strings.HasSuffix(a.Version, "-dev") {
+	return checkMinimum(a.Version, c.Idem)
+}
+
+// checkMinimum refuses idem version v when it is older than minimum. Development builds and no minimum pass.
+func checkMinimum(v, minimum string) error {
+	if minimum == "" || strings.HasSuffix(v, "-dev") {
 		return nil
 	}
-	if semver.Compare("v"+a.Version, "v"+c.Idem) < 0 {
-		return fmt.Errorf("%w: it needs idem %s or newer, this is %s. Upgrade: brew upgrade koficodedat/tap/idem", ErrTooOld, c.Idem, a.Version)
+	if semver.Compare("v"+v, "v"+minimum) < 0 {
+		return fmt.Errorf("%w: it needs idem %s or newer, this is %s. Upgrade: brew upgrade koficodedat/tap/idem", ErrTooOld, minimum, v)
 	}
 	return nil
 }

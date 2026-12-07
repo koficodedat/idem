@@ -106,7 +106,7 @@ func RemoteLabel(ctx context.Context, ref, key string) (string, error) {
 // checks its dev.idem.inputs label, and rewrites the image block of .idem.yml (design §8).
 func (a *App) Bump(ctx context.Context, pr int, tagOverride string, progress io.Writer) (string, error) {
 	path := a.Repo.Dir + "/" + config.FileName
-	c, err := config.Load(path)
+	c, err := LoadConfig(path, a.Version)
 	if err != nil {
 		return "", err
 	}

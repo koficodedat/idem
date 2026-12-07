@@ -7,9 +7,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/koficodedat/idem/internal/app"
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/imageinputs"
 	"github.com/koficodedat/idem/internal/initcmd"
+	"github.com/koficodedat/idem/internal/version"
 )
 
 func newImage() *cobra.Command {
@@ -22,7 +24,7 @@ func newImage() *cobra.Command {
 			"The image workflow runs this same command, so local runs and image builds agree on the hash.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := config.Load(filepath.Join(dir, config.FileName))
+			c, err := app.LoadConfig(filepath.Join(dir, config.FileName), version.Version)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
