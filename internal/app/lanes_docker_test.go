@@ -144,8 +144,9 @@ func TestTwoHeavyRunsQueueAndALightJobStartsAtOnce(t *testing.T) {
 	if as.Before(be) && bs.Before(ae) {
 		t.Errorf("the heavy windows overlap: alpha %s to %s, beta %s to %s", as.Format("15:04:05.000"), ae.Format("15:04:05.000"), bs.Format("15:04:05.000"), be.Format("15:04:05.000"))
 	}
-	// Admissions are spaced machine-wide and each takes a machine sample (design §4.8.3): with three runs asking at
-	// once the light job may be admitted third. It never waits for the heavy lane.
+	// Each lane spaces its own admissions, and a decision without a fresh reading takes a machine sample (design
+	// §4.8.3). The bound is the loose one from when admissions were spaced machine-wide. It never waits for the heavy
+	// lane.
 	if g.WaitedFor == load.WaitedHeavy {
 		t.Errorf("the light job waited for the heavy lane")
 	}

@@ -383,6 +383,8 @@ admit.lock              the admission critical section (atomic hard-link create,
 tickets/<seq>-<id>      one per waiting job; seq is a counter taken under admit.lock
 leases/<id>.json        one per running job, native run, or `idem lock` holder
 samples.json            the last machine sample, written by whoever sampled last
+last-admit-<lane>       stamped by each admission in that lane, for the lane's spacing (4.8.3)
+last-admit              stamped by every admission; read only by idem 0.3, for its own spacing
 ```
 
 A **lease** records id, repo name, sha, job, pid, run label, lane (`heavy` or `light`, 4.8.4), memory ask, CPU
@@ -459,9 +461,24 @@ FIFO by ticket across repos and worktrees.
    `oversized-drain`), so the machine can empty and the oversized job cannot starve behind short jobs.
 4. A job admitted a moment ago has not shown its memory in the samples, so for its first 30 s its lease counts as
    `max(measured, memory ask)`; after that it counts as measured. A heavy lease counts as `max(measured, memory
-   ask)` for its whole life: heavy jobs are long and reach their peak late. Admissions are at least 3 s apart.
-   **Proposed:** 30 s and 3 s.
+   ask)` for its whole life: heavy jobs are long and reach their peak late. Each lane spaces its own admissions:
+   light ones at least 1 s apart, heavy ones at least 3 s apart. **Proposed:** 30 s, 1 s and 3 s.
 5. Waiters poll with backoff (1 s up to 5 s), and re-check when a lease disappears.
+
+**Why the spacing can be short.** The spacing comes from 0.3, where a new job's CPU load had to show in the host
+sample before the next decision. Admission no longer reads CPU, and it does not wait for a new job's memory to show
+either: the job's lease counts at its whole memory ask (point 4), and every later decision reads the lease files
+under the admit lock. So admissions decided close together, even on one reading, cannot fill a pool past the ceiling:
+the k-th decision counts the k − 1 before it at their asks, and N light jobs asking X each within one second are
+admitted only as far as N × X fits, the same as one job asking N × X. A test decides ten 3 GiB jobs in a row on one
+reading with no spacing at all and admits exactly as many as fit. What no spacing bounds is memory outside idem that
+grows between decisions, and a job that goes past its ask (a guessed ask sets no container limit, 4.8.4); 1 s and 3 s
+leave both the same, and the ceiling's margin and the memory limits cover them. The light lane's 1 s keeps the rate of
+light admissions low, at most five on one reading. The heavy lane keeps 3 s: heavy jobs are the large ones, and with
+`heavy-lane: 1` the slot, not the spacing, is what a heavy job waits for. Each lane counts from its own last
+admission, so a stream of light jobs a second apart cannot keep a heavy head from ever seeing its 3 s, and a heavy
+admission holds no light job back. Every admission still stamps `last-admit`, from which an idem 0.3 on the machine
+spaces its own.
 
 **The reading behind a decision.** A decision reads one machine reading: a sample, and what each lease had measured
 just before it, so a lease never reports memory the sample does not show. The reading is at most 5 s old, counted
@@ -643,7 +660,8 @@ unfinished job was doing:
   12.0 cores";
 - waiting when the run deadline fell: "not tested: out of push time (limits.run 9m0s): e2e waited 6m10s for the
   e2e lock, held by beta e2e @ 3f1c2ab, and never started" (or "for the heavy lane behind …", "for its turn, queued
-  behind …", "for memory: …", or, when it waited for nothing else, "for admission, spaced 3s apart").
+  behind …", "for memory: …", or, when it waited for nothing else, "for admission, spaced 1s apart", 3s for a heavy
+  job).
   Before 0.4 this case said "too slow on this machine", which blamed the machine's speed for a wait.
 
 Several unfinished jobs are listed in one message, separated by "; ". The message ends "; nothing was recorded or
@@ -1449,9 +1467,10 @@ Per-repository migration notes are kept outside this repository.
 - **Measure first (implementation plan, step 1):** container run time for beta, alpha and gamma (export, install
   from cache, e2e on Linux Chromium/WebKit) against today's 220–361 s; decides the time limits, parallelism and
   whether the `node_modules` volume (§4.3) is needed.
-- §4.8 defaults marked Proposed (30 s ramp, 3 s spacing, memory margin, default memory ask, metrics retention, 15m
-  queue) are set from the first week of `observe` data (§4.8.10); the 0.4 numbers (the 600 core-second heavy line,
-  the 3m hang window, the 0.05-core idle threshold, the heavy weight 512) from `enforce` weeks.
+- §4.8 defaults marked Proposed (30 s ramp, 1 s light and 3 s heavy spacing, 5 s reading age, memory margin, default
+  memory ask, metrics retention, 15m queue) are set from the first week of `observe` data (§4.8.10); the 0.4 numbers
+  (the 600 core-second heavy line, the 3m hang window, the 0.05-core idle threshold, the heavy weight 512) from
+  `enforce` weeks.
 - To check before implementing: free arm64 Actions runners for public repos (§8); artifact attestations on
   private repos (§8); pnpm's side-effects-cache setting name and behaviour (§4.3).
 
@@ -1540,3 +1559,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | 0.4 build | Designed: a job's lane is learned from its history. Shipped: the history is keyed by the repo's directory name, so a new worktree's first e2e is light until that directory has passed runs; declare `heavy: true`. Why: the metrics log names the repo by directory; revisited after the soak | §4.8.4, §4.8 upgrading |
 | 0.4 build | Designed: an upgrade needs no config change. Shipped: idem 0.3.2 rejects `heavy:` and `hang:` with "field … not found" and no upgrade message (0.4 reads `idem:` first, §5); with a `heavy-lane:` line in the user config 0.3.2 prints `ignoring the idem user config: … field heavy-lane not found` and runs on the defaults, so a machine set to `enforce` runs 0.3.2 in `observe`; and a job or post-deploy step silent for 3m on purpose needs `hang:` or a `wait`. Why: 0.3 reads both files strictly, and the hang rule is new | §4.8 upgrading |
 | 0.4 build | Designed: tickets of dead waiters are removed by the lease rule (pid gone and no container of its run). Shipped: by the waiter's pid alone, and a live pid whose process started after the ticket is a reused one; a waiter never removes its own ticket, and takes a new place if something else does. Why: a killed waiter's run kept its ticket at the head of its lane while the run's other container ran; a wall-clock limit on a ticket's age reaped live waiters after a sleep and let their job start without a lease | §4.8.1 |
+| 0.4 soak | Designed: light jobs start at once; each lane head samples the machine before its decision, and admissions are 3 s apart machine-wide. Shipped: a decision reads the run monitor's newest reading while it is at most 5 s old and samples only without one; light admissions are 1 s apart and heavy ones 3 s, each lane counted from its own last admission; `last-admit` is still stamped for 0.3. Why: when three repos pushed at once (one heavy and three light admissions), light jobs queued 4.5 to 14.7 s behind one machine-wide spacing and a sample of about 3.5 s per head. idem's own leases are read under the admit lock and count at their ask, so a burst cannot overshoot the ceiling at any spacing; what a reading up to 5 s old can miss is memory outside idem, which no spacing bounds | §4.8.1, §4.8.3 |

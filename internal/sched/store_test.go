@@ -1003,12 +1003,14 @@ func TestEachLaneHasItsOwnHead(t *testing.T) {
 	_ = first
 }
 
-// forgetLastAdmit dates the last admission to 1970, so the next poll is never held back by the spacing, whatever the
-// clock does.
+// forgetLastAdmit dates each lane's last admission to 1970, so the next poll is never held back by the spacing,
+// whatever the clock does.
 func forgetLastAdmit(t *testing.T, s Store) {
 	t.Helper()
-	if err := os.Chtimes(s.lastAdmitPath(), time.Unix(0, 0), time.Unix(0, 0)); err != nil {
-		t.Fatal(err)
+	for _, lane := range []Lane{Light, Heavy} {
+		if err := os.Chtimes(s.laneAdmitPath(lane), time.Unix(0, 0), time.Unix(0, 0)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1334,8 +1336,8 @@ func TestOversizedHeadKeepsItsMarkWhileSpaced(t *testing.T) {
 	if w := pollOnce(t, s, big, 16*gib, Heavy); !strings.HasPrefix(w.key, KindOversized+"|") {
 		t.Fatalf("big: %q (%s), want an oversized wait", w.key, w.why)
 	}
-	hold.Release() // the machine empties a moment after the last admission
-	if err := writeAtomic(s.lastAdmitPath(), []byte("r0")); err != nil {
+	hold.Release() // the machine empties a moment after the last heavy admission
+	if err := writeAtomic(s.laneAdmitPath(Heavy), []byte("r0")); err != nil {
 		t.Fatal(err)
 	}
 	if w := pollOnce(t, s, big, 16*gib, Heavy); w.key != "spacing" {

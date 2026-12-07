@@ -38,19 +38,21 @@ type Store struct {
 	// then tries again (design §4.8.3, "A holder that is gone"). It should give up on its own after a while.
 	Reap func(ctx context.Context, o Orphan)
 
-	// Zero values mean the §4.8.3 defaults: admissions 3 s apart, a 5 s heartbeat, polling from 1 s to 5 s.
-	Spacing, Heartbeat, PollMin, PollMax time.Duration
+	// Zero values mean the §4.8.3 defaults: heavy admissions 3 s apart (Spacing) and light ones 1 s apart
+	// (LightSpacing, never more than Spacing), a 5 s heartbeat, polling from 1 s to 5 s.
+	Spacing, LightSpacing, Heartbeat, PollMin, PollMax time.Duration
 }
 
 // SpacingPrefix starts the note of a head that waits only for the spacing between admissions.
 const SpacingPrefix = "next in line; admissions are spaced "
 
 const (
-	DefaultSpacing   = 3 * time.Second
-	DefaultHeartbeat = 5 * time.Second
-	DefaultPollMin   = time.Second
-	DefaultPollMax   = 5 * time.Second
-	remindEvery      = 30 * time.Second
+	DefaultSpacing      = 3 * time.Second
+	DefaultLightSpacing = time.Second
+	DefaultHeartbeat    = 5 * time.Second
+	DefaultPollMin      = time.Second
+	DefaultPollMax      = 5 * time.Second
+	remindEvery         = 30 * time.Second
 )
 
 func or(d, def time.Duration) time.Duration {
@@ -591,10 +593,28 @@ func (s Store) Orphans() []Orphan {
 	return out
 }
 
+// spacing is how far apart lane's admissions are (design §4.8.3): Spacing for the heavy lane, LightSpacing for the
+// light one, which is never wider than the heavy lane's.
+func (s Store) spacing(lane Lane) time.Duration {
+	heavy := or(s.Spacing, DefaultSpacing)
+	if lane.orLight() == Heavy {
+		return heavy
+	}
+	return min(or(s.LightSpacing, DefaultLightSpacing), heavy)
+}
+
+// lastAdmitPath is stamped by every admission. idem 0.4 does not read it; an idem 0.3 on the machine spaces its own
+// admissions from it.
 func (s Store) lastAdmitPath() string { return filepath.Join(s.Dir, "last-admit") }
 
-func (s Store) lastAdmit() time.Time {
-	st, err := os.Stat(s.lastAdmitPath())
+// laneAdmitPath is stamped by each admission in lane: each lane spaces its own admissions.
+func (s Store) laneAdmitPath(lane Lane) string {
+	return filepath.Join(s.Dir, "last-admit-"+string(lane.orLight()))
+}
+
+// lastAdmit is when lane last admitted a job; zero when never.
+func (s Store) lastAdmit(lane Lane) time.Time {
+	st, err := os.Stat(s.laneAdmitPath(lane))
 	if err != nil {
 		return time.Time{}
 	}
@@ -854,7 +874,7 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		why := fmt.Sprintf(prefix+"%s%s, position %d", holderName(who.Repo, who.Job, who.Sha),
 			ranFor(time.Since(who.Since)), len(ahead)+1)
 		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued,
-			pace: min(or(s.Spacing, DefaultSpacing), queuedPoll)})
+			pace: min(s.spacing(t.lane), queuedPoll)})
 	}
 	// A memory ask over the ceiling on its own is admitted only when no other lease is held (design §4.8.3). While
 	// the other lane's head waits for that, this lane starts nothing new, or the moment might never come.
@@ -862,8 +882,10 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		why := fmt.Sprintf("waiting for %s to run alone: its memory ask is over the ceiling", holderName(other.who.Repo, other.who.Job, other.who.Sha))
 		return note(waiting{why: why, key: KindDrain + "|" + other.id, kind: KindDrain})
 	}
-	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
-		why := SpacingPrefix + or(s.Spacing, DefaultSpacing).String() + " apart"
+	// Each lane spaces its own admissions (design §4.8.3): an admission in the other lane holds back nothing here.
+	spacing := s.spacing(t.lane)
+	if since := time.Since(s.lastAdmit(t.lane)); since < spacing {
+		why := SpacingPrefix + spacing.String() + " apart"
 		// An oversized head keeps its mark while it waits only on the spacing: cleared, it would let the other lane
 		// start a job each time the machine empties within the spacing, and the oversized job might never run.
 		kind := ""
@@ -871,7 +893,7 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 			kind = KindOversized
 		}
 		// The waiter tries again just as the spacing ends (a few ms after, for the file times' grain).
-		left := or(s.Spacing, DefaultSpacing) - since + 5*time.Millisecond
+		left := spacing - since + 5*time.Millisecond
 		return note(waiting{why: why, key: "spacing", kind: kind, pace: left})
 	}
 	// A holder that is gone is cleared first (design §4.8.3, "A holder that is gone"): try returns what to clear, and
@@ -912,6 +934,7 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	if err != nil {
 		return nil, waiting{}, err
 	}
+	_ = writeAtomic(s.laneAdmitPath(t.lane), []byte(h.rec.Lease.ID))
 	_ = writeAtomic(s.lastAdmitPath(), []byte(h.rec.Lease.ID))
 	_ = os.Remove(t.path)
 	return h, waiting{}, nil
