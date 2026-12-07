@@ -36,6 +36,10 @@ type Store struct {
 	// behind another has no decision of its own): by the ceiling of the smaller pool a container job loads, as
 	// admission caps it, so `idem status` and `idem load` agree. Same rules as Decorate.
 	CapFloor func(place Place, floor float64) float64
+	// Reap, when set, removes what an orphan's run left running (its containers): a waiter calls it under the admit
+	// lock for each lease whose pid is gone while Alive still finds it alive, then reads the leases again (design
+	// §4.8.3, "A holder that is gone"). It must not take the admit lock, and should give up on its own after a while.
+	Reap func(ctx context.Context, o Orphan)
 
 	// Zero values mean the §4.8.3 defaults: admissions 3 s apart, a 5 s heartbeat, polling from 1 s to 5 s.
 	Spacing, Heartbeat, PollMin, PollMax time.Duration
@@ -70,6 +74,19 @@ func pidAlive(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
+
+// groupAlive reports whether process group pgid still has a member.
+func groupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// groupGrace is how long a gone heavy lock holder's process group has between SIGTERM and SIGKILL, as `idem lock`
+// gives its own command.
+const groupGrace = 10 * time.Second
 
 func (s Store) ticketDir() string { return filepath.Join(s.Dir, "tickets") }
 func (s Store) leaseDir() string  { return filepath.Join(s.Dir, "leases") }
@@ -278,6 +295,15 @@ func (h *Handle) SetMeasured(p Pool) {
 	h.write()
 }
 
+// SetPGID records the process group of a host command the lease covers (`idem lock`), and writes it out before it
+// returns. The lease is written before the command starts, so the group is known only now (design §4.8.7).
+func (h *Handle) SetPGID(pgid int) {
+	h.mu.Lock()
+	h.rec.Holder.PGID = pgid
+	h.mu.Unlock()
+	h.write()
+}
+
 // Release gives the lease up. Safe to call twice.
 func (h *Handle) Release() {
 	h.once.Do(func() {
@@ -345,10 +371,20 @@ func (s Store) start(who lock.Holder, l Lease) (*Handle, error) {
 	return h, nil
 }
 
-// Register takes a light lease without waiting: for observe mode, native runs and `idem lock`, which are counted
-// but never delayed. Its ask and grant are want, as 0.3 wrote them.
+// Register takes a light lease without waiting, written as 0.3 wrote one: its ask and grant are want. Production
+// code uses RegisterLane; the tests use this to stand in for an older idem's lease.
 func (s Store) Register(who lock.Holder, place Place, want Pool) (*Handle, error) {
 	return s.start(who, Lease{Place: place, Lane: Light, Ask: want, Grant: want, Weight: want})
+}
+
+// RegisterLane takes a lease in lane without waiting: for observe mode, which counts jobs but never delays them. It is
+// a 0.4 lease (design §4.8.1): Ask and Grant zero, and Weight {legacyCPU, else 1 core; memAsk} for older readers.
+// legacyCPU is the cap for a heavy job (HeavyQuota), 0 when unknown or light.
+func (s Store) RegisterLane(who lock.Holder, place Place, lane Lane, memAsk int64, legacyCPU float64) (*Handle, error) {
+	if lane.orLight() != Heavy {
+		legacyCPU = 0
+	}
+	return s.start(who, Lease{Place: place, Lane: lane.orLight(), Weight: leaseWeight(legacyCPU, memAsk)})
 }
 
 // leaseFile is a lease file as read, with the holder when the file parsed.
@@ -382,21 +418,107 @@ func (s Store) leaseFiles() []leaseFile {
 	return out
 }
 
-// Leases lists the live leases, oldest first, and removes those whose holder is gone.
+// leaseState is what a lease file is to a reader.
+type leaseState int
+
+const (
+	leaseLive leaseState = iota
+	// leaseStale: its holder is gone (the §4.5 rule). Any reader removes it.
+	leaseStale
+	// leaseOrphan: its idem process is gone, but Alive still finds it alive by its run's containers. It still counts;
+	// a waiter reaps the containers (Store.Reap), and the lease is then stale (design §4.8.3).
+	leaseOrphan
+	// leaseGroupLeft: a heavy `idem lock` lease whose idem process is gone while its command's process group runs. It
+	// is stale whatever the group does (design §4.8.7), but it still counts until a waiter, under the admit lock, has
+	// stopped the group; only then is the file removed.
+	leaseGroupLeft
+)
+
+// judge says what a lease file is. A heavy lease with a recorded process group (a heavy `idem lock`) is alive only
+// while its idem pid lives: Alive, which keeps a lock alive while its group lives, is not asked.
+func (s Store) judge(f leaseFile, now time.Time) leaseState {
+	if h := f.holder; h != nil && h.PGID > 0 && f.rec.Lease.Lane == Heavy {
+		if lock.StaleReason(h, now, func(h lock.Holder) bool { return pidAlive(h.PID) }, f.age) == "" {
+			return leaseLive
+		}
+		if groupAlive(h.PGID) {
+			return leaseGroupLeft
+		}
+		return leaseStale
+	}
+	if lock.StaleReason(f.holder, now, s.alive, f.age) != "" {
+		return leaseStale
+	}
+	// A lock holder's process group keeps a plain lock lease alive (§4.5): it has no containers to reap.
+	if s.Alive != nil && f.holder != nil && f.holder.PGID == 0 && !pidAlive(f.holder.PID) {
+		return leaseOrphan
+	}
+	return leaseLive
+}
+
+// asLease is the lease a file holds, as the readers count it.
+func (f leaseFile) asLease() Lease {
+	l := f.rec.Lease
+	if l.Ask == (Pool{}) && l.Grant == (Pool{}) {
+		// A 0.4 lease, or one from an idem older than grants, has only a weight. Read so, GrantAdmission counts
+		// either as 0.3 does.
+		l.Ask, l.Grant = l.Weight, l.Weight
+	}
+	return l
+}
+
+// Leases lists the live leases, oldest first, and removes those whose holder is gone. Orphans and gone heavy lock
+// holders are listed, since they still use the machine; only a waiter under the admit lock clears them (scan).
 func (s Store) Leases() []Lease {
+	ls, _ := s.scan(context.Background(), false)
+	return ls
+}
+
+// scan is Leases, and the orphans among them, in one pass: Alive (for an orphan, a Docker call) is asked once per
+// lease. With stop, which only a waiter holding the admit lock passes, a gone heavy lock holder's process group is
+// stopped (SIGTERM, then SIGKILL) and its lease removed (design §4.8.7).
+func (s Store) scan(ctx context.Context, stop bool) ([]Lease, []Orphan) {
 	var out []Lease
+	var orphans []Orphan
+	now := time.Now()
 	for _, f := range s.leaseFiles() {
-		if lock.StaleReason(f.holder, time.Now(), s.alive, f.age) != "" {
+		switch s.judge(f, now) {
+		case leaseStale:
 			_ = os.Remove(f.path)
 			continue
+		case leaseGroupLeft:
+			if stop && ctx.Err() == nil {
+				lock.ReapGroup(f.holder.PGID, groupGrace)
+				if !groupAlive(f.holder.PGID) {
+					_ = os.Remove(f.path)
+					continue
+				}
+			}
+		case leaseOrphan:
+			orphans = append(orphans, Orphan{Lease: f.rec.Lease, Holder: *f.holder})
 		}
-		l := f.rec.Lease
-		if l.Ask == (Pool{}) && l.Grant == (Pool{}) {
-			// A 0.4 lease, or one from an idem older than grants, has only a weight. Read so, GrantAdmission counts
-			// either as 0.3 does.
-			l.Ask, l.Grant = l.Weight, l.Weight
+		out = append(out, f.asLease())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Admitted.Before(out[j].Admitted) })
+	sort.Slice(orphans, func(i, j int) bool { return orphans[i].Lease.Admitted.Before(orphans[j].Lease.Admitted) })
+	return out, orphans
+}
+
+// reread lists the leases again a moment after scan read known: one released since is gone, one taken since is
+// judged, and one in known is not judged again, so an orphan costs no second Docker call under the admit lock.
+// Nothing is removed.
+func (s Store) reread(known []Lease) []Lease {
+	seen := make(map[string]bool, len(known))
+	for _, l := range known {
+		seen[l.ID] = true
+	}
+	var out []Lease
+	now := time.Now()
+	for _, f := range s.leaseFiles() {
+		if !seen[f.rec.Lease.ID] && s.judge(f, now) == leaseStale {
+			continue
 		}
-		out = append(out, l)
+		out = append(out, f.asLease())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Admitted.Before(out[j].Admitted) })
 	return out
@@ -417,11 +539,11 @@ func (s Store) Orphans() []Orphan {
 		return nil
 	}
 	var out []Orphan
+	now := time.Now()
 	for _, f := range s.leaseFiles() {
-		if f.holder == nil || pidAlive(f.holder.PID) || lock.StaleReason(f.holder, time.Now(), s.alive, f.age) != "" {
-			continue
+		if s.judge(f, now) == leaseOrphan {
+			out = append(out, Orphan{Lease: f.rec.Lease, Holder: *f.holder})
 		}
-		out = append(out, Orphan{Lease: f.rec.Lease, Holder: *f.holder})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Lease.Admitted.Before(out[j].Lease.Admitted) })
 	return out
@@ -567,7 +689,18 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	}
 	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
 	// young lease that starts using its cores while the sample is taken so still counts at its grant (design §4.8.3).
-	before := s.Leases()
+	// A holder that is gone is cleared first: a heavy lock's process group is stopped by the scan, and an orphan's
+	// containers are reaped here; then the leases are read again (design §4.8.3, "A holder that is gone").
+	before, orphans := s.scan(ctx, true)
+	if len(orphans) > 0 && s.Reap != nil {
+		for _, o := range orphans {
+			s.Reap(ctx, o)
+		}
+		before, _ = s.scan(ctx, true)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, waiting{}, err // a reap that ended after the queue deadline must not admit
+	}
 	var sm Sample
 	if s.Sample != nil {
 		// A partial sample (host read, Docker down) is still passed: Admission refuses on missing capacity and says so.
@@ -579,7 +712,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 			return nil, waiting{}, err // a sample that ended after the queue deadline must not admit
 		}
 	}
-	leases := measuredBefore(s.Leases(), before)
+	leases := measuredBefore(s.reread(before), before)
 	if err := ctx.Err(); err != nil {
 		return nil, waiting{}, err // a lease check that ended after the queue deadline must not admit
 	}

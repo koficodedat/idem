@@ -1246,3 +1246,169 @@ func TestDeadOversizedHeadHoldsNothingBack(t *testing.T) {
 	ticket(1 << 30) // its waiter is gone
 	admitNow(t, s, small, gib, Light)
 }
+
+// Design §4.8.3, "A holder that is gone": a heavy lease whose idem was killed while its container runs holds the heavy
+// slot. A waiter reaps the container by the holder's run once, reads the leases again, and is admitted.
+func TestWaiterReapsAGoneHolder(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	gone := 1 << 30 // no such process
+	running := true // the gone holder's container; only the waiter's own goroutine reads or changes it
+	s.Alive = func(h lock.Holder) bool { return pidAlive(h.PID) || (h.RunID == "r-gone" && running) }
+	var reaped []string
+	s.Reap = func(_ context.Context, o Orphan) {
+		reaped = append(reaped, o.Holder.RunID)
+		running = false
+	}
+	held, err := s.RegisterLane(lock.Holder{PID: gone, RunID: "r-gone", Repo: "gamma", Job: "e2e", Sha: "3f1c2abdeadbeef"}, InVM, Heavy, gib, 10.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if ls := s.Leases(); len(ls) != 1 || ls[0].Lane != Heavy {
+		t.Fatalf("fixture: leases %+v, want the gone holder's heavy lease", ls)
+	}
+	tk, err := s.TicketFor(context.Background(), holder("r1", "beta", "e2e"), InVM, Heavy, gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{Mem: gib}, admitBy(gib, Heavy, InVM), nil)
+	if err != nil {
+		t.Fatalf("the gone holder kept the heavy slot: %v (reaped %v)", err, reaped)
+	}
+	defer h.Release()
+	if len(reaped) != 1 || reaped[0] != "r-gone" {
+		t.Errorf("reaped %v, want the gone holder's run once", reaped)
+	}
+	if ls := s.Leases(); len(ls) != 1 || ls[0].ID != h.Lease().ID {
+		t.Errorf("leases %+v, want only the waiter's", ls)
+	}
+}
+
+// A live holder, and one that is plainly gone, are never reaped: only a lease whose pid is gone while its containers
+// run is.
+func TestWaiterReapsOnlyOrphans(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	s.Alive = func(h lock.Holder) bool { return pidAlive(h.PID) }
+	s.Reap = func(_ context.Context, o Orphan) { t.Errorf("reaped %+v", o) }
+	live, _ := s.RegisterLane(holder("r-live", "gamma", "unit"), InVM, Light, gib, 0)
+	defer live.Release()
+	stale, _ := s.RegisterLane(lock.Holder{PID: 1 << 30, RunID: "r-stale"}, InVM, Light, gib, 0)
+	defer stale.Release()
+	tk, _ := s.TicketFor(context.Background(), holder("r1", "beta", "lint"), InVM, Light, gib)
+	admitNow(t, s, tk, gib, Light)
+}
+
+// sleepGroup starts `sleep 30` in a process group of its own, as `idem lock` starts its command, and returns the
+// group and a channel that closes once the process has exited and been waited for.
+func sleepGroup(t *testing.T) (int, <-chan struct{}) {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); <-exited })
+	return cmd.Process.Pid, exited
+}
+
+// Design §4.8.7: a heavy `idem lock` lease whose idem process is gone is stale whatever its process group does, and
+// the next waiter stops that group under the admit lock and takes the slot. A plain read lists the lease and stops
+// nothing; a light lock lease keeps the plain rule (alive while its group lives).
+func TestHeavyLockHolderGoneIsStale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	// The holder rule `idem lock` uses: its pid, or a member of its command's process group.
+	s.Alive = func(h lock.Holder) bool { return pidAlive(h.PID) || (h.PGID > 0 && groupAlive(h.PGID)) }
+	gone := 1 << 30
+	lightGroup, _ := sleepGroup(t)
+	light, err := s.RegisterLane(lock.Holder{PID: gone, RunID: "r-light", Repo: "gamma", Job: "seed"}, OnHost, Light, gib, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer light.Release()
+	light.SetPGID(lightGroup)
+	heavyGroup, exited := sleepGroup(t)
+	heavy, err := s.RegisterLane(lock.Holder{PID: gone, RunID: "r-heavy", Repo: "gamma", Job: "e2e"}, OnHost, Heavy, gib, 10.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heavy.Release()
+	heavy.SetPGID(heavyGroup)
+
+	if ls := s.Leases(); len(ls) != 2 {
+		t.Fatalf("a plain read: leases %+v, want both (it stops nothing)", ls)
+	}
+	if !groupAlive(heavyGroup) {
+		t.Fatal("a plain read stopped the group")
+	}
+	tk, _ := s.TicketFor(context.Background(), holder("r2", "beta", "e2e"), OnHost, Heavy, gib)
+	h, err := s.AdmitAs(ctxT(t, 20*time.Second), tk, OnHost, Pool{Mem: gib}, admitBy(gib, Heavy, OnHost), nil)
+	if err != nil {
+		t.Fatalf("the gone heavy lock holder kept the slot: %v", err)
+	}
+	defer h.Release()
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second): // a guard only: the group was stopped before AdmitAs returned
+		t.Fatal("the gone heavy holder's process group still runs")
+	}
+	ls := s.Leases()
+	if len(ls) != 2 || !groupAlive(lightGroup) {
+		t.Errorf("leases %+v, light group alive %v: want the waiter's and the light lock's, whose group runs on", ls, groupAlive(lightGroup))
+	}
+	for _, l := range ls {
+		if l.Job == "e2e" && l.Repo == "gamma" {
+			t.Errorf("the gone heavy holder's lease is still there: %+v", l)
+		}
+	}
+}
+
+// SetPGID writes the group to the lease file at once: the lease is written before the command starts (design §4.8.7).
+func TestSetPGIDRewritesTheLease(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Heartbeat = time.Hour
+	h, err := s.RegisterLane(holder("r1", "gamma", "e2e"), OnHost, Heavy, gib, 10.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	h.SetPGID(4242)
+	raw, err := os.ReadFile(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Holder.PGID != 4242 || rec.Lease.Lane != Heavy || rec.Lease.Weight != (Pool{CPU: 10.2, Mem: gib}) || rec.Lease.Ask != (Pool{}) || rec.Lease.Grant != (Pool{}) {
+		t.Errorf("lease file %+v", rec)
+	}
+}
+
+// RegisterLane writes a 0.4 lease: its lane, Ask and Grant zero, and the weight an older idem reads (design §4.8.1).
+func TestRegisterLaneWritesA04Lease(t *testing.T) {
+	s := fastStore(t.TempDir())
+	for _, tc := range []struct {
+		lane Lane
+		cap  float64
+		want Pool
+	}{{Heavy, 10.2, Pool{CPU: 10.2, Mem: gib}}, {Light, 0, Pool{CPU: 1, Mem: gib}}, {Heavy, 0, Pool{CPU: 1, Mem: gib}}} {
+		h, err := s.RegisterLane(holder("r1", "gamma", "e2e"), InVM, tc.lane, gib, tc.cap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := h.Lease()
+		h.Release()
+		if l.Lane != tc.lane || l.Weight != tc.want || l.Ask != (Pool{}) || l.Grant != (Pool{}) || l.Quota != 0 {
+			t.Errorf("%s cap %v: %+v", tc.lane, tc.cap, l)
+		}
+	}
+}
