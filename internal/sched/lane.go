@@ -1,7 +1,6 @@
 package sched
 
 import (
-	"fmt"
 	"math"
 	"time"
 )
@@ -135,5 +134,19 @@ func laneWhy(held []Lease, now time.Time) string {
 			first = l
 		}
 	}
-	return fmt.Sprintf(HeavyQueuedPrefix+"%s (%s)", holderName(first.Repo, first.Job, first.Sha), now.Sub(first.Admitted).Round(10*time.Second))
+	return HeavyQueuedPrefix + holderName(first.Repo, first.Job, first.Sha) + ranFor(now.Sub(first.Admitted))
 }
+
+// ranFor is " (2m10s)", how long the holder has run or waited, rounded to 10 s. A holder that started under 10 s ago has no
+// age to show: "(0s)" reads as noise.
+func ranFor(d time.Duration) string {
+	d = d.Round(10 * time.Second)
+	if d <= 0 {
+		return ""
+	}
+	return " (" + d.String() + ")"
+}
+
+// LaneOf is the lane a lease holds, for the views: the one it records, else what LaneOfLegacy reads from the CPU
+// counts of the sample (a lease with no lane is light when there is no reading).
+func LaneOf(l Lease, s Sample) Lane { return laneOf(l, laneCPUs(s)) }

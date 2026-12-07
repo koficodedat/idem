@@ -151,7 +151,7 @@ func TestOldTicketIsLight(t *testing.T) {
 	h.Release()
 	light, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2", Repo: "beta"}, InVM, Light, gib)
 	h, w, err = s.try(context.Background(), light, InVM, Pool{Mem: gib}, ok)
-	if err != nil || h != nil || !strings.HasPrefix(w.why, QueuedPrefix+"gamma @ 3f1c2ab (") {
+	if err != nil || h != nil || !strings.HasPrefix(w.why, QueuedPrefix+"gamma @ 3f1c2ab") {
 		t.Errorf("a light ticket must wait behind the 0.3 ticket: admitted %v, %q %v", h != nil, w.why, err)
 	}
 }
@@ -283,4 +283,15 @@ func TestLockThenLaneCannotDeadlock(t *testing.T) {
 		t.Fatalf("A was never admitted: %v", res.err)
 	}
 	res.h.Release()
+}
+
+func TestRanForShowsNoAgeUnderTenSeconds(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{{0, ""}, {-time.Second, ""}, {4 * time.Second, ""}, {12 * time.Second, " (10s)"}, {130 * time.Second, " (2m10s)"}} {
+		if got := ranFor(c.d); got != c.want {
+			t.Errorf("ranFor(%v) = %q, want %q", c.d, got, c.want)
+		}
+	}
 }

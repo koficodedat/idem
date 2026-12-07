@@ -502,7 +502,7 @@ func TestQueuedMessageNamesWhoIsAheadAndThePosition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 	_, _ = s.Admit(ctx, tk, Pool{}, atMost(9), func(m string) { got = m })
-	if !strings.HasPrefix(got, "queued behind gamma @ 3f1c2ab (") || !strings.HasSuffix(got, "), position 2") {
+	if !strings.HasPrefix(got, "queued behind gamma @ 3f1c2ab") || !strings.HasSuffix(got, ", position 2") || strings.Contains(got, "(0s)") {
 		t.Errorf("%q", got)
 	}
 }
@@ -721,7 +721,7 @@ func TestNonHeadWaiterSaysWhoIsAheadWithJobAndAge(t *testing.T) {
 			inFile = w[1].Why
 		}
 	})
-	if !strings.HasPrefix(got, "queued behind gamma e2e @ 3f1c2ab (") || !strings.HasSuffix(got, "), position 2") {
+	if !strings.HasPrefix(got, "queued behind gamma e2e @ 3f1c2ab") || !strings.HasSuffix(got, ", position 2") || strings.Contains(got, "(0s)") {
 		t.Errorf("%q", got)
 	}
 	if inFile != got {
@@ -869,7 +869,7 @@ func TestEachLaneHasItsOwnHead(t *testing.T) {
 	if err != nil || h != nil {
 		t.Fatalf("the second heavy ticket was admitted ahead of the first (err %v)", err)
 	}
-	if !strings.HasPrefix(w.why, HeavyQueuedPrefix+"alpha e2e @ 3f1c2ab (") || !strings.HasSuffix(w.why, "), position 2") {
+	if !strings.HasPrefix(w.why, HeavyQueuedPrefix+"alpha e2e @ 3f1c2ab") || !strings.HasSuffix(w.why, ", position 2") || strings.Contains(w.why, "(0s)") {
 		t.Errorf("%q", w.why)
 	}
 	if !strings.HasPrefix(w.key, KindQueued+"|") {

@@ -742,8 +742,8 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		if t.lane == Heavy {
 			prefix = HeavyQueuedPrefix
 		}
-		why := fmt.Sprintf(prefix+"%s (%s), position %d", holderName(who.Repo, who.Job, who.Sha),
-			time.Since(who.Since).Round(10*time.Second), len(ahead)+1)
+		why := fmt.Sprintf(prefix+"%s%s, position %d", holderName(who.Repo, who.Job, who.Sha),
+			ranFor(time.Since(who.Since)), len(ahead)+1)
 		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued}, 0)
 	}
 	// A memory ask over the ceiling on its own is admitted only when no other lease is held (design §4.8.3). While
