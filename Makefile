@@ -3,9 +3,17 @@
 test:
 	go test ./...
 
-# Integration tests that need a Docker-API runtime.
+# Integration tests that need a Docker-API runtime. Skipped tests are listed at the end with their reasons: a test
+# that skips (no Docker, a Docker VM too small) did not pass. IDEM_DOCKER_REQUIRE=1 makes any skip fail the target.
+# The whole log is printed when a test fails.
 test-docker:
-	go test -tags docker ./...
+	@log=$$(mktemp); go test -tags docker -v ./... >"$$log" 2>&1; status=$$?; \
+	if [ $$status -ne 0 ]; then cat "$$log"; else grep -E '^(ok|FAIL|\?) ' "$$log"; fi; \
+	if grep -qE '^ *--- SKIP' "$$log"; then \
+		echo; echo "SKIPPED (these did not pass):"; grep -A1 -E '^ *--- SKIP' "$$log" | grep -v '^--$$'; \
+		if [ -n "$$IDEM_DOCKER_REQUIRE" ]; then echo "IDEM_DOCKER_REQUIRE is set: a skip fails"; status=1; fi; \
+	fi; \
+	rm -f "$$log"; exit $$status
 
 # Soak test: a synthetic heavy job under real host load. It spins the host's CPUs for up to 90 minutes: run it by
 # hand, with no other idem run active, after the owner says yes (see the top of internal/app/soak_test.go).

@@ -6,7 +6,8 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
 1. **Test against real Docker, before tagging.** CI runs only `make lint` and `make test`, and once the tag is
    pushed the release and the Homebrew cask are public. On an up-to-date `main`:
 
-   - `make test-docker` on a machine with a Docker-API runtime.
+   - `IDEM_DOCKER_REQUIRE=1 make test-docker` on a machine with a Docker-API runtime and a Docker VM of at least 4
+     CPUs. A skipped test did not pass; with that variable set a skip fails the target.
    - One `enforce` run of a heavy job (`heavy: true`), using a local build (`make build`, then `bin/idem run`) with
      `scheduler: enforce`, on a repo with Docker. It exercises `--cpus` on a quota such as 10.200000000000001
      (through `FormatCPUs`) and `--cpu-shares`. Check that every job's container starts.
