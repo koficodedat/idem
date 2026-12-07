@@ -31,7 +31,10 @@ post-deploy:
 
 // targetsRepo makes a repository whose origin is github.com/o/r with targetsConfig committed, makes it the working
 // directory, and points idem at a GitHub that counts the status posts it gets.
-func targetsRepo(t *testing.T) *atomic.Int32 {
+func targetsRepo(t *testing.T) *atomic.Int32 { t.Helper(); return targetsRepoWith(t, targetsConfig) }
+
+// targetsRepoWith is targetsRepo with config as .idem.yml.
+func targetsRepoWith(t *testing.T, config string) *atomic.Int32 {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -50,7 +53,7 @@ func targetsRepo(t *testing.T) *atomic.Int32 {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(work, ".idem.yml"), []byte(targetsConfig), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, ".idem.yml"), []byte(config), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"-C", work, "add", ".idem.yml"}, {"-C", work, "commit", "-q", "-m", "config"}} {
@@ -118,6 +121,64 @@ func TestPostDeployURLIsStillGuarded(t *testing.T) {
 	}
 	if posts.Load() != 0 {
 		t.Errorf("%d posts, want none", posts.Load())
+	}
+}
+
+// A comment wait lists and runs only with an author; without one the config is refused before anything runs, with
+// what to add, whether the command lists the targets or runs one (with --url too).
+func TestPostDeployCommentWaitNeedsAnAuthor(t *testing.T) {
+	steps := func(wait string) string {
+		return strings.Replace(targetsConfig, "steps: [{jobs: [e2e]}, {match: {run: 'true'}}]",
+			"steps: [{wait: "+wait+"}, {jobs: [e2e]}, {match: {run: 'true'}}]", 1)
+	}
+	t.Run("with author", func(t *testing.T) {
+		targetsRepoWith(t, steps(`{comment: "Preview (commit {sha7})", author: ["alpha-bot[bot]", beta]}`))
+		var out, errOut bytes.Buffer
+		if code := Execute([]string{"post-deploy"}, &out, &errOut); code != ExitOK {
+			t.Fatalf("exit %d: %s", code, errOut.String())
+		}
+		if got := out.String(); got != "production\npreview\n" {
+			t.Errorf("listed %q", got)
+		}
+	})
+	for _, args := range [][]string{{"post-deploy"}, {"post-deploy", "preview"}, {"post-deploy", "preview", "--url", "http://localhost:1"}} {
+		t.Run(strings.Join(args, " ")+" without author", func(t *testing.T) {
+			posts := targetsRepoWith(t, steps(`{comment: "Preview (commit {sha7})"}`))
+			var out, errOut bytes.Buffer
+			if code := Execute(args, &out, &errOut); code != ExitUsage {
+				t.Fatalf("exit %d, want %d\n%s%s", code, ExitUsage, out.String(), errOut.String())
+			}
+			msg := errOut.String()
+			if !strings.Contains(msg, "post-deploy.preview.steps[0].wait.author: required with comment") ||
+				!strings.Contains(msg, `author: "github-actions[bot]"`) {
+				t.Errorf("stderr %q does not say what to add", msg)
+			}
+			if posts.Load() != 0 {
+				t.Error("a refused config posted")
+			}
+		})
+	}
+}
+
+// A health expect lists; one with a value that is not a plain scalar is refused with where and why.
+func TestPostDeployHealthExpectIsValidated(t *testing.T) {
+	health := func(expect string) string {
+		return strings.Replace(targetsConfig, "steps: [{match: {run: 'true'}}, {jobs: [e2e]}]",
+			"steps: [{match: {health: {path: /api/health, expect: "+expect+"}}}, {jobs: [e2e]}]", 1)
+	}
+	targetsRepoWith(t, health("{ok: true}"))
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"post-deploy"}, &out, &errOut); code != ExitOK || out.String() != "production\npreview\n" {
+		t.Fatalf("exit %d, listed %q: %s", code, out.String(), errOut.String())
+	}
+	targetsRepoWith(t, health("{ok: [true]}"))
+	out.Reset()
+	errOut.Reset()
+	if code := Execute([]string{"post-deploy", "production"}, &out, &errOut); code != ExitUsage {
+		t.Fatalf("exit %d, want %d", code, ExitUsage)
+	}
+	if want := "post-deploy.production.steps[0].match.health.expect.ok: want true, false, a number or a string"; !strings.Contains(errOut.String(), want) {
+		t.Errorf("stderr %q, want %q", errOut.String(), want)
 	}
 }
 

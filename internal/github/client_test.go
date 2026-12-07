@@ -219,15 +219,22 @@ func TestIssueCommentsFollowsPages(t *testing.T) {
 		if page == 2 {
 			n = 2
 		}
-		var out []map[string]string
+		var out []map[string]any
 		for i := range n {
-			out = append(out, map[string]string{"body": fmt.Sprintf("c%d-%d", page, i)})
+			out = append(out, map[string]any{"body": fmt.Sprintf("c%d-%d", page, i),
+				"user": map[string]any{"login": fmt.Sprintf("u%d", i)}})
+		}
+		if page == 2 {
+			out[1]["user"] = nil // a deleted account
 		}
 		json.NewEncoder(w).Encode(out)
 	})
 	got, err := c.IssueComments(context.Background(), "o", "r", 7)
-	if err != nil || len(got) != 102 || got[0] != "c1-0" || got[101] != "c2-1" {
+	if err != nil || len(got) != 102 {
 		t.Fatalf("got %d, %v", len(got), err)
+	}
+	if got[0] != (Comment{Body: "c1-0", Login: "u0"}) || got[101] != (Comment{Body: "c2-1"}) {
+		t.Errorf("first %+v last %+v", got[0], got[101])
 	}
 }
 

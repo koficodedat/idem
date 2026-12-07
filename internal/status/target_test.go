@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -66,6 +67,27 @@ func TestTargetReasonIsCleanedAndCut(t *testing.T) {
 		}
 	}
 	if got, ok := ParseTarget(s); !ok || got.Reason != "bad line   [31mred tab" {
+		t.Errorf("cleaned reason %+v %v", got, ok)
+	}
+}
+
+// A reason may carry text from outside. Besides C0 controls, the description holds no C1 control (U+009B is a
+// one-byte CSI) and no format character (Cf: bidi overrides and isolates, zero-width characters, a BOM), which
+// could reorder or hide what a reader of the status sees.
+func TestTargetReasonHasNoFormatOrC1Characters(t *testing.T) {
+	// Code points, so this file holds none of them: RLO, LRI, ZWSP, RLM, BOM, CSI, NEL, soft hyphen.
+	var reason string
+	for i, r := range []rune{0x202e, 0x2066, 0x200b, 0x200f, 0xfeff, 0x9b, 0x85, 0xad} {
+		reason += string(rune('a'+i)) + string(r)
+	}
+	reason += "i"
+	s := FormatTarget(Target{State: "error", Tree: tree, Name: "alpha", Reason: reason})
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			t.Errorf("rune %U in %q", r, s)
+		}
+	}
+	if got, ok := ParseTarget(s); !ok || got.Reason != "a b c d e f g h i" {
 		t.Errorf("cleaned reason %+v %v", got, ok)
 	}
 }

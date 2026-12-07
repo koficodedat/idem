@@ -829,9 +829,9 @@ post-deploy:
     hint: See "Preview failures" in docs/runbook.md     # printed when the target fails
     steps:
       - wait: { workflow: ci.yml }                       # a GitHub Actions run of this workflow, on this sha
-      - wait: { comment: "Preview (commit {sha7})" }     # a PR comment containing this text
+      - wait: { comment: "Preview (commit {sha7})", author: "github-actions[bot]" }  # a PR comment by this login containing this text
       - jobs: [build]                                    # runs build and what it needs, in the target's workspace
-      - match: { entry: { file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)' }, health: { path: /api/health } }
+      - match: { entry: { file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)' }, health: { path: /api/health, expect: { ok: true } } }
       - jobs: [e2e-hosted]        # a job marked `post-deploy: true` (below)
   production:
     on: push
@@ -851,8 +851,8 @@ replaces `url`, still applies the guards, runs everything and posts nothing, for
 
 | Step | Runs | What it does |
 |---|---|---|
-| `wait` | in idem, on the host | Waits until a condition holds, within the timeout. Kinds in this release: `workflow: <file>` (a GitHub Actions run of that workflow on this sha, with the target's `on` event, watched to success; any other end is a failure), `comment: <text>` (the PR has a comment containing the text; `on: pull_request` only), `url: <url>` (a GET answers 2xx), `run: <shell line>` (in the gate image with `network: true`, no token; exit 0 means ready, and it is retried every 5 s until the timeout). More kinds (a GitHub deployment, a check run) are additive. |
-| `match` | in idem, on the host | Checks that the hosted site is this commit's, **to the extent its kinds can show it**. `entry`: a regex over `file`, taken from the workspace, and over the hosted `/` (which, like a `health` `path`, goes at the end of the target URL's path, before its query); the first capture group of each must be equal and non-empty. It shows that the hosted page names the same entry asset this commit's build produced; it does **not** show the page itself is the same, since an HTML-only change can leave the asset name unchanged. A `pattern` that captures more of the page (a build marker, the whole `<head>`) makes it stronger. `health`: GET `path`, JSON; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters. This names the commit itself. `run: <shell line>`: a custom check in the gate image with `network: true`, no token, exit 0 meaning it matches. Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js"). **Every target needs at least one `match` step** (a config error otherwise), so a success is never posted with no identity check; the repo chooses how strong the check is, and a success claims exactly what its `match` kinds show. A repo whose build is a function of its tree and has a health endpoint should use both. |
+| `wait` | in idem, on the host | Waits until a condition holds, within the timeout. Kinds in this release: `workflow: <file>` (a GitHub Actions run of that workflow on this sha, with the target's `on` event, watched to success; any other end is a failure), `comment: <text>` with `author: <login>` or a list of logins (the PR has a comment by one of those logins containing the text; `on: pull_request` only; `author` is required, see "Comment authors" below), `url: <url>` (a GET answers 2xx), `run: <shell line>` (in the gate image with `network: true`, no token; exit 0 means ready, and it is retried every 5 s until the timeout). More kinds (a GitHub deployment, a check run) are additive. |
+| `match` | in idem, on the host | Checks that the hosted site is this commit's, **to the extent its kinds can show it**. `entry`: a regex over `file`, taken from the workspace, and over the hosted `/` (which, like a `health` `path`, goes at the end of the target URL's path, before its query); the first capture group of each must be equal and non-empty. It shows that the hosted page names the same entry asset this commit's build produced; it does **not** show the page itself is the same, since an HTML-only change can leave the asset name unchanged. A `pattern` that captures more of the page (a build marker, the whole `<head>`) makes it stronger. `health`: GET `path`, which must answer 2xx with a JSON object; its `sha` field, or `field:` if set, must be a prefix of the commit sha, at least 7 characters. This names the commit itself. `expect:`, a mapping of top-level fields to values (`expect: { ok: true }`), adds that each field is present and equal to its value, with its JSON type: `true` is not `"true"`, and a number equals a number of the same exact value as written (`0.1` equals `0.1`, `2` equals `2.0`; a body number over 64 characters never matches). A value that cannot compare safely is a config error: infinity, NaN, or a whole number of 2^53 or more written as a float. A body that is not one JSON object (trailing text included), a field that is missing or a value that differs is a mismatch. Its message quotes at most 40 characters of a string the site sent, with every control, format and unprintable character escaped, and names an object or a list by its kind only. The status description also replaces C0 and C1 controls and format characters (bidi overrides, zero-width characters) with spaces. A health endpoint that answers no JSON says nothing about the commit and is no `match`; `wait: { url }` checks its status. `run: <shell line>`: a custom check in the gate image with `network: true`, no token, exit 0 meaning it matches. Every kind listed must match. `match` polls (every 5 s, **Proposed**) until it holds or the target's `timeout` ends, because a deploy can finish before the edge serves the new build. Its failure message says what it last saw ("hosted serves index-ab12.js, this commit builds index-cd34.js"). **Every target needs at least one `match` step** (a config error otherwise), so a success is never posted with no identity check; the repo chooses how strong the check is, and a success claims exactly what its `match` kinds show. A repo whose build is a function of its tree and has a health endpoint should use both. |
 | `jobs` | the job engine, in containers | Names top-level jobs. Each runs with its `needs` first, exactly as in a normal run: the same image, workspace volume, queue, exclusive locks, limits and logs. One workspace serves the whole target, so a later step sees an earlier job's output (`match` reads `dist/` from it). |
 | `run` | in the gate image | `run: <shell line>`, a step of a synthetic job with `network: true`; the exit code decides. A test step for checks that aren't an ordinary job. (A custom wait or match is `wait: { run: … }` or `match: { run: … }`.) |
 
@@ -862,6 +862,25 @@ host command to run**, because a PR's config would then run commands on the mach
 runs in the container like every other step, with no token. The same reasoning bounds `url`: it must be `https`
 (except under `--url`), idem sends no credentials to it, follows no redirect to another host, and only compares what
 comes back. The GitHub token goes only to `api.github.com`.
+
+**Comment authors.** Anyone who can comment on a pull request (on a public repository, anyone with an account) can
+post a comment's text, and the comment releases the wait: a forged one would start the jobs before the deploy, or
+let a weak `match` pass on the old site. So `wait: { comment }` needs `author:`, one login or a list (a config error
+otherwise), and counts only comments by those logins. The author is checked first: another login's comment is
+skipped before its text is compared. Logins compare exactly but without regard to ASCII case, as GitHub compares
+them; a login with any other character never matches, so a Unicode lookalike (the Kelvin sign for `k`) is another
+login. Each login must be a YAML string (`author: true` is refused, not read as the login `true`).
+An app keeps its `[bot]` suffix (a workflow's `GITHUB_TOKEN` comments as `github-actions[bot]`); no user can hold a
+login with `[bot]`, so a bot login cannot be taken over by a person. A shared bot is still shared:
+`github-actions[bot]` comments for every workflow that uses `GITHUB_TOKEN`, and such a comment can quote text the
+pull request's author wrote. So the text should be the most specific the deploy comment has and include `{sha7}` or
+`{sha}`; a text without the commit lets an earlier commit's comment release the wait. In a flow mapping (`{ … }`) YAML needs the
+login quoted: `author: "github-actions[bot]"`. idem does not read `author_association`: a bot's association is
+not a role, and the login is the stronger check. Each poll reads every comment as it is now (oldest first, up to
+1,000), so an edit counts; only the author, or someone with write access to the repository, can edit a comment,
+and a bot that updates one comment per pull request keeps working. Nothing is taken from the comment: the target's
+URL is its `url:`. When the target times out and a comment had the text but another author, idem prints that login
+for the person; the status names no login.
 
 **Jobs for a target.** A `jobs` step may name any top-level job. Each runs with its `needs` first, in the target's
 workspace; within one target a job runs **at most once**, so `e2e-hosted` needing `build` after a `jobs: [build]`
@@ -1402,3 +1421,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | Task 0 measurement | pnpm 12 downloads its binary at first use; jobs ran as root; no build marker | §8 Dockerfile bakes pnpm, `USER node`; §4.4 `IDEM_TREE` |
 | Security review (Task 8) | A committed `ca:` path let a PR mount any host file into jobs | §4.4: `IDEM_CA` host setting; outputs/artifacts must stay in the workspace |
 | Scheduler review (2026-12-06) | CPU admission from a reading of other load that never settles; reduced grants fixed for a job's life; clocks used as verdicts; pushes past the agent budget | §4.8 rewritten for 0.4: lanes, no CPU admission, heavy quota and weights (measured), wall-clock `limits.run`, hang rule |
+| Post-deploy migration | A comment wait counted anyone's comment; `match: health` could not require `ok: true` | §4.9: `author:` required on a comment wait; `health` `expect:` |
