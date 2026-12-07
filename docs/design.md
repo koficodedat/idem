@@ -1072,6 +1072,8 @@ container, or a signal interrupted the run), 3 refused (records can't vouch for 
 `limits.queue`, or, with the scheduler on, a job's `timeout` or `limits.run` stopped a job, or a job with the network
 on made no progress, and none failed by itself: not tested, §4.8.5, §4.8.6). With the scheduler on, a job with the
 network off that hangs is a failure, exit 1 (§4.8.6). An idem older than the pushed commit's `idem:` minimum refuses with exit 2 and the upgrade command.
+Since 0.4 idem reads `idem:` before the strict decode, so a config with keys it does not know asks for the upgrade
+(idem 0.3.2 and older report the unknown key instead).
 Newer versions are always allowed: within a status-format and record-format version idem stays compatible, and a
 format change bumps the `idem/<n>` prefix with verify accepting both for one release cycle. Older releases stay
 installable with `go install github.com/koficodedat/idem/cmd/idem@v0.1` (latest v0.1.z) or an exact

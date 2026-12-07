@@ -95,6 +95,10 @@ func (a *App) Config(sha string) (*config.Config, error) {
 	}
 	c, err := config.Parse(data)
 	if err != nil {
+		// A config written for a newer idem may use keys this one does not know: ask for the upgrade first.
+		if verr := a.CheckVersion(&config.Config{Idem: config.Minimum(data)}); verr != nil {
+			return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), verr)
+		}
 		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
 	}
 	return c, nil

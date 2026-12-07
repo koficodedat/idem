@@ -194,6 +194,19 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
+// Minimum reads only the config's `idem:` minimum, ignoring every other key, or "" when it has none or the file
+// does not parse. A config written for a newer idem may use keys this one does not know: reading the minimum first
+// lets idem ask for the upgrade instead (design §5).
+func Minimum(data []byte) string {
+	var v struct {
+		Idem string `yaml:"idem"`
+	}
+	if yaml.Unmarshal(data, &v) != nil {
+		return ""
+	}
+	return v.Idem
+}
+
 // Parse decodes strictly, applies defaults and validates.
 func Parse(data []byte) (*Config, error) {
 	if err := checkShape(data); err != nil {

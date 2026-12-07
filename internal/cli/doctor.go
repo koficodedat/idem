@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -96,7 +97,11 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 	head, herr := a.Repo.Head()
 	cfg, cerr := a.Config(head)
 	if herr != nil || cerr != nil {
-		add(false, ".idem.yml at HEAD", fmt.Sprint(cerr), "run `idem init`, commit .idem.yml")
+		fix := "run `idem init`, commit .idem.yml"
+		if errors.Is(cerr, app.ErrTooOld) {
+			fix = "brew upgrade koficodedat/tap/idem"
+		}
+		add(false, ".idem.yml at HEAD", fmt.Sprint(cerr), fix)
 	} else {
 		add(true, ".idem.yml at HEAD", "", "")
 		if note := weightCPUNote(cfg); note != "" {
