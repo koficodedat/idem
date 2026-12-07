@@ -77,9 +77,11 @@ type Line struct {
 	CouldNotStart bool `json:"couldNotStart,omitempty"`
 	// Lane is "heavy" or "light" (design §4.8.4). IdemCPUs is the IDEM_CPUS the job got or, in observe, would have
 	// got. WaitedFor is the last thing it waited for, or in observe would have: "mem", "heavy" or "lock".
-	Lane      string `json:"lane,omitempty"`
-	IdemCPUs  int    `json:"idemCpus,omitempty"`
-	WaitedFor string `json:"waitedFor,omitempty"`
+	// LaneDeclared says the lane came from the job's `heavy:`, not from its history.
+	Lane         string `json:"lane,omitempty"`
+	LaneDeclared bool   `json:"laneDeclared,omitempty"`
+	IdemCPUs     int    `json:"idemCpus,omitempty"`
+	WaitedFor    string `json:"waitedFor,omitempty"`
 
 	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline | machine-busy | not-tested
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)

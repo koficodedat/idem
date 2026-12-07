@@ -512,8 +512,22 @@ func TestHeavyLineRecordsTheQuota(t *testing.T) {
 	}
 	slot.Done(JobEnd{OK: true})
 	l := lines(t, m)[0]
-	if l.Lane != "heavy" || l.GrantCPU != 10.2 || l.IdemCPUs != 6 || l.WaitedFor != "" || l.WouldGrantCPU != 0 || l.FloorCPU != 0 {
+	if l.Lane != "heavy" || !l.LaneDeclared || l.GrantCPU != 10.2 || l.IdemCPUs != 6 || l.WaitedFor != "" || l.WouldGrantCPU != 0 || l.FloorCPU != 0 {
 		t.Errorf("line %+v", l)
+	}
+}
+
+// The line says whether the lane was declared (`heavy:`) or came from the job's history, for the report.
+func TestLineSaysWhetherTheLaneWasDeclared(t *testing.T) {
+	m := enforcing(t, heavySample)
+	enter(t, m, &config.Job{Name: "learned", Weight: &config.Weight{Mem: gib}}, false).Done(JobEnd{OK: true})
+	enter(t, m, &config.Job{Name: "pinned", Heavy: &no, Weight: &config.Weight{Mem: gib}}, false).Done(JobEnd{OK: true})
+	by := map[string]metrics.Line{}
+	for _, l := range lines(t, m) {
+		by[l.Job] = l
+	}
+	if by["learned"].LaneDeclared || by["learned"].Lane != "light" || !by["pinned"].LaneDeclared || by["pinned"].Lane != "light" {
+		t.Errorf("learned %+v pinned %+v", by["learned"], by["pinned"])
 	}
 }
 

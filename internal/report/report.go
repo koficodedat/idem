@@ -14,8 +14,9 @@ import (
 	"github.com/koficodedat/idem/internal/sched"
 )
 
-// Version is the JSON schema version of Report. Fields are only ever added within a version.
-const Version = 1
+// Version is the JSON schema version of Report. Fields are only ever added within a version. Version 2 (0.4) drops the
+// figures of 0.3's CPU grants and adds the lane, hangs, not-tested rate and what each job waited for.
+const Version = 2
 
 // Report is the aggregate.
 type Report struct {
@@ -32,17 +33,18 @@ type Repo struct {
 	// CancelledDeadlineRate is the share of runs that limits.run cut short.
 	CancelledDeadlineRate float64 `json:"cancelledDeadlineRate"`
 	LoadAffectedRunRate   float64 `json:"loadAffectedRunRate"`
-	// MachineBusyRate is the share of runs refused for room (enforce, limits.queue). OtherBelowFloorBusy counts the
-	// refused job lines where other load alone left less than the floor: those are not idem's to fix (4.8.10).
-	MachineBusyRate     float64 `json:"machineBusyRate"`
-	OtherBelowFloorBusy int     `json:"otherBelowFloorBusy"`
+	// MachineBusyRate is the share of runs refused for room (enforce, limits.queue). OtherBelowMemBusy counts the
+	// refused job lines where other memory alone left less than the job's memory ask: those are not idem's to fix
+	// (4.8.10).
+	MachineBusyRate   float64 `json:"machineBusyRate"`
+	OtherBelowMemBusy int     `json:"otherBelowMemBusy"`
 	// JobsNotStarted sums the jobs the run ended before they started. They are neither failures nor busy runs.
 	JobsNotStarted int `json:"jobsNotStarted,omitempty"`
 	// JobsCancelled counts job lines a queue limit after a failure stopped while they worked.
 	JobsCancelled int `json:"jobsCancelled,omitempty"`
 	// NotTested counts the runs that gave no verdict (design §7.1), and NotTestedBy splits them by why: "too slow" (a
-	// job's timeout or limits.run stopped it), "interrupted" (a signal) or "could not start" (Docker could not start a
-	// container).
+	// job's timeout or limits.run stopped it), "interrupted" (a signal), "no progress" (a hang) or "could not start"
+	// (idem or Docker could not start the container).
 	NotTested   int            `json:"notTested,omitempty"`
 	NotTestedBy map[string]int `json:"notTestedBy,omitempty"`
 	Jobs        []Job          `json:"jobs"`
@@ -52,16 +54,19 @@ type Repo struct {
 const (
 	whyTooSlow     = "too slow"
 	whyInterrupted = "interrupted"
+	whyNoProgress  = "no progress"
 	whyNoStart     = "could not start"
 )
 
-// notTestedWhy reads a not-tested run line's stop.
+// notTestedWhy reads a not-tested line's stop. A stop it does not know, or none, is a container that could not start.
 func notTestedWhy(stop string) string {
 	switch stop {
 	case "timeout", "run-deadline":
 		return whyTooSlow
 	case "interrupt":
 		return whyInterrupted
+	case "no-progress":
+		return whyNoProgress
 	}
 	return whyNoStart
 }
@@ -83,33 +88,29 @@ type Job struct {
 	LoadAffectedRate float64 `json:"loadAffectedRate"` // of this job's runs
 	WouldDelayRate   float64 `json:"wouldDelayRate"`   // the ceiling would have made it wait
 
-	// Grant figures come from enforce lines only (4.8.10). A reduced run has 0 < grant < ask.
-	ReducedGrantRuns int `json:"reducedGrantRuns"`
-	// GrantToAskMedian is the median of grant over ask for the reduced runs.
-	GrantToAskMedian float64 `json:"grantToAskMedian"`
-	ReducedP50S      float64 `json:"reducedP50S"`
-	// ReducedTimeouts counts the reduced runs that timed out (the job's timeout or the run deadline).
-	ReducedTimeouts int `json:"reducedTimeouts,omitempty"`
-	// UnthrottledP50S is the p50 duration of runs with no CPU limit or not throttled; UnthrottledRuns counts them.
-	UnthrottledP50S float64  `json:"unthrottledP50S"`
-	UnthrottledRuns int      `json:"unthrottledRuns"`
-	AskRows         AskRows  `json:"askRows"`
-	Signals         []string `json:"signals,omitempty"`
+	// Lane is "heavy" or "light" as the job's latest line says, "" for a line from before 0.4. LaneDeclared says the
+	// job's `heavy:` set it; otherwise it was learned from the job's CPU work (4.8.4).
+	Lane         string `json:"lane,omitempty"`
+	LaneDeclared bool   `json:"laneDeclared,omitempty"`
+	// NotTestedRate is the share of the job's runs that gave no verdict, and NotTestedBy splits them by why, worded as
+	// Repo.NotTestedBy is. Hangs counts the runs the hang rule stopped (4.8.6).
+	NotTestedRate float64        `json:"notTestedRate,omitempty"`
+	NotTestedBy   map[string]int `json:"notTestedBy,omitempty"`
+	Hangs         int            `json:"hangs,omitempty"`
+	// QueueBy is the p90 queue wait in seconds of the lines that waited for each thing. A line counts for what it
+	// waited for last; one that waited for nothing it names counts for none.
+	QueueBy QueueBy `json:"queueBy"`
+	// HeavyLaneWaits and HeavyMemWaits count the lines of a heavy job that waited for the heavy lane and for memory.
+	HeavyLaneWaits int `json:"heavyLaneWaits,omitempty"`
+	HeavyMemWaits  int `json:"heavyMemWaits,omitempty"`
 }
 
-// AskRows counts runs in each row of the learned-ask table (4.8.4).
-type AskRows struct {
-	Uncapped  int `json:"uncapped"`
-	Throttled int `json:"throttled"`
-	Mostly    int `json:"mostly"`
+// QueueBy is the p90 queue wait in seconds, by what the job waited for (design §4.8.9).
+type QueueBy struct {
+	Mem   float64 `json:"mem"`
+	Heavy float64 `json:"heavy"`
+	Lock  float64 `json:"lock"`
 }
-
-// Tuning signals (4.8.10) and how many runs of each kind they need.
-const (
-	minSignalRuns   = 10
-	signalAskLarger = "ask larger than needed: lower the 1.25 step or pin a smaller weight"
-	signalFloorLow  = "floor too low for this job: raise 25% to 50%"
-)
 
 // Build aggregates lines at or after since. until is when the report was made.
 func Build(lines []metrics.Line, since, until time.Time) Report {
@@ -182,8 +183,8 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 				if l.Cancelled {
 					rp.JobsCancelled++
 				}
-				if l.Outcome == sched.OutcomeBusy && l.OtherBelowFloor {
-					rp.OtherBelowFloorBusy++
+				if l.Outcome == sched.OutcomeBusy && l.OtherBelowFloor { // the line's key keeps its 0.3 name
+					rp.OtherBelowMemBusy++
 				}
 			}
 			rp.Jobs = append(rp.Jobs, aggregate(j, ls))
@@ -197,13 +198,34 @@ func aggregate(name string, ls []metrics.Line) Job {
 	var j Job
 	j.Name = name
 	var dur, queue, cpu, mem, work []float64
-	var overlap, loadAff, delay int
-	var red, unt, ratio []float64
+	var byMem, byHeavy, byLock []float64
+	var overlap, loadAff, delay, notTested int
+	var latest time.Time
 	for _, l := range ls {
 		// Every line waited in the queue, a refusal too.
-		queue = append(queue, float64(l.QueueMs)/1000)
+		q := float64(l.QueueMs) / 1000
+		queue = append(queue, q)
+		switch l.WaitedFor {
+		case "mem":
+			byMem = append(byMem, q)
+		case "heavy":
+			byHeavy = append(byHeavy, q)
+		case "lock":
+			byLock = append(byLock, q)
+		}
+		if l.Lane == string(sched.Heavy) {
+			switch l.WaitedFor {
+			case "heavy":
+				j.HeavyLaneWaits++
+			case "mem":
+				j.HeavyMemWaits++
+			}
+		}
+		if l.Lane != "" && !l.At.Before(latest) { // the latest line says the job's lane
+			latest, j.Lane, j.LaneDeclared = l.At, l.Lane, l.LaneDeclared
+		}
 		// A machine-busy line is a refusal, and a not-started or cancelled one was stopped by the run: none is a run
-		// of the job, so none counts as a run or has a duration, peak, grant or rate to count.
+		// of the job, so none counts as a run or has a duration, peak or rate to count.
 		if l.Outcome == sched.OutcomeBusy || l.NotStarted || l.Cancelled {
 			continue
 		}
@@ -214,8 +236,15 @@ func aggregate(name string, ls []metrics.Line) Job {
 		if w := l.Work(); w > 0 && l.Stop == "" && !l.TimedOut {
 			work = append(work, w)
 		}
-		if l.Mode == "enforce" {
-			grant(&j, l, &red, &unt, &ratio)
+		if l.Hung {
+			j.Hangs++
+		}
+		if l.Outcome == sched.OutcomeNotTested {
+			notTested++
+			if j.NotTestedBy == nil {
+				j.NotTestedBy = map[string]int{}
+			}
+			j.NotTestedBy[notTestedWhy(l.Stop)]++
 		}
 		if l.PeakCPU > 0 || l.PeakMem > 0 {
 			cpu = append(cpu, l.PeakCPU)
@@ -238,60 +267,10 @@ func aggregate(name string, ls []metrics.Line) Job {
 	if j.Runs > 0 {
 		n := float64(j.Runs)
 		j.OverlapRate, j.LoadAffectedRate, j.WouldDelayRate = float64(overlap)/n, float64(loadAff)/n, float64(delay)/n
+		j.NotTestedRate = float64(notTested) / n
 	}
-	j.ReducedGrantRuns = len(red)
-	j.GrantToAskMedian, j.ReducedP50S, j.UnthrottledP50S = percentile(ratio, 50), percentile(red, 50), percentile(unt, 50)
-	j.UnthrottledRuns = len(unt)
-	j.Signals = signals(j.ReducedGrantRuns, len(unt), j.ReducedP50S, j.UnthrottledP50S)
+	j.QueueBy = QueueBy{Mem: percentile(byMem, 90), Heavy: percentile(byHeavy, 90), Lock: percentile(byLock, 90)}
 	return j
-}
-
-// grant adds one enforce line to the grant figures (4.8.4, 4.8.9). An unthrottled run has no CPU limit or was not
-// throttled, so a reduced run that was not throttled is in both sets, as the design words it. A native line (a
-// native run or `idem lock`, which never has a grant, 4.8.7) counts in the learned-ask rows only: it says nothing
-// about a grant, so it is neither a reduced nor an unthrottled run.
-func grant(j *Job, l metrics.Line, red, unt, ratio *[]float64) {
-	p90 := l.CPUP90
-	if l.BeforeP90() {
-		p90 = l.PeakCPU // a line from before the p90 was recorded
-	}
-	row := sched.ClassifyRun(sched.RunCPU{P90: p90, Grant: l.GrantCPU, OverShare: l.CPUOverShare})
-	switch row {
-	case sched.RowUncapped:
-		j.AskRows.Uncapped++
-	case sched.RowThrottled:
-		j.AskRows.Throttled++
-	case sched.RowMostly:
-		j.AskRows.Mostly++
-	}
-	if l.Native {
-		return
-	}
-	d := float64(l.DurMs) / 1000
-	if l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU {
-		*red, *ratio = append(*red, d), append(*ratio, l.GrantCPU/l.WeightCPU)
-		if l.TimedOut {
-			j.ReducedTimeouts++
-		}
-	}
-	if l.GrantCPU == 0 || row == sched.RowUncapped {
-		*unt = append(*unt, d)
-	}
-}
-
-// signals applies the 4.8.10 rows on durations. It needs at least 10 runs of each kind. A reduced run that timed out
-// no longer points to the floor: a clock stop is not tested, a sign of the machine's speed (4.8.10, superseded).
-func signals(reduced, unthrottled int, redP50, untP50 float64) []string {
-	if reduced < minSignalRuns || unthrottled < minSignalRuns || untP50 <= 0 {
-		return nil
-	}
-	switch {
-	case redP50 <= 1.25*untP50:
-		return []string{signalAskLarger}
-	case redP50 > 2*untP50:
-		return []string{signalFloorLow}
-	}
-	return nil
 }
 
 // percentile is the nearest-rank percentile; v is not modified. 0 for no data.
@@ -338,7 +317,7 @@ func (r Report) Text() string {
 	for _, rp := range r.Repos {
 		fmt.Fprintf(&b, "\n%s · %d runs · cancelled at the deadline %s · load-affected %s", rp.Name, rp.RunCount, pct(rp.CancelledDeadlineRate), pct(rp.LoadAffectedRunRate))
 		if rp.MachineBusyRate > 0 {
-			fmt.Fprintf(&b, " · machine-busy %s (%d with other load alone under the floor)", pct(rp.MachineBusyRate), rp.OtherBelowFloorBusy)
+			fmt.Fprintf(&b, " · machine-busy %s (%d with other memory alone leaving too little)", pct(rp.MachineBusyRate), rp.OtherBelowMemBusy)
 		}
 		if rp.JobsNotStarted > 0 {
 			fmt.Fprintf(&b, " · %d jobs not started", rp.JobsNotStarted)
@@ -347,21 +326,14 @@ func (r Report) Text() string {
 			fmt.Fprintf(&b, " · %d not tested: %s", rp.NotTested, notTestedText(rp.NotTestedBy))
 		}
 		b.WriteString("\n")
-		fmt.Fprintf(&b, "  %-14s %5s %9s %9s %9s %9s %8s %8s %8s %8s %8s %8s\n", "job", "runs", "p50 s", "p90 s", "work cs", "queue p90", "peak mem", "peak cpu", "overlap", "load-aff", "delayed", "reduced")
+		fmt.Fprintf(&b, "  %-14s %-6s %5s %9s %9s %9s %9s %8s %8s %8s %8s %8s\n", "job", "lane", "runs", "p50 s", "p90 s", "work cs", "queue p90", "peak mem", "peak cpu", "overlap", "load-aff", "delayed")
 		for _, j := range rp.Jobs {
-			fmt.Fprintf(&b, "  %-14s %5d %9.0f %9.0f %9s %9.0f %9s %8.1f %8s %8s %8s %8d\n", j.Name, j.Runs, j.DurationP50S, j.DurationP90S, workText(j.WorkP50), j.QueueP90S,
-				gib(j.PeakMemP90), j.PeakCPUP90, pct(j.OverlapRate), pct(j.LoadAffectedRate), pct(j.WouldDelayRate), j.ReducedGrantRuns)
+			fmt.Fprintf(&b, "  %-14s %-6s %5d %9.0f %9.0f %9s %9.0f %9s %8.1f %8s %8s %8s\n", j.Name, orDash(j.Lane), j.Runs, j.DurationP50S, j.DurationP90S, workText(j.WorkP50), j.QueueP90S,
+				gib(j.PeakMemP90), j.PeakCPUP90, pct(j.OverlapRate), pct(j.LoadAffectedRate), pct(j.WouldDelayRate))
 		}
 		for _, j := range rp.Jobs {
-			switch {
-			case j.ReducedGrantRuns > 0:
-				fmt.Fprintf(&b, "  %s %s: %d reduced runs (%d timed out), grant %.0f%% of ask (median), p50 %.0f s against %s unthrottled; ask rows %d/%d/%d\n",
-					rp.Name, j.Name, j.ReducedGrantRuns, j.ReducedTimeouts, j.GrantToAskMedian*100, j.ReducedP50S, unthrottledText(j), j.AskRows.Uncapped, j.AskRows.Throttled, j.AskRows.Mostly)
-			case j.AskRows != (AskRows{}):
-				fmt.Fprintf(&b, "  %s %s: ask rows %d/%d/%d\n", rp.Name, j.Name, j.AskRows.Uncapped, j.AskRows.Throttled, j.AskRows.Mostly)
-			}
-			for _, s := range j.Signals {
-				fmt.Fprintf(&b, "  signal %s %s: %s\n", rp.Name, j.Name, s)
+			if parts := j.notes(); len(parts) > 0 {
+				fmt.Fprintf(&b, "  %s %s: %s\n", rp.Name, j.Name, strings.Join(parts, " · "))
 			}
 		}
 	}
@@ -370,12 +342,61 @@ func (r Report) Text() string {
 
 func pct(v float64) string { return fmt.Sprintf("%.0f%%", v*100) }
 
-// unthrottledText is the unthrottled p50, or "none" when the job had no unthrottled run (not "0 s").
-func unthrottledText(j Job) string {
-	if j.UnthrottledRuns == 0 {
-		return "none"
+func orDash(s string) string {
+	if s == "" {
+		return "-"
 	}
-	return fmt.Sprintf("%.0f s", j.UnthrottledP50S)
+	return s
+}
+
+// notes are the parts of a job's detail line: its lane and where it came from, hangs, runs not tested, what it waited
+// for and how often a heavy job waited. A part with nothing to say is left out.
+func (j Job) notes() []string {
+	var parts []string
+	switch {
+	case j.Lane == "":
+	case j.LaneDeclared:
+		parts = append(parts, j.Lane+" (declared)")
+	default:
+		parts = append(parts, j.Lane+" (learned)")
+	}
+	if j.Hangs > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", j.Hangs, plural(j.Hangs, "hang", "hangs")))
+	}
+	if n := sumBy(j.NotTestedBy); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d not tested (%s): %s", n, pct(j.NotTestedRate), notTestedText(j.NotTestedBy)))
+	}
+	var waits []string
+	for _, w := range []struct {
+		name string
+		s    float64
+	}{{"memory", j.QueueBy.Mem}, {"heavy lane", j.QueueBy.Heavy}, {"lock", j.QueueBy.Lock}} {
+		if w.s > 0 {
+			waits = append(waits, fmt.Sprintf("%s p90 %.0f s", w.name, w.s))
+		}
+	}
+	if len(waits) > 0 {
+		parts = append(parts, "waited for: "+strings.Join(waits, ", "))
+	}
+	if j.HeavyLaneWaits > 0 || j.HeavyMemWaits > 0 {
+		parts = append(parts, fmt.Sprintf("heavy waits: %d for the lane, %d for memory", j.HeavyLaneWaits, j.HeavyMemWaits))
+	}
+	return parts
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+func sumBy(by map[string]int) int {
+	var n int
+	for _, c := range by {
+		n += c
+	}
+	return n
 }
 
 // workText is a median CPU work in core-seconds, "-" when unknown.
@@ -394,7 +415,7 @@ func notTestedText(by map[string]int) string {
 		}
 	}
 	var parts []string
-	for _, why := range []string{whyTooSlow, whyInterrupted, whyNoStart} {
+	for _, why := range []string{whyTooSlow, whyInterrupted, whyNoProgress, whyNoStart} {
 		if n := by[why]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", n, why))
 		}
