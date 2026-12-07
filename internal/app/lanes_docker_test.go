@@ -47,7 +47,7 @@ func laneEnv(t *testing.T, state, jobs string) *env {
 	return e
 }
 
-const laneUserConfig ="scheduler: enforce\nqueue: 90s\n"
+const laneUserConfig = "scheduler: enforce\nqueue: 90s\n"
 
 // start runs `idem run` in e without waiting. The output is read once the process has ended.
 func (e *env) start(userConfig string, args ...string) (*exec.Cmd, *bytes.Buffer) {
