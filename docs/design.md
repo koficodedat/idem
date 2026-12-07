@@ -381,7 +381,10 @@ samples.json            the last machine sample, written by whoever sampled last
 A **lease** records id, repo name, sha, job, pid, run label, lane (`heavy` or `light`, 4.8.4), memory ask, CPU
 quota (heavy container jobs only), admitted-at, heartbeat-at and the job's measured cpu and mem. A ticket records its
 lane too. The holder rewrites heartbeat and measurements every 5 s. A lease is stale only when its pid is gone
-**and** no running container carries its run label (the §4.5 rule). Tickets of dead waiters are removed the same way.
+**and** no running container carries its run label (the §4.5 rule). A ticket is removed once its waiter's pid is
+gone: a waiting job has no containers of its own. A ticket also records when its waiter's queue limit ends, and holds
+no place a minute after that (its pid was reused); a ticket from an older idem has no such time and falls back to
+the 6-hour rule.
 
 **Mixed versions during an upgrade.** A 0.4 lease leaves `Ask` and `Grant` zero and writes `Weight` as the quota
 for a heavy lease (10.2 cores on a 12-CPU VM at 85%; a native or `idem lock --heavy` lease writes the same cap,

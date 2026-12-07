@@ -106,6 +106,7 @@ type Ticket struct {
 	ask   Pool
 	why   string
 	kind  string
+	until time.Time // when the waiter's queue limit ends: its context's deadline, if any
 	// tried is when the waiter last tried to clear each lease (cleanup), by lease ID.
 	tried map[string]time.Time
 }
@@ -125,10 +126,12 @@ type ticketFile struct {
 	Ask    Pool   `json:",omitempty"`
 	Why    string `json:",omitempty"`
 	Kind   string `json:",omitempty"`
+	// Until is when the waiter's queue limit ends (zero: none known, as in a ticket from an older idem).
+	Until time.Time `json:",omitzero"`
 }
 
 func (t *Ticket) file() []byte {
-	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Why: t.why, Kind: t.kind})
+	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Why: t.why, Kind: t.kind, Until: t.until})
 	return raw
 }
 
@@ -138,9 +141,14 @@ func (s Store) Ticket(ctx context.Context, who lock.Holder) (*Ticket, error) {
 }
 
 // TicketFor takes the next place in lane's queue for a job at place whose memory ask is memAsk (design §4.8.3).
-// Its lease is written as 0.4 writes one (design §4.8.1).
+// Its lease is written as 0.4 writes one (design §4.8.1). ctx's deadline, if any, is the waiter's queue limit: the
+// ticket records it, and holds no place a minute after it.
 func (s Store) TicketFor(ctx context.Context, who lock.Holder, place Place, lane Lane, memAsk int64) (*Ticket, error) {
-	return s.newTicket(ctx, who, &Ticket{place: place, lane: lane.orLight(), ask: Pool{Mem: memAsk}})
+	t := &Ticket{place: place, lane: lane.orLight(), ask: Pool{Mem: memAsk}}
+	if d, ok := ctx.Deadline(); ok {
+		t.until = d.UTC()
+	}
+	return s.newTicket(ctx, who, t)
 }
 
 func (s Store) newTicket(ctx context.Context, who lock.Holder, t *Ticket) (*Ticket, error) {
@@ -220,14 +228,31 @@ func (s Store) tickets() []ticketEntry {
 // reapTickets removes the tickets of waiters that are gone. Called with the admit lock held.
 func (s Store) reapTickets() {
 	for _, t := range s.tickets() {
-		var h *lock.Holder
-		if t.ok {
-			h = &t.who
-		}
-		if lock.StaleReason(h, time.Now(), s.alive, t.age) != "" {
+		if t.stale(time.Now()) != "" {
 			_ = os.Remove(t.path)
 		}
 	}
+}
+
+// ticketGrace is how long past its waiter's queue limit a ticket still holds its place: the waiter removes it itself
+// when the limit ends.
+const ticketGrace = time.Minute
+
+// stale says why a ticket holds no place, or "" while its waiter waits. A ticket is judged by its waiter's pid alone:
+// a waiting job has no containers of its own, and its run's containers are covered by their leases (design §4.8.1).
+// A ticket past its waiter's queue limit is stale too: its pid was reused.
+func (t ticketEntry) stale(now time.Time) string {
+	var h *lock.Holder
+	if t.ok {
+		h = &t.who
+	}
+	if why := lock.StaleReason(h, now, func(h lock.Holder) bool { return pidAlive(h.PID) }, t.age); why != "" {
+		return why
+	}
+	if !t.f.Until.IsZero() && now.After(t.f.Until.Add(ticketGrace)) {
+		return fmt.Sprintf("pid %d has waited past its queue limit (its pid was probably reused)", t.who.PID)
+	}
+	return ""
 }
 
 // record is a lease file: the lease, who holds it, and the last heartbeat.
@@ -899,11 +924,7 @@ type Waiter struct {
 func (s Store) Waiting() []Waiter {
 	var out []Waiter
 	for _, t := range s.tickets() {
-		var h *lock.Holder
-		if t.ok {
-			h = &t.who
-		}
-		if lock.StaleReason(h, time.Now(), s.alive, t.age) != "" {
+		if t.stale(time.Now()) != "" {
 			continue
 		}
 		out = append(out, Waiter{Seq: t.seq, Repo: t.who.Repo, Sha: t.who.Sha, RunID: t.who.RunID, Job: t.who.Job, Why: t.f.Why,

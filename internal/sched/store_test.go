@@ -469,12 +469,76 @@ func TestWaitingListsLiveTicketsInOrder(t *testing.T) {
 	if len(w) != 2 || w[0].Repo != "gamma" || w[1].Repo != "delta" || w[0].Seq >= w[1].Seq || w[0].Sha != "abc" || w[0].Since.IsZero() {
 		t.Fatalf("%+v", w)
 	}
-	s.Alive = func(lock.Holder) bool { return false }
-	if len(s.Waiting()) != 0 {
-		t.Error("dead waiters listed")
+	if _, err := s.Ticket(context.Background(), lock.Holder{PID: gonePID(t), RunID: "r9", Repo: "epsilon"}); err != nil {
+		t.Fatal(err)
 	}
-	if es, _ := os.ReadDir(s.Dir + "/tickets"); len(es) != 2 {
+	if w := s.Waiting(); len(w) != 2 {
+		t.Errorf("a dead waiter listed: %+v", w)
+	}
+	if es, _ := os.ReadDir(s.Dir + "/tickets"); len(es) != 3 {
 		t.Error("Waiting must not remove anything")
+	}
+}
+
+// gonePID is the pid of a process that has exited.
+func gonePID(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.Process.Pid
+}
+
+// A ticket is judged by its waiter's pid alone: a waiting job has no containers of its own, and its run's containers
+// are covered by their leases. A killed waiter whose run's other container still runs frees its lane (design §4.8.1).
+func TestDeadWaiterTicketFreesTheLane(t *testing.T) {
+	dead := gonePID(t)
+	s := fastStore(t.TempDir())
+	s.Alive = func(h lock.Holder) bool { return h.PID == os.Getpid() || h.RunID == "killed" } // its run's container runs
+	if _, err := s.TicketFor(context.Background(), lock.Holder{PID: dead, RunID: "killed", Repo: "alpha", Job: "e2e"}, InVM, Heavy, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	if w := s.Waiting(); len(w) != 0 {
+		t.Errorf("a dead waiter listed: %+v", w)
+	}
+	tk, err := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "live", Repo: "beta", Job: "e2e"}, InVM, Heavy, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.AdmitAs(ctxT(t, 2*time.Second), tk, InVM, Pool{Mem: 1 << 30}, atMost(1), nil)
+	if err != nil {
+		t.Fatalf("the live waiter never got the empty heavy lane: %v", err)
+	}
+	h.Release()
+}
+
+// A ticket records when its waiter's queue limit ends. Past that and a minute, it holds no place: a waiter that
+// still waits then has a reused pid (design §4.8.1).
+func TestTicketPastItsQueueLimitIsStale(t *testing.T) {
+	s := fastStore(t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	if _, err := s.Ticket(ctx, lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "gamma"}); err != nil {
+		t.Fatal(err)
+	}
+	ts := s.tickets()
+	if len(ts) != 1 || ts[0].f.Until.Before(time.Now().Add(59*time.Minute)) {
+		t.Fatalf("the ticket does not record its queue limit: %+v", ts)
+	}
+	raw := fmt.Sprintf(`{"Holder":{"PID":%d,"RunID":"r0","Repo":"delta","Since":"%s"},"Until":"%s"}`, os.Getpid(),
+		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(-2*time.Minute).UTC().Format(time.RFC3339))
+	if err := os.WriteFile(s.ticketDir()+"/0000000000-aaaa", []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if w := s.Waiting(); len(w) != 1 || w[0].Repo != "gamma" {
+		t.Errorf("a ticket past its queue limit listed: %+v", w)
+	}
+	if _, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2", Repo: "zeta"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.ticketDir() + "/0000000000-aaaa"); !os.IsNotExist(err) {
+		t.Errorf("a ticket past its queue limit was not reaped: %v", err)
 	}
 }
 
