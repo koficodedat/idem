@@ -708,7 +708,7 @@ func FactsFromLine(l metrics.Line) sched.JobFacts {
 }
 
 // HostFresh is how old the last host sample may be for HostCalm: twice the longest interval the hang rule allows
-// between its own reads (design §4.8.6). Sampling every 5 s, an older sample means the host or idem stalled.
+// between its own reads. Sampling every 5 s, an older sample means the host or idem stalled. Proposed (design §4.8.6).
 const HostFresh = 30 * time.Second
 
 // HostCalm reports whether the host's last sample shows memory pressure below critical and swap-out within the
