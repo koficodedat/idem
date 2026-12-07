@@ -341,8 +341,9 @@ or more.
   `not tested: no progress`; wait for a URL with `wait: {url: …}`, or move the step into a job with `hang:`.
 - `scheduler:` keeps its values and its default, `observe`; `enforce` stays opt-in. The new verdict rules (the hang
   rule, 4.8.6) apply in both, as the 0.3.2 clock rule does.
-- `.idem.yml`: `weight: {cpu: …}` is accepted and ignored; `weight: {mem: …}` still pins the memory ask (a job with
-  only that is light, by the lane rule). The new keys `heavy:` and `hang:` are optional, and a repo that uses them
+- `.idem.yml`: `weight: {cpu: …}` is accepted and ignored; `weight: {mem: …}` still pins the memory ask and never
+  sets the lane: a job with only that is light until its passed runs reach 600 core-seconds (4.8.4), unless it sets
+  `heavy:`. The new keys `heavy:` and `hang:` are optional, and a repo that uses them
   raises its `idem:` minimum to 0.4. idem 0.3.2 rejects either key with "field … not found" and no upgrade message,
   so that repo's pushes fail on a machine that still runs 0.3.2 until it is upgraded.
 - **Lane history is per repo directory.** A job's learned lane is keyed by the repo's directory name, so the first
@@ -567,10 +568,11 @@ the value. `observe` does not set it (a job sees nothing new). Native steps and 
 
 #### 4.8.5 Waiting, refusing and the run clock
 
-While queued the live view shows what the job waits for: "queued for the heavy lane behind gamma e2e @ 3f1c2ab
-(2m10s), position 2", or "queued: vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)";
-`idem status` shows the same. When **other memory alone** leaves less than the job's memory ask in some pool (no idem
-job ending would let it in), it says that instead: "queued: other load on the host is 25.1 GiB, the ceiling 27.2 GiB;
+While queued the live view shows what the job waits for: "e2e: queued for the heavy lane behind gamma e2e @ 3f1c2ab
+(2m10s), position 2", "unit: queued behind gamma lint @ 3f1c2ab, position 2", or "e2e: vm mem: 9.1 GiB in use +
+6.0 GiB wanted is over the 85% ceiling (14.9 GiB)"; `idem status` shows the same after the job and commit ("queued:
+alpha e2e @ 1111111, position 2: …"). When **other memory alone** leaves less than the job's memory ask in some pool (no idem
+job ending would let it in), it says that instead: "e2e: other load on the host is 25.1 GiB, the ceiling 27.2 GiB;
 this job needs 4.0 GiB". The line is printed when its kind or the holders change, not on every poll; `idem load`
 shows the live figures. **Proposed.**
 
@@ -616,8 +618,13 @@ unfinished job was doing:
 - working when the run deadline fell: "not tested: out of push time (limits.run 9m0s): e2e ran 4m10s with 7.1 of
   12.0 cores";
 - waiting when the run deadline fell: "not tested: out of push time (limits.run 9m0s): e2e waited 6m10s for the
-  e2e lock, held by beta e2e @ 3f1c2ab, and never started" (or "for the heavy lane behind …", or "for memory: …").
+  e2e lock, held by beta e2e @ 3f1c2ab, and never started" (or "for the heavy lane behind …", "for its turn, queued
+  behind …", "for memory: …", or, when it waited for nothing else, "for admission, spaced 3s apart").
   Before 0.4 this case said "too slow on this machine", which blamed the machine's speed for a wait.
+
+Several unfinished jobs are listed in one message, separated by "; ". The message ends "; nothing was recorded or
+posted", and, when a clock stopped a working job, "; if it stops on a quiet machine too, it may be hung: see its
+log".
 
 A job that fails by itself beside a stopped one makes an ordinary failed run (exit 1, failure posted naming only
 that job); the last line lists the stopped job as "not tested" and the run record lists it under `slow`. The stopped
@@ -1494,7 +1501,7 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | Post-deploy migration | A comment wait counted anyone's comment; `match: health` could not require `ok: true` | §4.9: `author:` required on a comment wait; `health` `expect:` |
 | 0.4 build | Designed: an idem error beside a clean step exit was a failure in `off`. Shipped: not tested in every mode; a step's own non-zero exit stays a failure. Why: verdict purity; 0.3.2 posted a failure for copy-out and hash errors, a known 0.3.1 follow-up | §7.1 |
 | 0.4 build | Designed: the run label ranks failure first. Shipped: 0.3.2's order (busy or interrupt, not tested, resource, deadline, load, gate). Why: keeps the recorded labels stable; only a run with both a failure and a memory kill reads differently | §4.8.9 |
-| 0.4 build | Designed: `weight: {mem: X}` works in 0.4. Shipped: it does, as a light job with its memory pinned; the CPU part is read and ignored. Why: the first build still rejected a memory-only weight | §4.8 upgrading |
+| 0.4 build | Designed: `weight: {mem: X}` works in 0.4. Shipped: it does: the memory is pinned and the lane is decided as for any job; the CPU part is read and ignored. Why: the first build still rejected a memory-only weight | §4.8 upgrading |
 | 0.4 build | Designed: a heavy lease writes its quota as `Weight`. Shipped: any heavy lease, native and `idem lock --heavy` included, writes the cap as the legacy weight, and only a container job applies it as `--cpus`. Why: 0.3 must read a native heavy lease as busy | §4.8.1, §4.8.7 |
 | 0.4 build | Designed: a heavy head and a light head wait independently. Shipped: while either lane's head waits as oversized, the other lane admits nothing new (`oversized-drain`). Why: an oversized job runs only on an empty machine and could starve behind short jobs; 0.3 drained the same way | §4.8.3 |
 | 0.4 build | Designed: a stale heavy `idem lock` holder's group is stopped by the next waiter. Shipped: only while it is still the recorded group (`OwnsGroup`); a group whose leader exited is not stopped and its lease and lock are dropped; a live pid's lease is dropped at 6 h and never group-stopped; age counts from the command's start; `--timeout` must be under 6 h. Why: a reused group number, group 1, idem's own group or another user's group must never be signaled | §4.8.7 |
