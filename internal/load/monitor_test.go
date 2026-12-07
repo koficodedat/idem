@@ -17,6 +17,21 @@ import (
 
 const gib = 1 << 30
 
+// Design §4.8.5: what a job waited for when the run deadline fell, from its last note. The lane and memory are named;
+// the spacing between admissions names nothing, so the note before it stands.
+func TestWaitingForNamesTheLaneOrMemory(t *testing.T) {
+	for note, want := range map[string]string{
+		sched.HeavyQueuedPrefix + "gamma e2e @ deadbee (2m10s), position 2":          "the heavy lane behind gamma e2e @ deadbee (2m10s), position 2",
+		"vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)": "memory: vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)",
+		sched.QueuedPrefix + "gamma unit @ deadbee, position 2":                      "memory: queued behind gamma unit @ deadbee, position 2",
+		sched.SpacingPrefix + "3s apart":                                             "",
+	} {
+		if got := WaitingFor(note); got != want {
+			t.Errorf("%q: %q, want %q", note, got, want)
+		}
+	}
+}
+
 var t0 = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
 func idle() sched.Sample {

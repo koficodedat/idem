@@ -387,6 +387,19 @@ func waitedForNote(why string) string {
 	return WaitedMem
 }
 
+// WaitingFor is what a waiter's note says the job waits for, for a message when the run ends first (design §4.8.5):
+// "the heavy lane behind gamma e2e @ 3f1c2ab (2m10s)" or "memory: vm mem: …" (a light job queued behind others in
+// its lane waits for memory too). The spacing between admissions names nothing: "" keeps the note before it.
+func WaitingFor(why string) string {
+	switch w := waitedForNote(why); w {
+	case WaitedHeavy:
+		return "the heavy lane behind " + strings.TrimPrefix(why, sched.HeavyQueuedPrefix)
+	case WaitedMem:
+		return "memory: " + why
+	}
+	return ""
+}
+
 // learnedWeight is the memory ask learned from the job's last runs (sched.LearnMem), and whether any measured run
 // gave a basis. Only memory is learned: a job's CPU is not asked for since 0.4 (design §4.8.4).
 func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
