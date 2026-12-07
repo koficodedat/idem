@@ -386,3 +386,24 @@ func TestReapGroupCtxReturnsWhenTheContextEnds(t *testing.T) {
 	}
 	<-exited // the TERM-ignoring leader was killed
 }
+
+// StartedAfter tells a reused pid from the process that wrote a record, by the process's start time, against the
+// real kernel: a child started after a time is after it; one started before is not, within the margin.
+func TestStartedAfter(t *testing.T) {
+	before := time.Now().Add(-time.Minute)
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	after, known := StartedAfter(cmd.Process.Pid, before)
+	if known != startKnown || (known && !after) {
+		t.Errorf("a child started now, against a minute ago: after %v known %v", after, known)
+	}
+	if after, known := StartedAfter(cmd.Process.Pid, time.Now()); after || known != startKnown {
+		t.Errorf("a child started just now, against now: after %v known %v", after, known)
+	}
+	if _, known := StartedAfter(0, before); known {
+		t.Error("pid 0: a start time is known")
+	}
+}

@@ -355,6 +355,17 @@ var (
 // leaderMargin allows for the clocks a leader's start time and a record's time are read from.
 const leaderMargin = time.Second
 
+// StartedAfter reports whether live process pid started after at (beyond leaderMargin), and whether its start time
+// could be read at all. A record a process wrote at at names a reused pid when the pid's process started after it.
+// Both times are wall-clock, so a machine asleep in between changes nothing.
+func StartedAfter(pid int, at time.Time) (after, known bool) {
+	start, ok := startOf(pid)
+	if !ok {
+		return false, false
+	}
+	return start.After(at.Add(leaderMargin)), true
+}
+
 // OwnsGroup reports whether process group pgid is still the group idem recorded at recorded, so that idem may signal
 // it. Never: a pgid of 1 or less (kill(-1) signals every process the user owns), this process's own group or pid, the
 // parent's group (the shell or git running idem), a record with no time, a group with no member (ESRCH), a group

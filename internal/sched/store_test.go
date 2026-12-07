@@ -513,33 +513,138 @@ func TestDeadWaiterTicketFreesTheLane(t *testing.T) {
 	h.Release()
 }
 
-// A ticket records when its waiter's queue limit ends. Past that and a minute, it holds no place: a waiter that
-// still waits then has a reused pid (design §4.8.1).
-func TestTicketPastItsQueueLimitIsStale(t *testing.T) {
+// writeTicket writes a ticket file as another process's waiter would: pid, and Since as its ticket time.
+func writeTicket(t *testing.T, s Store, seq int, repo string, pid int, since time.Time) string {
+	t.Helper()
+	if err := os.MkdirAll(s.ticketDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"Holder":{"PID":%d,"RunID":"%s","Repo":"%s","Since":"%s"}}`, pid, repo, repo, since.UTC().Format(time.RFC3339Nano))
+	path := fmt.Sprintf("%s/%010d-%s", s.ticketDir(), seq, repo)
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A ticket's process wrote it, so it started before the ticket's Since. A live pid whose process started after that
+// is a reused number: the ticket holds no place (design §4.8.1). Against the real kernel.
+func TestTicketOfAProcessStartedAfterItIsStale(t *testing.T) {
+	if _, known := lock.StartedAfter(os.Getpid(), time.Now()); !known {
+		t.Skip("process start times cannot be read here")
+	}
 	s := fastStore(t.TempDir())
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-	defer cancel()
-	if _, err := s.Ticket(ctx, lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "gamma"}); err != nil {
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	ts := s.tickets()
-	if len(ts) != 1 || ts[0].f.Until.Before(time.Now().Add(59*time.Minute)) {
-		t.Fatalf("the ticket does not record its queue limit: %+v", ts)
-	}
-	raw := fmt.Sprintf(`{"Holder":{"PID":%d,"RunID":"r0","Repo":"delta","Since":"%s"},"Until":"%s"}`, os.Getpid(),
-		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(-2*time.Minute).UTC().Format(time.RFC3339))
-	if err := os.WriteFile(s.ticketDir()+"/0000000000-aaaa", []byte(raw), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	reused := writeTicket(t, s, 1, "delta", cmd.Process.Pid, time.Now().Add(-time.Minute))
+	writeTicket(t, s, 2, "gamma", cmd.Process.Pid, time.Now().Add(2*time.Second))
 	if w := s.Waiting(); len(w) != 1 || w[0].Repo != "gamma" {
-		t.Errorf("a ticket past its queue limit listed: %+v", w)
+		t.Errorf("want only the ticket written after its process started: %+v", w)
 	}
 	if _, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2", Repo: "zeta"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(s.ticketDir() + "/0000000000-aaaa"); !os.IsNotExist(err) {
-		t.Errorf("a ticket past its queue limit was not reaped: %v", err)
+	if _, err := os.Stat(reused); !os.IsNotExist(err) {
+		t.Errorf("the reused pid's ticket was not reaped: %v", err)
 	}
+}
+
+// A live waiter keeps its ticket however much wall time passes while it waits (a Mac asleep: its queue deadline is
+// monotonic and has not passed). Only the 6-hour rule bounds a ticket by time.
+func TestLiveWaiterKeepsItsTicketAcrossAClockJump(t *testing.T) {
+	s := fastStore(t.TempDir())
+	queue, cancel := context.WithTimeout(context.Background(), 15*time.Minute) // the waiter's queue limit
+	defer cancel()
+	if _, err := s.TicketFor(queue, lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "gamma"}, InVM, Heavy, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	ts := s.tickets()
+	if len(ts) != 1 {
+		t.Fatalf("%d tickets", len(ts))
+	}
+	for _, jump := range []time.Duration{12 * time.Minute, 70 * time.Minute, 5 * time.Hour} {
+		if why := ts[0].stale(time.Now().Add(jump)); why != "" {
+			t.Errorf("after %s of wall time the live waiter's ticket is stale: %s", jump, why)
+		}
+	}
+}
+
+// A waiter never reaps its own ticket, even one that looks stale: its pass must not take its own place away.
+func TestWaiterNeverReapsItsOwnTicket(t *testing.T) {
+	if _, known := lock.StartedAfter(os.Getpid(), time.Now()); !known {
+		t.Skip("process start times cannot be read here")
+	}
+	s := fastStore(t.TempDir())
+	tk, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "gamma"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A live waiter behind it: a ticket taken again would go behind this one.
+	if _, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2", Repo: "delta"}); err != nil {
+		t.Fatal(err)
+	}
+	// Its Since before this process started reads as a reused pid to every other process.
+	path := writeTicket(t, s, tk.Seq, "gamma", os.Getpid(), time.Now().Add(-24*time.Hour+time.Minute))
+	if err := os.Rename(path, tk.path); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	place, seq := tk.path, tk.Seq
+	_, err = s.AdmitAs(ctxT(t, 300*time.Millisecond), tk, InVM, Pool{Mem: 1 << 30}, atMost(0), func(why string) {
+		if _, err := os.Stat(place); err != nil || tk.Seq != seq {
+			seen = append(seen, "gone") // reaped, or queued again at the back
+		}
+		seen = append(seen, why)
+	})
+	if err == nil || len(seen) == 0 || seen[0] == "gone" {
+		t.Errorf("err %v, notes %q: the waiter reaped its own ticket", err, seen)
+	}
+}
+
+// A waiter whose ticket was removed from outside while it waits takes a new place at the back of its lane: it never
+// starts without admission (design §4.8.3).
+func TestWaiterWhoseTicketVanishedQueuesAgain(t *testing.T) {
+	s := fastStore(t.TempDir())
+	held, err := s.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "delta"}, InVM, Light, 1<<30, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "gamma"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := make(chan struct{})
+	type result struct {
+		h   *Handle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var once sync.Once
+		h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{Mem: 1 << 30}, atMost(1), func(string) {
+			once.Do(func() { _ = os.Remove(tk.path); close(removed) })
+		})
+		done <- result{h, err}
+	}()
+	<-removed
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case r := <-done:
+		t.Fatalf("the waiter ended while the slot was held: lease %v err %v", r.h != nil, r.err)
+	default:
+	}
+	if w := s.Waiting(); len(w) != 1 || w[0].Repo != "gamma" {
+		t.Errorf("the waiter did not queue again: %+v", w)
+	}
+	held.Release()
+	r := <-done
+	if r.err != nil || r.h == nil {
+		t.Fatalf("not admitted once the slot was free: %v", r.err)
+	}
+	r.h.Release()
 }
 
 func TestAdmitAsRecordsThePlace(t *testing.T) {

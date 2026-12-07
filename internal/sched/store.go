@@ -106,7 +106,6 @@ type Ticket struct {
 	ask   Pool
 	why   string
 	kind  string
-	until time.Time // when the waiter's queue limit ends: its context's deadline, if any
 	// tried is when the waiter last tried to clear each lease (cleanup), by lease ID.
 	tried map[string]time.Time
 }
@@ -126,12 +125,10 @@ type ticketFile struct {
 	Ask    Pool   `json:",omitempty"`
 	Why    string `json:",omitempty"`
 	Kind   string `json:",omitempty"`
-	// Until is when the waiter's queue limit ends (zero: none known, as in a ticket from an older idem).
-	Until time.Time `json:",omitzero"`
 }
 
 func (t *Ticket) file() []byte {
-	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Why: t.why, Kind: t.kind, Until: t.until})
+	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Why: t.why, Kind: t.kind})
 	return raw
 }
 
@@ -141,14 +138,9 @@ func (s Store) Ticket(ctx context.Context, who lock.Holder) (*Ticket, error) {
 }
 
 // TicketFor takes the next place in lane's queue for a job at place whose memory ask is memAsk (design §4.8.3).
-// Its lease is written as 0.4 writes one (design §4.8.1). ctx's deadline, if any, is the waiter's queue limit: the
-// ticket records it, and holds no place a minute after it.
+// Its lease is written as 0.4 writes one (design §4.8.1).
 func (s Store) TicketFor(ctx context.Context, who lock.Holder, place Place, lane Lane, memAsk int64) (*Ticket, error) {
-	t := &Ticket{place: place, lane: lane.orLight(), ask: Pool{Mem: memAsk}}
-	if d, ok := ctx.Deadline(); ok {
-		t.until = d.UTC()
-	}
-	return s.newTicket(ctx, who, t)
+	return s.newTicket(ctx, who, &Ticket{place: place, lane: lane.orLight(), ask: Pool{Mem: memAsk}})
 }
 
 func (s Store) newTicket(ctx context.Context, who lock.Holder, t *Ticket) (*Ticket, error) {
@@ -160,7 +152,7 @@ func (s Store) newTicket(ctx context.Context, who lock.Holder, t *Ticket) (*Tick
 		return nil, err
 	}
 	defer rel()
-	s.reapTickets()
+	s.reapTickets("")
 	seq := 1
 	for _, e := range s.tickets() {
 		if e.seq >= seq {
@@ -225,22 +217,20 @@ func (s Store) tickets() []ticketEntry {
 	return out
 }
 
-// reapTickets removes the tickets of waiters that are gone. Called with the admit lock held.
-func (s Store) reapTickets() {
+// reapTickets removes the tickets of waiters that are gone, except the ticket named own (the caller's: a waiter never
+// takes its own place away). Called with the admit lock held.
+func (s Store) reapTickets(own string) {
 	for _, t := range s.tickets() {
-		if t.stale(time.Now()) != "" {
+		if t.id != own && t.stale(time.Now()) != "" {
 			_ = os.Remove(t.path)
 		}
 	}
 }
 
-// ticketGrace is how long past its waiter's queue limit a ticket still holds its place: the waiter removes it itself
-// when the limit ends.
-const ticketGrace = time.Minute
-
 // stale says why a ticket holds no place, or "" while its waiter waits. A ticket is judged by its waiter's pid alone:
 // a waiting job has no containers of its own, and its run's containers are covered by their leases (design §4.8.1).
-// A ticket past its waiter's queue limit is stale too: its pid was reused.
+// The waiter's process wrote the ticket, so it started before the ticket's Since: a live pid whose process started
+// after that is a reused number. Where start times cannot be read, the 6-hour rule bounds a reused pid's ticket.
 func (t ticketEntry) stale(now time.Time) string {
 	var h *lock.Holder
 	if t.ok {
@@ -249,8 +239,8 @@ func (t ticketEntry) stale(now time.Time) string {
 	if why := lock.StaleReason(h, now, func(h lock.Holder) bool { return pidAlive(h.PID) }, t.age); why != "" {
 		return why
 	}
-	if !t.f.Until.IsZero() && now.After(t.f.Until.Add(ticketGrace)) {
-		return fmt.Sprintf("pid %d has waited past its queue limit (its pid was probably reused)", t.who.PID)
+	if after, known := lock.StartedAfter(t.who.PID, t.who.Since); known && after {
+		return fmt.Sprintf("pid %d started after its ticket was written (its pid was reused)", t.who.PID)
 	}
 	return ""
 }
@@ -759,11 +749,13 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		return nil, waiting{}, err
 	}
 	defer rel()
-	s.reapTickets()
+	s.reapTickets(t.ID)
 	var ahead []ticketEntry // the tickets of t's lane ahead of it
 	var other *ticketEntry  // the other lane's head
 	mine := false
+	last := 0 // the highest seq in the queue
 	for _, e := range s.tickets() {
+		last = max(last, e.seq)
 		switch {
 		case e.id == t.ID:
 			mine = true
@@ -776,7 +768,13 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		}
 	}
 	if !mine {
-		return nil, waiting{}, fmt.Errorf("ticket %s is gone from the queue", t.ID)
+		// Something removed the ticket while its waiter waits (an older idem's reaper, a person). The waiter takes a
+		// new place at the back of its lane: a job never starts without admission.
+		t.Seq = last + 1
+		t.path = filepath.Join(s.ticketDir(), fmt.Sprintf("%010d-%s", t.Seq, t.ID))
+		if err := writeAtomic(t.path, t.file()); err != nil {
+			return nil, waiting{}, fmt.Errorf("ticket %s is gone from the queue and cannot be written again: %w", t.ID, err)
+		}
 	}
 	// note records why the job waits in its ticket, so `idem status` and `idem load` can say it; it rewrites the file
 	// only when the reason or its kind changes.

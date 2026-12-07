@@ -389,9 +389,12 @@ A **lease** records id, repo name, sha, job, pid, run label, lane (`heavy` or `l
 quota (heavy container jobs only), admitted-at, heartbeat-at and the job's measured cpu and mem. A ticket records its
 lane too. The holder rewrites heartbeat and measurements every 5 s. A lease is stale only when its pid is gone
 **and** no running container carries its run label (the §4.5 rule). A ticket is removed once its waiter's pid is
-gone: a waiting job has no containers of its own. A ticket also records when its waiter's queue limit ends, and holds
-no place a minute after that (its pid was reused); a ticket from an older idem has no such time and falls back to
-the 6-hour rule.
+gone: a waiting job has no containers of its own. A ticket whose pid lives but whose process started after the
+ticket was written (its `Since`) is a reused pid and is removed too; where process start times cannot be read, the
+6-hour rule bounds it. Both times are wall-clock, so a machine asleep while a job waits changes nothing (a wall-clock
+deadline would have reaped a live waiter after a sleep). A waiter never removes its own ticket; if something else
+does, the waiter takes a new place at the back of its lane, so no job starts without admission. Tickets written by
+0.3 carry the same fields and are read the same way.
 
 **Mixed versions during an upgrade.** A 0.4 lease leaves `Ask` and `Grant` zero and writes `Weight` as the quota
 for a heavy lease (10.2 cores on a 12-CPU VM at 85%; a native or `idem lock --heavy` lease writes the same cap,
@@ -1515,3 +1518,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | 0.4 build | Designed: report and load JSON keep their fields. Shipped: both are version 2 (fields removed and renamed, listed in 4.8.9); hung runs leave the work median; `out of push time` and `idem error` are their own not-tested reasons. Why: the 0.3 grant figures no longer exist, and a hung run did only part of its work | §4.8.9 |
 | 0.4 build | Designed: a job's lane is learned from its history. Shipped: the history is keyed by the repo's directory name, so a new worktree's first e2e is light until that directory has passed runs; declare `heavy: true`. Why: the metrics log names the repo by directory; revisited after the soak | §4.8.4, §4.8 upgrading |
 | 0.4 build | Designed: an upgrade needs no config change. Shipped: idem 0.3.2 rejects `heavy:` and `hang:` with "field … not found" and no upgrade message (0.4 reads `idem:` first, §5); with a `heavy-lane:` line in the user config 0.3.2 prints `ignoring the idem user config: … field heavy-lane not found` and runs on the defaults, so a machine set to `enforce` runs 0.3.2 in `observe`; and a job or post-deploy step silent for 3m on purpose needs `hang:` or a `wait`. Why: 0.3 reads both files strictly, and the hang rule is new | §4.8 upgrading |
+| 0.4 build | Designed: tickets of dead waiters are removed by the lease rule (pid gone and no container of its run). Shipped: by the waiter's pid alone, and a live pid whose process started after the ticket is a reused one; a waiter never removes its own ticket, and takes a new place if something else does. Why: a killed waiter's run kept its ticket at the head of its lane while the run's other container ran; a wall-clock limit on a ticket's age reaped live waiters after a sleep and let their job start without a lease | §4.8.1 |
