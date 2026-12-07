@@ -35,6 +35,7 @@ jobs:
 {{- end}}
 {{- if .E2E}}
     exclusive: e2e
+    heavy: true
     timeout: 8m
     artifacts: [test-results/, playwright-report/]
 {{- end}}

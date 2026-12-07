@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -136,5 +137,62 @@ func TestLockRejectsBadWeights(t *testing.T) {
 		if code := Execute(args, &out, &errOut); code != ExitUsage {
 			t.Errorf("%v: exit %d", args, code)
 		}
+	}
+}
+
+func TestLockCPUIsIgnoredWithANote(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"lock", "x", "--cpu", "4", "--", "true"}, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if n := strings.Count(errOut.String(), "--cpu is ignored since 0.4"); n != 1 {
+		t.Errorf("the note appeared %d times, want once: %q", n, errOut.String())
+	}
+}
+
+func TestLockOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		heavy      bool
+		timeout    string
+		wantHeavy  bool
+		wantTimout time.Duration
+		wantErr    string
+	}{
+		{"plain", false, "", false, 0, ""},
+		{"heavy default timeout", true, "", true, 5 * time.Minute, ""},
+		{"heavy with timeout", true, "90s", true, 90 * time.Second, ""},
+		{"heavy with day timeout", true, "1d", true, 24 * time.Hour, ""},
+		{"timeout needs heavy", false, "1m", false, 0, "--timeout is only for --heavy"},
+		{"bad timeout", true, "soon", false, 0, "--timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := newLockOptions(tc.heavy, tc.timeout)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Heavy != tc.wantHeavy || got.Timeout != tc.wantTimout {
+				t.Errorf("got %+v", got)
+			}
+		})
+	}
+}
+
+func TestLockTimeoutWithoutHeavyIsUsage(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"lock", "x", "--timeout", "1m", "--", "true"}, &out, &errOut); code != ExitUsage {
+		t.Errorf("exit %d, want %d", code, ExitUsage)
+	}
+	if code := Execute([]string{"lock", "x", "--heavy", "--", "true"}, &out, &errOut); code != 0 {
+		t.Errorf("--heavy alone: exit %d: %s", code, errOut.String())
 	}
 }

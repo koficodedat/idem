@@ -66,9 +66,38 @@ func NewRunID() string {
 	return hex.EncodeToString(b)
 }
 
+// DefaultLockTimeout is the timeout of `idem lock --heavy` when --timeout is not given (design §4.8.7).
+const DefaultLockTimeout = 5 * time.Minute
+
+// lockOptions are the lane flags of `idem lock`. Heavy is a plain boolean until the lane type exists.
+type lockOptions struct {
+	Heavy   bool
+	Timeout time.Duration // set only with Heavy
+}
+
+// newLockOptions checks --heavy and --timeout. timeout is the flag's text, "" when not given.
+func newLockOptions(heavy bool, timeout string) (lockOptions, error) {
+	if timeout != "" && !heavy {
+		return lockOptions{}, errors.New("--timeout is only for --heavy: add --heavy, or remove --timeout (a plain lock has no timeout)")
+	}
+	if !heavy {
+		return lockOptions{}, nil
+	}
+	o := lockOptions{Heavy: true, Timeout: DefaultLockTimeout}
+	if timeout != "" {
+		d, err := config.ParseDuration(timeout)
+		if err != nil {
+			return lockOptions{}, fmt.Errorf("--timeout %q is not a duration like 5m or 90s", timeout)
+		}
+		o.Timeout = d
+	}
+	return o, nil
+}
+
 func newLock() *cobra.Command {
 	var cpu float64
-	var mem string
+	var mem, timeout string
+	var heavy bool
 	c := &cobra.Command{
 		Use:   "lock <name> -- <command> [args...]",
 		Short: "Run a host command under an exclusive lock shared with idem jobs",
@@ -79,6 +108,12 @@ func newLock() *cobra.Command {
 			name := args[0]
 			if cmd.ArgsLenAtDash() != 1 {
 				return &ExitError{Code: ExitUsage, Err: errors.New("usage: idem lock <name> -- <command> [args...]")}
+			}
+			if _, err := newLockOptions(heavy, timeout); err != nil { // Task 5a reads the options; this checks them now
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			if cmd.Flags().Changed("cpu") {
+				fmt.Fprintln(cmd.ErrOrStderr(), "idem: --cpu is ignored since 0.4")
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -179,7 +214,9 @@ func newLock() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().Float64Var(&cpu, "cpu", 0, "cores the command is expected to use, for the machine scheduler (default: learned, else 1)")
+	c.Flags().Float64Var(&cpu, "cpu", 0, "ignored since 0.4 (accepted so existing scripts keep working)")
+	c.Flags().BoolVar(&heavy, "heavy", false, "take the heavy lane; the command then has a timeout (--timeout)")
+	c.Flags().StringVar(&timeout, "timeout", "", "with --heavy, stop the command after this long (default 5m)")
 	c.Flags().StringVar(&mem, "mem", "", "memory the command is expected to use, like 4g (default: learned, else 1g)")
 	return c
 }

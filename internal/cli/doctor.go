@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/userconfig"
 	"github.com/koficodedat/idem/internal/version"
@@ -98,6 +99,9 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		add(false, ".idem.yml at HEAD", fmt.Sprint(cerr), "run `idem init`, commit .idem.yml")
 	} else {
 		add(true, ".idem.yml at HEAD", "", "")
+		if note := weightCPUNote(cfg); note != "" {
+			add(true, note, "", "")
+		}
 		verr := a.CheckVersion(cfg)
 		add(verr == nil, "idem "+version.Version+" meets the repo's minimum "+cfg.Idem, fmt.Sprint(verr), "brew upgrade koficodedat/tap/idem")
 		if !cfg.Image.Pinned() {
@@ -145,6 +149,16 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		}
 	}
 	return out
+}
+
+// weightCPUNote is the doctor's note when a job still sets weight.cpu, which 0.4 reads and ignores.
+func weightCPUNote(cfg *config.Config) string {
+	for _, j := range cfg.Jobs {
+		if j.Weight != nil {
+			return "weight.cpu is ignored since idem 0.4; use heavy: true for a heavy job"
+		}
+	}
+	return ""
 }
 
 // writable reports whether files can be created in dir (made if missing).

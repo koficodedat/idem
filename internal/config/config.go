@@ -23,6 +23,12 @@ const (
 	DefaultAttestWindow = 24 * time.Hour
 	DefaultRetention    = 30 * 24 * time.Hour
 	DefaultShm          = "1g"
+	// DefaultHang is the hang window of a job that sets no `hang:` (design §4.8.6).
+	DefaultHang = 3 * time.Minute
+	// MinHang is the shortest `hang:` a config may set.
+	MinHang = 10 * time.Second
+	// HangOff is Job.Hang for `hang: off`.
+	HangOff time.Duration = -1
 )
 
 // Config is a parsed, validated .idem.yml.
@@ -75,6 +81,10 @@ type Job struct {
 	Timeout    time.Duration // 0: Limits.Job
 	Shm        string
 	Weight     *Weight // nil: the scheduler learns it from past runs (design §4.8.4)
+	// Heavy pins the job's lane (design §4.8.4): true is heavy, false is light, nil is learned from past runs.
+	Heavy *bool
+	// Hang is the hang window (design §4.8.6): 0 means DefaultHang, HangOff means no hang detection.
+	Hang time.Duration
 }
 
 // Weight is what a job asks of the machine: cores and bytes of memory (design §4.8.4).
@@ -160,6 +170,8 @@ type rawJob struct {
 	Timeout    string            `yaml:"timeout"`
 	Shm        string            `yaml:"shm"`
 	Weight     *rawWeight        `yaml:"weight"`
+	Heavy      *bool             `yaml:"heavy"`
+	Hang       string            `yaml:"hang"`
 }
 
 type rawStep struct {
@@ -257,7 +269,16 @@ func decodeJobs(node *yaml.Node, c *Config) error {
 		j := &Job{
 			Name: name, Needs: rj.Needs, Env: rj.Env, Network: rj.Network, Live: rj.Live, PostDeploy: rj.PostDeploy,
 			Cache: rj.Cache, Artifacts: rj.Artifacts, Outputs: rj.Outputs, Exclusive: rj.Exclusive,
-			Shm: rj.Shm,
+			Shm: rj.Shm, Heavy: rj.Heavy,
+		}
+		if rj.Hang == "off" {
+			j.Hang = HangOff
+		} else if rj.Hang != "" {
+			d, err := ParseDuration(rj.Hang)
+			if err != nil {
+				return fmt.Errorf("jobs.%s.hang: %w; use a duration like 3m, or off", name, err)
+			}
+			j.Hang = d
 		}
 		if j.Shm == "" {
 			j.Shm = DefaultShm
