@@ -5,12 +5,12 @@ test:
 
 # Integration tests that need a Docker-API runtime. Skipped tests are listed at the end with their reasons: a test
 # that skips (no Docker, a Docker VM too small) did not pass. IDEM_DOCKER_REQUIRE=1 makes any skip fail the target.
-# The whole log is printed when a test fails.
+# The whole log is printed when a test fails. TestReplayRealLog is left out: it runs only on a metrics file given to it.
 test-docker:
-	@log=$$(mktemp); go test -tags docker -v ./... >"$$log" 2>&1; status=$$?; \
+	@log=$$(mktemp); go test -tags docker -v -skip '^TestReplayRealLog$$' ./... >"$$log" 2>&1; status=$$?; \
 	if [ $$status -ne 0 ]; then cat "$$log"; else grep -E '^(ok|FAIL|\?) ' "$$log"; fi; \
 	if grep -qE '^ *--- SKIP' "$$log"; then \
-		echo; echo "SKIPPED (these did not pass):"; grep -A1 -E '^ *--- SKIP' "$$log" | grep -v '^--$$'; \
+		echo; echo "SKIPPED (these did not pass):"; grep -B1 -E '^ *--- SKIP' "$$log" | grep -v '^--$$'; \
 		if [ -n "$$IDEM_DOCKER_REQUIRE" ]; then echo "IDEM_DOCKER_REQUIRE is set: a skip fails"; status=1; fi; \
 	fi; \
 	rm -f "$$log"; exit $$status
