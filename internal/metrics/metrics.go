@@ -58,9 +58,28 @@ type Line struct {
 	// runs (design §4.8.10).
 	TimedOut bool `json:"timedOut,omitempty"`
 	// Stop says what stopped the job or the run before it could give a verdict: "timeout" (the job's own timeout),
-	// "run-deadline" (limits.run) or, on a run line only, "interrupt" (a signal). Such a job or run is not tested
-	// (design §7.1). Empty for a job that ended by itself, and on lines older than this field.
+	// "run-deadline" (limits.run), "interrupt" (a signal) or "no-progress" (a hang with the network on, design
+	// §4.8.6). Such a job or run is not tested (design §7.1). Empty for a job that ended by itself, and on lines older
+	// than this field.
 	Stop string `json:"stop,omitempty"`
+
+	// The facts a job's verdict is judged from (0.4, design §4.8.9), so the line can be judged again (the replay
+	// test). Exit is the step's own exit code when its container started and exited by itself; nil otherwise, and on
+	// older lines. Net: the job can reach the network. Hung: the hang rule fired (design §4.8.6). OOM: a container
+	// was killed for memory; Attempt is 1 on the retry after a memory kill. IdemErr: idem or Docker failed, not the
+	// command. CouldNotStart: Docker could not start a container (before 0.4 such a job was only marked notStarted).
+	Exit          *int `json:"exit,omitempty"`
+	Net           bool `json:"net,omitempty"`
+	Hung          bool `json:"hung,omitempty"`
+	OOM           bool `json:"oom,omitempty"`
+	Attempt       int  `json:"attempt,omitempty"`
+	IdemErr       bool `json:"idemErr,omitempty"`
+	CouldNotStart bool `json:"couldNotStart,omitempty"`
+	// Lane is "heavy" or "light" (design §4.8.4). IdemCPUs is the IDEM_CPUS the job got or, in observe, would have
+	// got. WaitedFor is the last thing it waited for, or in observe would have: "mem", "heavy" or "lock".
+	Lane      string `json:"lane,omitempty"`
+	IdemCPUs  int    `json:"idemCpus,omitempty"`
+	WaitedFor string `json:"waitedFor,omitempty"`
 
 	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline | machine-busy | not-tested
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)

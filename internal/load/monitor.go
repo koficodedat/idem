@@ -537,6 +537,20 @@ func (s *Slot) Done(e JobEnd) {
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }
 
+// FactsFromLine reads the facts a 0.4 job line records, so its verdict can be judged again (design §4.8.9, the
+// replay test). It is a straight read: Started is the line's not-started mark turned around, StartFailed its
+// could-not-start mark, and every other fact its own field. A line older than 0.4 records no exit, no hang and no
+// could-not-start mark; this does not guess them.
+func FactsFromLine(l metrics.Line) sched.JobFacts {
+	f := sched.JobFacts{Mode: l.Mode, Started: !l.NotStarted, StartFailed: l.CouldNotStart, Stop: l.Stop, Hung: l.Hung,
+		Net: l.Net, OOM: l.OOM, IdemError: l.IdemErr, Cancelled: l.Cancelled}
+	if l.Exit != nil {
+		code := *l.Exit
+		f.Exit = &code
+	}
+	return f
+}
+
 // HostBusy reports whether the host was over the ceiling at any sample during this run.
 func (m *Monitor) HostBusy() bool {
 	if m == nil {

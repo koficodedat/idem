@@ -208,3 +208,37 @@ func TestStopAndWorkRoundTripAndOldLinesRead(t *testing.T) {
 		t.Errorf("empty new fields must be omitted: %s", b)
 	}
 }
+
+// 0.4 adds the facts a verdict is judged from (design §4.8.9) and the lane figures. Each has its short name, is
+// omitted when empty, and an exit of 0 is kept: it is the fact that the step passed.
+func TestVerdictFactsRoundTrip(t *testing.T) {
+	zero, one := 0, 1
+	l := Line{Kind: KindJob, Repo: "alpha", Run: "r1", Job: "e2e", Mode: "enforce", Outcome: "gate", At: t0,
+		Exit: &one, Net: true, Hung: true, Lane: "heavy", IdemCPUs: 10, WaitedFor: "heavy", OOM: true, Attempt: 1,
+		IdemErr: true, CouldNotStart: true, Stop: "no-progress"}
+	b, err := json.Marshal(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"exit":1`, `"net":true`, `"hung":true`, `"lane":"heavy"`, `"idemCpus":10`, `"waitedFor":"heavy"`,
+		`"oom":true`, `"attempt":1`, `"idemErr":true`, `"couldNotStart":true`, `"stop":"no-progress"`} {
+		if !strings.Contains(string(b), k) {
+			t.Errorf("%s missing from %s", k, b)
+		}
+	}
+	var back Line
+	if err := json.Unmarshal(b, &back); err != nil || back.Exit == nil || *back.Exit != 1 || !back.Net || !back.Hung || back.Lane != "heavy" ||
+		back.IdemCPUs != 10 || back.WaitedFor != "heavy" || !back.OOM || back.Attempt != 1 || !back.IdemErr || !back.CouldNotStart {
+		t.Errorf("%v %+v", err, back)
+	}
+	empty, _ := json.Marshal(Line{Kind: KindJob})
+	for _, k := range []string{`"exit"`, `"net"`, `"hung"`, `"lane"`, `"idemCpus"`, `"waitedFor"`, `"oom"`, `"attempt"`, `"idemErr"`, `"couldNotStart"`} {
+		if strings.Contains(string(empty), k) {
+			t.Errorf("empty %s must be omitted: %s", k, empty)
+		}
+	}
+	passed, _ := json.Marshal(Line{Kind: KindJob, Exit: &zero})
+	if !strings.Contains(string(passed), `"exit":0`) {
+		t.Errorf("exit 0 must be kept: %s", passed)
+	}
+}
