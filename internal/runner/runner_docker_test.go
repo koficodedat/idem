@@ -427,7 +427,8 @@ func TestHeavyContainerRunsUnderItsQuota(t *testing.T) {
 	other := sched.Pool{CPU: 1.5}
 	quota := sched.HeavyQuota(float64(n), 85)
 	cpus := sched.IdemCPUs(otherLoadSample(n, other), nil, 85)
-	o, out := setup(t, "  unit:\n    heavy: true\n    weight: {mem: 512m}\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n")
+	o, out := setup(t, "  unit:\n    heavy: true\n    weight: {mem: 512m}\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n"+
+		"  lite:\n    weight: {mem: 128m}\n    steps: [{run: 'true'}]\n")
 	mon, dir := otherLoadMon(t, n, other, 20*time.Second)
 	o.Monitor, o.Keep = mon, true
 	t.Cleanup(func() { removeKept(t, o.RunID) })
@@ -436,21 +437,17 @@ func TestHeavyContainerRunsUnderItsQuota(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("%v %+v\n%s", err, res, out)
 	}
-	ids, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "label="+docker.LabelRun+"="+o.RunID).Output()
-	if err != nil {
-		t.Fatalf("docker ps: %v", err)
+	// A light job's container has no CPU quota and Docker's default weight.
+	if names := containersOf(t, o.RunID, "idem-"+o.RunID+"-lite-"); len(names) != 1 {
+		t.Fatalf("the light job's containers: %v", names)
+	} else if nano, shares, _ := inspectLimits(t, names[0]); nano != 0 || shares != 0 {
+		t.Errorf("light job: NanoCpus %v CpuShares %d, want 0 0", nano, shares)
 	}
-	if len(strings.Fields(string(ids))) == 0 {
-		t.Fatalf("no kept container for run %s", o.RunID)
+	names := containersOf(t, o.RunID, "idem-"+o.RunID+"-unit-")
+	if len(names) != 1 {
+		t.Fatalf("the heavy job's containers: %v", names)
 	}
-	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.CpuShares}} {{.HostConfig.Memory}}", strings.Fields(string(ids))[0]).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := strings.Fields(string(insp))
-	nano, _ := strconv.ParseFloat(f[0], 64)
-	shares, _ := strconv.Atoi(f[1])
-	mem, _ := strconv.ParseInt(f[2], 10, 64)
+	nano, shares, mem := inspectLimits(t, names[0])
 	if math.Abs(nano-quota*1e9) > 1e7 {
 		t.Errorf("NanoCpus = %v, want %v (quota %.2f)", nano, quota*1e9, quota)
 	}
