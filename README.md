@@ -49,7 +49,7 @@ the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default 
 what `enforce` would have done and never delays a run or limits its CPU or memory. Its verdict rules are
 `enforce`'s, so in `observe` too a job a clock stops is not tested, and a hung job is stopped (below).
 
-`scheduler: enforce` shares the machine like this from idem 0.4 (in development; 0.3.x also waits for CPU room and
+`scheduler: enforce` shares the machine like this from idem 0.4 (0.3.x also waits for CPU room and
 may start a job with fewer cores than it asked for). The hang rule below is new in 0.4 too.
 
 - **Heavy jobs run one at a time.** A job is heavy when `.idem.yml` says `heavy: true`. With `heavy` unset, it is
