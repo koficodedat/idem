@@ -43,8 +43,8 @@ type Repo struct {
 	// JobsCancelled counts job lines a queue limit after a failure stopped while they worked.
 	JobsCancelled int `json:"jobsCancelled,omitempty"`
 	// NotTested counts the runs that gave no verdict (design §7.1), and NotTestedBy splits them by why: "too slow" (a
-	// job's timeout or limits.run stopped it), "interrupted" (a signal), "no progress" (a hang) or "could not start"
-	// (idem or Docker could not start the container).
+	// job's timeout stopped it), "out of push time" (limits.run), "interrupted" (a signal), "no progress" (a hang),
+	// "idem error" (idem itself failed while the step ran) or "could not start" (Docker could not start the container).
 	NotTested   int            `json:"notTested,omitempty"`
 	NotTestedBy map[string]int `json:"notTestedBy,omitempty"`
 	Jobs        []Job          `json:"jobs"`
@@ -54,19 +54,30 @@ type Repo struct {
 const (
 	whyTooSlow     = "too slow"
 	whyInterrupted = "interrupted"
+	whyOutOfTime   = "out of push time"
 	whyNoProgress  = "no progress"
+	whyIdemError   = "idem error"
 	whyNoStart     = "could not start"
 )
 
-// notTestedWhy reads a not-tested line's stop. A stop it does not know, or none, is a container that could not start.
-func notTestedWhy(stop string) string {
-	switch stop {
-	case "timeout", "run-deadline":
+// notTestedWhy reads a not-tested line's reason: a hang first (a hang with the network on has no stop on 0.4.0
+// lines), then its stop, then idem's own failure, else a container that could not start.
+func notTestedWhy(l metrics.Line) string {
+	if l.Hung {
+		return whyNoProgress
+	}
+	switch l.Stop {
+	case "timeout":
 		return whyTooSlow
+	case "run-deadline":
+		return whyOutOfTime
 	case "interrupt":
 		return whyInterrupted
 	case "no-progress":
 		return whyNoProgress
+	}
+	if l.IdemErr {
+		return whyIdemError
 	}
 	return whyNoStart
 }
@@ -78,7 +89,7 @@ type Job struct {
 	DurationP50S float64 `json:"durationP50S"`
 	DurationP90S float64 `json:"durationP90S"`
 	// WorkP50 is the median CPU work of the job's runs in core-seconds (design §4.8.9), from runs that ended by
-	// themselves: a run a clock stopped did only part of its work. 0 when no run has CPU samples.
+	// themselves: a run a clock, a signal or a hang stopped did only part of its work. 0 when no run has CPU samples.
 	WorkP50          float64 `json:"workCpuP50,omitempty"`
 	QueueP50S        float64 `json:"queueP50S"`
 	QueueP90S        float64 `json:"queueP90S"`
@@ -154,7 +165,7 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 					if rp.NotTestedBy == nil {
 						rp.NotTestedBy = map[string]int{}
 					}
-					rp.NotTestedBy[notTestedWhy(l.Stop)]++
+					rp.NotTestedBy[notTestedWhy(l)]++
 					if l.Stop == "run-deadline" {
 						dead++ // since 0.3.2 limits.run cutting a run short is not tested, no longer cancelled-deadline
 					}
@@ -232,8 +243,8 @@ func aggregate(name string, ls []metrics.Line) Job {
 		j.Runs++
 		dur = append(dur, float64(l.DurMs)/1000)
 		// A job a clock or a signal stopped did not finish its work: a line since 0.3.2 has a stop, an older one only
-		// timedOut.
-		if w := l.Work(); w > 0 && l.Stop == "" && !l.TimedOut {
+		// timedOut. A hang with the network off is a failure with no stop, but hung.
+		if w := l.Work(); w > 0 && l.Stop == "" && !l.TimedOut && !l.Hung {
 			work = append(work, w)
 		}
 		if l.Hung {
@@ -244,7 +255,7 @@ func aggregate(name string, ls []metrics.Line) Job {
 			if j.NotTestedBy == nil {
 				j.NotTestedBy = map[string]int{}
 			}
-			j.NotTestedBy[notTestedWhy(l.Stop)]++
+			j.NotTestedBy[notTestedWhy(l)]++
 		}
 		if l.PeakCPU > 0 || l.PeakMem > 0 {
 			cpu = append(cpu, l.PeakCPU)
@@ -415,7 +426,7 @@ func notTestedText(by map[string]int) string {
 		}
 	}
 	var parts []string
-	for _, why := range []string{whyTooSlow, whyInterrupted, whyNoProgress, whyNoStart} {
+	for _, why := range []string{whyTooSlow, whyOutOfTime, whyInterrupted, whyNoProgress, whyIdemError, whyNoStart} {
 		if n := by[why]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", n, why))
 		}

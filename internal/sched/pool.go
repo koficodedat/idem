@@ -11,8 +11,6 @@ type Pool struct {
 	Mem int64
 }
 
-func (p Pool) add(q Pool) Pool { return Pool{CPU: p.CPU + q.CPU, Mem: p.Mem + q.Mem} }
-
 // sub is p − q, never below zero in either dimension.
 func (p Pool) sub(q Pool) Pool {
 	r := Pool{CPU: p.CPU - q.CPU, Mem: p.Mem - q.Mem}

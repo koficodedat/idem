@@ -165,6 +165,15 @@ func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
 	if n := got[1]; n.GrantCPU != 4.2 || n.FloorCPU != 2.25 || n.VMCapMem != 17<<30 || !n.OtherBelowFloor {
 		t.Errorf("new line: %+v", n)
 	}
+	// A raw 0.3.1 observe line, with the fields 0.4 no longer writes.
+	raw := `{"v":1,"at":"2026-12-03T13:00:00Z","kind":"job","repo":"gamma","run":"r2","job":"e2e","mode":"observe","outcome":"pass","queueMs":0,"durMs":5,"weightCpu":9,"weightMem":4294967296,"wouldGrantCpu":4.2,"floorCpu":2.25,"cpuOver":0.4,"cpuP90":4.1}` + "\n"
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "2026-12.jsonl"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := Read(dir2, t0.Add(-24*time.Hour)); err != nil || len(ls) != 1 || ls[0].Run != "r2" || ls[0].FloorCPU != 2.25 || ls[0].CPUOverShare != 0.4 || ls[0].CPUP90 != 4.1 || ls[0].WeightCPU != 9 {
+		t.Errorf("0.3.1 observe line: %+v %v", ls, err)
+	}
 	b, _ := json.Marshal(Line{Kind: KindJob})
 	if strings.Contains(string(b), "grantCpu") || strings.Contains(string(b), "otherBelowFloor") || strings.Contains(string(b), "jobsNotStarted") {
 		t.Errorf("empty new fields must be omitted: %s", b)

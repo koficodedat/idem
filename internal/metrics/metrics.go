@@ -113,7 +113,8 @@ type Line struct {
 	VMCapCPU   float64 `json:"vmCapCpu,omitempty"`
 	HostCapMem int64   `json:"hostCapMem,omitempty"`
 	VMCapMem   int64   `json:"vmCapMem,omitempty"`
-	// OtherBelowFloor says other load alone left less than the floor (or the memory ask) under the ceiling.
+	// OtherBelowFloor says other load alone left less than the job needs under the ceiling: on a 0.3 line its CPU
+	// floor or its memory ask, on a 0.4 line its memory ask. The key keeps its 0.3 name.
 	OtherBelowFloor bool `json:"otherBelowFloor,omitempty"`
 
 	// The machine when the job was admitted (or started, in observe): fractions of capacity, 0..1.

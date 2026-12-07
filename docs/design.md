@@ -739,7 +739,8 @@ and the report shows them nowhere. A line without `workCpu` uses its mean times 
 reads as a container line.
 
 `idem report [--since 7d] [--json]` prints per repo the runs that were not tested and why ("2 not tested: too slow";
-also "out of push time", "no progress", "interrupted" and "could not start"), and per job (a job's runs leave out
+also "out of push time", "no progress", "interrupted", "idem error" (idem itself failed while the step ran; shown as
+not tested in every mode) and "could not start"), and per job (a job's runs leave out
 its machine-busy, not-started and cancelled lines, which still count for its queue wait): its lane and whether it
 was declared or learned, p50 and p90 duration, the median CPU work of a finished run in core-seconds (runs a clock,
 a signal or a hang stopped did only part of theirs and are left out, as are older lines marked `timedOut`), queue

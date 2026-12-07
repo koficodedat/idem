@@ -276,14 +276,14 @@ func TestNotTestedRunsAreCountedWithTheirStop(t *testing.T) {
 	}
 	ls := []metrics.Line{run("timeout"), run("run-deadline"), job("gamma", "e2e", 10, nil)}
 	r := Build(ls, t0.Add(-time.Hour), t0)
-	if rp := r.Repos[0]; rp.NotTested != 2 || rp.NotTestedBy[whyTooSlow] != 2 {
+	if rp := r.Repos[0]; rp.NotTested != 2 || rp.NotTestedBy[whyTooSlow] != 1 || rp.NotTestedBy[whyOutOfTime] != 1 {
 		t.Errorf("%+v", rp)
 	}
-	if txt := r.Text(); !strings.Contains(txt, "· 2 not tested: too slow\n") {
+	if txt := r.Text(); !strings.Contains(txt, "· 2 not tested: 1 too slow, 1 out of push time\n") {
 		t.Errorf("text:\n%s", txt)
 	}
 	ls = append(ls, run("interrupt"), run(""))
-	if txt := Build(ls, t0.Add(-time.Hour), t0).Text(); !strings.Contains(txt, "· 4 not tested: 2 too slow, 1 interrupted, 1 could not start\n") {
+	if txt := Build(ls, t0.Add(-time.Hour), t0).Text(); !strings.Contains(txt, "· 4 not tested: 1 too slow, 1 out of push time, 1 interrupted, 1 could not start\n") {
 		t.Errorf("text:\n%s", txt)
 	}
 	b, _ := json.Marshal(Build([]metrics.Line{job("gamma", "e2e", 10, nil)}, t0.Add(-time.Hour), t0))
@@ -317,7 +317,7 @@ func TestReplayOfAMixedMetricsLog(t *testing.T) {
 	if rp.RunCount != 5 || rp.CancelledDeadlineRate < 0.399 || rp.CancelledDeadlineRate > 0.401 {
 		t.Errorf("runs %d, deadline rate %v: want 5, 0.4", rp.RunCount, rp.CancelledDeadlineRate)
 	}
-	if rp.NotTested != 3 || rp.NotTestedBy[whyTooSlow] != 2 || rp.NotTestedBy[whyInterrupted] != 1 {
+	if rp.NotTested != 3 || rp.NotTestedBy[whyTooSlow] != 1 || rp.NotTestedBy[whyOutOfTime] != 1 || rp.NotTestedBy[whyInterrupted] != 1 {
 		t.Errorf("not tested %d %v", rp.NotTested, rp.NotTestedBy)
 	}
 	if w := rp.Jobs[0].WorkP50; w != 1100 {
@@ -453,4 +453,59 @@ func TestNoProgressRunIsCountedApart(t *testing.T) {
 	if rp.NotTestedBy[whyNoProgress] != 1 || rp.NotTestedBy[whyNoStart] != 1 {
 		t.Errorf("%v", rp.NotTestedBy)
 	}
+}
+
+// A run a hang stopped did only part of its work, even when the hang with the network off ended as a failure with no
+// stop: it is left out of the median (design §4.8.9).
+func TestHungRunsAreLeftOutOfTheWork(t *testing.T) {
+	ls := []metrics.Line{
+		job("gamma", "e2e", 400, func(l *metrics.Line) { l.WorkCPU = 1100 }),
+		job("gamma", "e2e", 420, func(l *metrics.Line) { l.WorkCPU = 1200 }),
+		job("gamma", "e2e", 100, func(l *metrics.Line) { l.WorkCPU, l.Hung, l.Outcome = 100, true, sched.OutcomeGate }),
+		job("gamma", "e2e", 200, func(l *metrics.Line) { l.WorkCPU, l.Hung, l.Outcome = 200, true, sched.OutcomeGate }),
+	}
+	if w := e2eOf(t, ls).WorkP50; w != 1100 {
+		t.Errorf("work per run %v, want 1100: the hung runs are left out", w)
+	}
+}
+
+// A not-tested line's reason is read from the whole line: a hang first, then its stop, then idem's own failure, else
+// a container that could not start.
+func TestNotTestedReasonReadsTheWholeLine(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		l    metrics.Line
+		want string
+	}{
+		{"hung, network on, no stop", metrics.Line{Hung: true}, whyNoProgress},
+		{"hung with a stop", metrics.Line{Hung: true, Stop: "no-progress"}, whyNoProgress},
+		{"timeout", metrics.Line{Stop: "timeout"}, whyTooSlow},
+		{"run deadline", metrics.Line{Stop: "run-deadline"}, whyOutOfTime},
+		{"interrupt", metrics.Line{Stop: "interrupt"}, whyInterrupted},
+		{"idem failed", metrics.Line{IdemErr: true}, whyIdemError},
+		{"nothing else", metrics.Line{}, whyNoStart},
+	} {
+		if got := notTestedWhy(tc.l); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	ls := []metrics.Line{
+		job("gamma", "audit", 190, func(l *metrics.Line) { l.Hung, l.Net, l.Outcome = true, true, sched.OutcomeNotTested }),
+		job("gamma", "audit", 5, func(l *metrics.Line) { l.IdemErr, l.Outcome = true, sched.OutcomeNotTested }),
+	}
+	by := e2eOfJob(t, ls, "audit").NotTestedBy
+	if by[whyNoProgress] != 1 || by[whyIdemError] != 1 {
+		t.Errorf("%v", by)
+	}
+}
+
+func e2eOfJob(t *testing.T, ls []metrics.Line, name string) Job {
+	t.Helper()
+	for _, j := range Build(ls, t0.Add(-time.Hour), t0).Repos[0].Jobs {
+		if j.Name == name {
+			return j
+		}
+	}
+	t.Fatal("no job ", name)
+	return Job{}
 }
