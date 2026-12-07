@@ -97,9 +97,11 @@ func (a *App) QueuedRuns() []load.WaiterView {
 	st := sched.Store{Dir: filepath.Join(a.StateDir, "sched"), Alive: holderAlive(a.Docker)}
 	name := filepath.Base(a.Repo.Dir)
 	var out []load.WaiterView
-	for i, w := range st.Waiting() {
+	all := st.Waiting()
+	lanePos := load.LanePositions(all)
+	for i, w := range all {
 		if w.Repo == name {
-			out = append(out, load.WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, AskCPU: w.AskCPU, FloorCPU: w.Floor, Why: w.Why})
+			out = append(out, load.WaiterView{Position: i + 1, Lane: string(w.Lane), LanePosition: lanePos[i], Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, AskCPU: w.AskCPU, FloorCPU: w.Floor, Why: w.Why})
 		}
 	}
 	return out

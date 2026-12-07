@@ -196,20 +196,25 @@ type statusReport struct {
 }
 
 // queuedLine is the status line of a queued job: which job and commit, then why it waits. Two commits can wait for
-// the same reason. The position is given unless the reason already says it ("queued behind ..., position 2").
+// the same reason. The position is given unless the reason already says it ("queued behind ..., position 2"). A
+// heavy job's position is its place in the heavy lane, not in the whole queue.
 func queuedLine(q load.WaiterView) string {
 	who := q.Repo
 	if q.Job != "" {
 		who += " " + q.Job
 	}
 	who += " @ " + short7(q.Sha)
+	pos := fmt.Sprintf("position %d", q.Position)
+	if q.Lane == string(sched.Heavy) && q.LanePosition > 0 {
+		pos = fmt.Sprintf("heavy lane position %d", q.LanePosition)
+	}
 	switch {
 	case q.Why == "":
-		return fmt.Sprintf("queued: %s is waiting for the machine, position %d (idem load shows who has it)", who, q.Position)
-	case strings.HasPrefix(q.Why, sched.QueuedPrefix):
+		return fmt.Sprintf("queued: %s is waiting for the machine, %s (idem load shows who has it)", who, pos)
+	case strings.Contains(q.Why, ", position "):
 		return fmt.Sprintf("queued: %s: %s (idem load shows who has it)", who, q.Why)
 	default:
-		return fmt.Sprintf("queued: %s, position %d: %s (idem load shows who has it)", who, q.Position, q.Why)
+		return fmt.Sprintf("queued: %s, %s: %s (idem load shows who has it)", who, pos, q.Why)
 	}
 }
 

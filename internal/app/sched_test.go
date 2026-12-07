@@ -60,6 +60,25 @@ func TestMonitorTakesTheLaneWidthAndReapsByRun(t *testing.T) {
 	}
 }
 
+// A heavy waiter's view says its lane and its place in that lane, not only in the whole queue.
+func TestQueuedRunsCarriesTheLaneAndThePositionInIt(t *testing.T) {
+	state := t.TempDir()
+	a := &App{Repo: &git.Repo{Dir: "/work/gamma"}, StateDir: state, Docker: &docker.CLI{Bin: "/nonexistent/docker"}}
+	st := sched.Store{Dir: filepath.Join(state, "sched")}
+	for i, c := range []struct {
+		repo string
+		lane sched.Lane
+	}{{"delta", sched.Light}, {"beta", sched.Heavy}, {"gamma", sched.Heavy}, {"gamma", sched.Light}} {
+		if _, err := st.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: string(rune('a' + i)), Repo: c.repo, Sha: "abcdef0123"}, sched.InVM, c.lane, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := a.QueuedRuns()
+	if len(q) != 2 || q[0].Lane != "heavy" || q[0].Position != 3 || q[0].LanePosition != 2 || q[1].Lane != "light" || q[1].Position != 4 || q[1].LanePosition != 2 {
+		t.Errorf("%+v", q)
+	}
+}
+
 func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
 	state := t.TempDir()
 	a := &App{Repo: &git.Repo{Dir: "/work/gamma"}, StateDir: state, Docker: &docker.CLI{Bin: "/nonexistent/docker"}}
