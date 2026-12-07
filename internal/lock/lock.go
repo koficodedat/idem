@@ -60,7 +60,13 @@ func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) s
 	if !alive(*h) {
 		return fmt.Sprintf("pid %d has exited and none of its containers is running", h.PID)
 	}
-	if h.Since.IsZero() || now.Sub(h.Since) > PIDReuse {
+	// A holder's age counts from when its command started (PGIDAt, `idem lock`), when known: Since is stamped when the
+	// lock is taken, before any wait for the machine, and the command's timeout counts from its start.
+	at := h.Since
+	if !h.PGIDAt.IsZero() {
+		at = h.PGIDAt
+	}
+	if at.IsZero() || now.Sub(at) > PIDReuse {
 		return fmt.Sprintf("pid %d has held it for over 6 hours (its pid was probably reused)", h.PID)
 	}
 	return ""

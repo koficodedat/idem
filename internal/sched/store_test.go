@@ -1417,8 +1417,8 @@ func TestOldHeavyLockLeaseWithALivePidIsDroppedNotStopped(t *testing.T) {
 	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
 	s.Alive = lockAlive
 	group, _ := sleepGroup(t)
-	writeGoneLease(t, s, "old", Heavy, lock.Holder{PID: os.Getpid(), PGID: group, PGIDAt: time.Now(), RunID: "r-old", Repo: "gamma", Job: "soak",
-		Since: time.Now().Add(-7 * time.Hour)})
+	old := time.Now().Add(-7 * time.Hour)
+	writeGoneLease(t, s, "old", Heavy, lock.Holder{PID: os.Getpid(), PGID: group, PGIDAt: old, RunID: "r-old", Repo: "gamma", Job: "soak", Since: old})
 	heavyWaiter(t, s)
 	if !groupAlive(group) {
 		t.Error("the group of a holder whose pid lives was stopped")

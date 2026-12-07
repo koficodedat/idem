@@ -164,6 +164,30 @@ func TestReusedGroupWithoutItsLeaderIsNotOwned(t *testing.T) {
 	}
 }
 
+// Re-review Important 2: a holder's age counts from when its command's group was recorded, not from when it took
+// the lock: `idem lock --heavy --timeout 5h59m` that waited 14 minutes for the lane is not over 6 hours old while its
+// command runs.
+func TestHolderAgesFromItsCommandsStart(t *testing.T) {
+	now := time.Now()
+	live := &Holder{PID: os.Getpid(), PGID: 4242, PGIDAt: now.Add(-5 * time.Hour), Heavy: true, Since: now.Add(-6*time.Hour - 10*time.Minute)}
+	if why := StaleReason(live, now, pidAlive, 0); why != "" {
+		t.Errorf("a live holder 5 h into its command is stale: %s", why)
+	}
+	dir := t.TempDir()
+	writeHolder(t, dir, *live)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if release, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, pidAlive, nil); err == nil {
+		release()
+		t.Fatal("took the lock of a live holder 5 h into its command")
+	}
+	old := *live
+	old.PGIDAt = now.Add(-6*time.Hour - time.Minute)
+	if why := StaleReason(&old, now, pidAlive, 0); why == "" {
+		t.Error("a holder 6 h into its command is not stale")
+	}
+}
+
 // ownGroupsEnv makes the test binary report OwnsGroup on its own group and its parent's group, then exit: the
 // child is started in a group that is neither its parent's nor led by itself, so each guard is seen alone.
 const ownGroupsEnv = "IDEM_LOCK_OWN_GROUPS"
@@ -319,7 +343,7 @@ func TestOldHeavyHolderWithALivePidIsDroppedNotStopped(t *testing.T) {
 	dir := t.TempDir()
 	pg := sleepGroup(t)
 	old := time.Now().Add(-7 * time.Hour)
-	writeHolder(t, dir, Holder{PID: os.Getpid(), PGID: pg, PGIDAt: time.Now(), RunID: "old", Heavy: true, Since: old})
+	writeHolder(t, dir, Holder{PID: os.Getpid(), PGID: pg, PGIDAt: old, RunID: "old", Heavy: true, Since: old})
 	acquireWithin(t, dir, pidAlive)
 	if !groupLives(pg) {
 		t.Error("stopped the group of a holder whose pid lives")
