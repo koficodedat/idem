@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"testing"
 	"time"
 
@@ -122,11 +123,14 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 	cases := []struct {
 		name    string
 		enforce bool
+		noRoom  bool // enforce, and the machine never has room: the queue limit refuses the job
 		jobs    string
+		session bool // run every job of jobs in a session, not job a alone
 		ex      executor
 		cause   error // ends the run while the step works; nil: it goes on
 		ended   bool  // the run had ended before the job could start
 		want    sched.Verdict
+		wantRun string // the run line's outcome, when set
 	}{
 		{name: "pass", ex: &seqExec{codes: []int{0}, errs: []error{nil}}, want: sched.VerdictPass},
 		{name: "exit 1", ex: &seqExec{codes: []int{1}, errs: []error{nil}}, want: sched.VerdictFailure},
@@ -144,11 +148,28 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 		{name: "never started", enforce: true, ex: trapExec{}, ended: true, want: sched.VerdictNotTested},
 		{name: "memory kill in observe", ex: &fakeExec{ooms: 1}, want: sched.VerdictResource},
 		{name: "memory kill, the retry passes", enforce: true, ex: &fakeExec{ooms: 1}, want: sched.VerdictPass},
+		{name: "memory kill, the retry could not start", enforce: true,
+			ex:   &seqExec{codes: []int{137, 125}, errs: []error{&oomError{limit: 1 << 30}, &docker.StartError{Code: 125, Msg: "boom"}}},
+			want: sched.VerdictNotTested},
+		{name: "refused for room", enforce: true, noRoom: true, ex: trapExec{}, want: sched.VerdictNotTested},
+		{name: "a memory kill beside a failure", session: true, jobs: "{a: {steps: [{run: x}]}, b: {steps: [{run: x}]}}",
+			ex:   byJobExec{"a": {code: 137, stepErr: &oomError{limit: 1 << 30}}, "b": {code: 1}},
+			want: sched.VerdictResource, wantRun: sched.OutcomeResource},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			mon := observeMon(t)
-			if c.enforce {
+			switch {
+			case c.noRoom:
+				one := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
+				mon, _ = enforceMon(t, one, 100*time.Millisecond)
+				// Another process's job holds the only slot for the whole case.
+				h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer h.Release()
+			case c.enforce:
 				mon, _ = enforceMon(t, take, 5*time.Second)
 			}
 			jobs := c.jobs
@@ -160,20 +181,33 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 				ctx, stop = endDuring(c.cause)
 			}
 			defer stop()
-			r := runYAML(t, ctx, mon, c.ex, jobs, func(o *Options) {
-				if c.ended {
-					o.ended = func() bool { return true }
+			var results []JobResult
+			if c.session {
+				o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: "+jobs+"\n")
+				o.Monitor = mon
+				res, err := fakeSession(t, o, c.ex).RunJobs(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
 				}
-			})
-			mon.Finish(load.RunEnd{})
-			if got := r.Verdict(); got != c.want {
-				t.Errorf("result %s, want %s: %+v", got, c.want, r)
+				results = res.Jobs
+			} else {
+				results = append(results, runYAML(t, ctx, mon, c.ex, jobs, func(o *Options) {
+					if c.ended {
+						o.ended = func() bool { return true }
+					}
+				}))
+			}
+			out := mon.Finish(load.RunEnd{Total: len(results)})
+			if c.wantRun != "" && out != c.wantRun {
+				t.Errorf("run outcome %s, want %s", out, c.wantRun)
 			}
 			ls := jobLines(t, mon)
 			if len(ls) == 0 {
 				t.Fatal("no job line")
 			}
+			last := map[string]metrics.Line{}
 			for _, l := range ls {
+				last[l.Job] = l
 				rec, ok := recorded[l.Outcome]
 				if !ok {
 					t.Errorf("line outcome %q names no verdict", l.Outcome)
@@ -184,8 +218,14 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 					t.Errorf("line records no lane: %+v", l)
 				}
 			}
-			if last := ls[len(ls)-1]; recorded[last.Outcome] != c.want {
-				t.Errorf("last line %s, want %s", last.Outcome, c.want)
+			// Each job's result has the verdict its last line records; job a's is the one this case is about.
+			for _, r := range results {
+				if got, rec := r.Verdict(), recorded[last[r.Name].Outcome]; got != rec {
+					t.Errorf("%s: result %s, last line %s: %+v", r.Name, got, last[r.Name].Outcome, r)
+				}
+				if r.Name == "a" && r.Verdict() != c.want {
+					t.Errorf("result %s, want %s: %+v", r.Verdict(), c.want, r)
+				}
 			}
 		})
 	}
