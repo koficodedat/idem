@@ -42,7 +42,8 @@ type Config struct {
 	Ceiling   float64 // percent of each pool
 	Queue     time.Duration
 	// HeavyLane is how many heavy jobs may run at once on this machine, 1 to 8 (design §4.8.8). Read by the scheduler
-	// from 0.4. idem 0.3 rejects the key, so add it only after no 0.3 idem remains.
+	// from 0.4. idem 0.3.2 does not know the key: it ignores the whole file and runs on the defaults (observe), so
+	// add it only after no 0.3 idem remains.
 	HeavyLane int
 }
 

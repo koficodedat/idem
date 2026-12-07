@@ -348,8 +348,10 @@ or more.
 - **Lane history is per repo directory.** A job's learned lane is keyed by the repo's directory name, so the first
   e2e run in a new worktree is light until that directory has passed runs. Put `heavy: true` on every e2e job.
 - User config: `ceiling` and `queue` keep their meaning for memory and waits; `ceiling` also sets the heavy quota.
-  `heavy-lane` is new. idem 0.3 reads the user config strictly, so a `heavy-lane:` line breaks every 0.3 run on the
-  machine: add it only after no 0.3 idem remains. `idem lock --cpu` is accepted and ignored; `--heavy` is new.
+  `heavy-lane` is new. idem 0.3.2 reads the user config strictly: with a `heavy-lane:` line it prints `ignoring the
+  idem user config: … field heavy-lane not found` and runs on the defaults, so a machine set to `enforce` silently
+  runs 0.3.2 in `observe`. Add the line only after no 0.3 idem remains. `idem lock --cpu` is accepted and ignored;
+  `--heavy` is new.
 - In `enforce`, `limits.run` now counts waits. A repo that leaned on the paused clock may see more runs end "out of
   push time"; raising `limits.run` trades that against the agent tool budget (4.8.5, 4.8.12).
 - Lease files, tickets and metrics lines written by 0.3 read as 4.8.1 and 4.8.9 say. The learned CPU asks in old
@@ -1505,4 +1507,4 @@ Revisions 2–5 addressed every finding below; items marked *declined* were not 
 | 0.4 build, Task 10 | Designed: a memory kill in a target posts `error` `not tested: machine busy`. Shipped: the same in `observe` too (no retry there), while the `idem` context of an ordinary run keeps 0.3.2's failure for that kill in `observe`. Why: the target's rule should not inherit the 0.3.2 label | §4.9 |
 | 0.4 build, Task 6 | Designed: report and load JSON keep their fields. Shipped: both are version 2 (fields removed and renamed, listed in 4.8.9); hung runs leave the work median; `out of push time` and `idem error` are their own not-tested reasons. Why: the 0.3 grant figures no longer exist, and a hung run did only part of its work | §4.8.9 |
 | 0.4 build, Task 5a | Designed: a job's lane is learned from its history. Shipped: the history is keyed by the repo's directory name, so a new worktree's first e2e is light until that directory has passed runs; declare `heavy: true`. Why: the metrics log names the repo by directory; revisited after the soak | §4.8.4, §4.8 upgrading |
-| 0.4 build, Task 3 | Designed: an upgrade needs no config change. Shipped: idem 0.3.2 rejects `heavy:` and `hang:` with "field … not found" and no upgrade message, and a `heavy-lane:` line in the user config breaks 0.3 runs. Why: 0.3 reads both files strictly | §4.8 upgrading |
+| 0.4 build, Task 3 | Designed: an upgrade needs no config change. Shipped: idem 0.3.2 rejects `heavy:` and `hang:` with "field … not found" and no upgrade message (0.4 reads `idem:` first, §5); with a `heavy-lane:` line in the user config 0.3.2 prints `ignoring the idem user config: … field heavy-lane not found` and runs on the defaults, so a machine set to `enforce` runs 0.3.2 in `observe`; and a job or post-deploy step silent for 3m on purpose needs `hang:` or a `wait`. Why: 0.3 reads both files strictly, and the hang rule is new | §4.8 upgrading |
