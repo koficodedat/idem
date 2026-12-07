@@ -60,6 +60,15 @@ func TestMonitorTakesTheLaneWidthAndReapsByRun(t *testing.T) {
 	}
 }
 
+// The monitor's poller and the run's waiters share one place for the newest reading (design §4.8.3), so a waiter can
+// decide on the poller's reading instead of sampling again.
+func TestMonitorSharesItsReadingsWithItsWaiters(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if NewMonitor(MonitorSpec{StateDir: t.TempDir(), RunID: "R1"}).Store.Readings == nil {
+		t.Error("the monitor keeps no readings for its waiters")
+	}
+}
+
 // A heavy waiter's view says its lane and its place in that lane, not only in the whole queue.
 func TestQueuedRunsCarriesTheLaneAndThePositionInIt(t *testing.T) {
 	state := t.TempDir()

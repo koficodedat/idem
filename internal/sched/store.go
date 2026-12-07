@@ -29,6 +29,10 @@ type Store struct {
 	Alive lock.Alive
 	// Sample reads the machine. Nil means no reading, which Admission refuses on.
 	Sample func(context.Context) (Sample, error)
+	// Readings, when set, is shared by the process's samplers: a waiter decides on its newest reading (the run's
+	// monitor reads the machine every 5 s) instead of sampling again while that is at most sampleFresh old (design
+	// §4.8.3). Nil means every decision samples for itself.
+	Readings *Readings
 	// Reap, when set, removes what an orphan's run left running (its containers): a waiter calls it, without the
 	// admit lock, for each lease whose pid is gone while Alive still finds it alive, at most once a minute per lease,
 	// then tries again (design §4.8.3, "A holder that is gone"). It should give up on its own after a while.
@@ -618,7 +622,8 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	if t.tried == nil {
 		t.tried = map[string]time.Time{}
 	}
-	var pre *presample // the machine as read for the next decision, without the admit lock
+	var pre *Reading      // the machine as read for the next decision, without the admit lock
+	var decided time.Time // when the reading the last refused decision read was taken
 	for {
 		h, w, err := s.tryWith(ctx, t, place, ask, decide, pre)
 		if err != nil {
@@ -637,15 +642,15 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 			continue
 		}
 		if w.sample {
-			pre = s.presample(ctx) // without the admit lock; then try again at once
+			pre = s.presample(ctx, decided, time.Now()) // without the admit lock; then try again at once
 			if err := ctx.Err(); err != nil {
 				t.Cancel()
 				return nil, err // a sample that ended after the queue deadline must not admit
 			}
 			continue
 		}
-		if w.decided {
-			pre = nil // each decision reads the machine anew
+		if w.decided && pre != nil {
+			decided, pre = pre.At, nil // each decision reads the machine anew: a newer reading
 		}
 		if now := time.Now(); w.key != lastKey || now.Sub(lastNote) >= remindEvery {
 			note(w.why)
@@ -657,11 +662,12 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		if w.pace > 0 {
 			sleep, double = w.pace, false
 		}
-		if w.key == "spacing" && s.Sample != nil && (pre == nil || time.Until(pre.at.Add(sampleFresh)) < sleep) {
+		if w.key == "spacing" && s.Sample != nil && (pre == nil || time.Until(pre.At.Add(sampleFresh)) < sleep) {
 			// The head waits only for the spacing: it reads the machine meanwhile, so the decision when the spacing ends
-			// does not wait for a sample (seconds with Docker) on top of it. The sample is then at most a spacing old.
+			// does not wait for a sample (seconds with Docker) on top of it. A kept reading serves only if it is still
+			// fresh when the spacing ends.
 			start := time.Now()
-			if pre = s.presample(ctx); ctx.Err() != nil {
+			if pre = s.presample(ctx, decided, start.Add(sleep)); ctx.Err() != nil {
 				t.Cancel()
 				return nil, ctx.Err()
 			}
@@ -702,48 +708,96 @@ type waiting struct {
 // a few files and no sample, and the sooner the job finds it is the head, the sooner it samples during the spacing.
 const queuedPoll = 500 * time.Millisecond
 
-// sampleFresh is the oldest machine sample a decision may read (design §4.8.3: memory and pressure as they are now).
+// sampleFresh is the oldest reading a decision may read, counted from when its sample ended (design §4.8.3: memory
+// and pressure as they are now). It holds for a waiter's own sample and for a kept one alike, and it is the monitor's
+// poll interval, so a running monitor's newest reading is almost always within it. Proposed.
 const sampleFresh = 5 * time.Second
 
-// presample is a machine sample a waiter took without the admit lock, and the leases as they were read just before
-// it: a lease never reports use the sample does not show (measuredBefore).
-type presample struct {
-	sm     Sample
-	before []Lease
-	at     time.Time
+// Reading is one sample of the machine and the leases as they were read just before it: a lease never reports use the
+// sample does not show (measuredBefore). At is when the sample ended.
+type Reading struct {
+	Sample Sample
+	Before []Lease
+	At     time.Time
 }
 
-// presample reads the leases, then the machine. Bounded: a wedged docker must not hold the waiter for limits.queue.
-func (s Store) presample(ctx context.Context) *presample {
+// Readings keeps the newest whole reading a process took, so the run's monitor and its waiters share it (design
+// §4.8.3). Safe for concurrent use; a nil *Readings keeps nothing.
+type Readings struct {
+	mu sync.Mutex
+	r  Reading
+	ok bool
+}
+
+// put keeps r when it is newer than the reading kept.
+func (c *Readings) put(r Reading) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.ok || r.At.After(c.r.At) {
+		c.r, c.ok = r, true
+	}
+}
+
+// newest is the reading kept, if any. Its Before is shared: read it, never change it.
+func (c *Readings) newest() (Reading, bool) {
+	if c == nil {
+		return Reading{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.r, c.ok
+}
+
+// Read reads the leases, then the machine with take, without the admit lock. A whole reading (take gave no error) is
+// kept in s.Readings for the process's waiters. The run's monitor reads the machine through it every 5 s.
+func (s Store) Read(ctx context.Context, take func(context.Context) (Sample, error)) (Reading, error) {
 	var before []Lease
 	for _, f := range s.leaseFiles() {
 		before = append(before, f.asLease())
 	}
+	sm, err := take(ctx)
+	r := Reading{Sample: sm, Before: before, At: time.Now()}
+	if err == nil {
+		s.Readings.put(r)
+	}
+	return r, err
+}
+
+// presample is the reading the next decision reads: the newest kept one when it was taken after the reading of the
+// last refused decision (so each decision reads the machine anew) and is still within sampleFresh at until, else a
+// new one. Bounded: a wedged docker must not hold the waiter for limits.queue.
+func (s Store) presample(ctx context.Context, after, until time.Time) *Reading {
+	if r, ok := s.Readings.newest(); ok && r.At.After(after) && until.Sub(r.At) <= sampleFresh {
+		return &r
+	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	// A partial sample (host read, Docker down) is still passed: Admission refuses on missing capacity and says so.
-	sm, _ := s.Sample(sctx)
-	return &presample{sm: sm, before: before, at: time.Now()}
+	r, _ := s.Read(sctx, s.Sample)
+	return &r
 }
 
 // try is one pass of a waiter, sampling the machine without the admit lock first when the pass needs it.
 func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision) (*Handle, waiting, error) {
-	var pre *presample
+	var pre *Reading
 	for {
 		h, w, err := s.tryWith(ctx, t, place, ask, decide, pre)
 		if err != nil || !w.sample {
 			return h, w, err
 		}
-		if pre = s.presample(ctx); ctx.Err() != nil {
+		if pre = s.presample(ctx, time.Time{}, time.Now()); ctx.Err() != nil {
 			return nil, waiting{}, ctx.Err()
 		}
 	}
 }
 
 // tryWith is one pass under the admit lock: a lease, or the reason there is none yet. A decision reads pre, the
-// machine as sampled before the pass; with none, or one older than sampleFresh, the pass asks for a sample instead.
+// machine as read before the pass; with none, or one older than sampleFresh, the pass asks for a reading instead.
 // The sample is never taken under the lock: it can take seconds, and every other waiter would wait them out.
-func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision, pre *presample) (*Handle, waiting, error) {
+func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision, pre *Reading) (*Handle, waiting, error) {
 	rel, err := s.lock(ctx, t.who, nil)
 	if err != nil {
 		return nil, waiting{}, err
@@ -826,15 +880,16 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	if c := s.due(found, t, time.Now()); !c.empty() {
 		return nil, waiting{clear: c}, nil
 	}
-	// What each lease measured is read before the machine is (presample): a lease never reports use the sample does
-	// not show. A lease admitted since, or a young lease that starts using its memory while the sample is taken, so
-	// still counts at its memory ask (design §4.8.3).
+	// What each lease measured is read before the machine is (Read): a lease never reports use the sample does not
+	// show. A lease admitted since, or a young lease that starts using its memory while the sample is taken, so still
+	// counts at its memory ask (design §4.8.3). The leases themselves are read again here, under the lock, so they are
+	// never as old as the reading.
 	var sm Sample
 	if s.Sample != nil {
-		if pre == nil || time.Since(pre.at) > sampleFresh {
+		if pre == nil || time.Since(pre.At) > sampleFresh {
 			return nil, waiting{sample: true}, nil
 		}
-		sm, before = pre.sm, pre.before
+		sm, before = pre.Sample, pre.Before
 	}
 	leases := measuredBefore(s.reread(before), before)
 	if err := ctx.Err(); err != nil {

@@ -495,7 +495,10 @@ func (m *Monitor) pollOnce() {
 		return out
 	}
 	if m.Take != nil {
-		sm, _ := m.Take(ctx) // partial readings are kept; Admission names what is missing
+		// Partial readings are kept here; Admission names what is missing. A whole one is also kept in the store's
+		// Readings, with the leases read before it, for this run's waiters (design §4.8.3).
+		r, _ := m.Store.Read(ctx, m.Take)
+		sm := r.Sample
 		m.mu.Lock()
 		m.last, m.haveLast, m.lastAt = sm, true, m.now()
 		m.mu.Unlock()

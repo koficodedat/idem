@@ -71,7 +71,9 @@ func NewMonitor(sp MonitorSpec) *load.Monitor {
 	if sp.Sample != nil {
 		take = sp.Sample
 	}
-	st := sched.Store{Dir: filepath.Join(sp.StateDir, "sched"), Alive: sp.Alive, Sample: take}
+	// The monitor's poller and the run's waiters share their readings: a waiter decides on the poller's newest one
+	// while it is fresh, instead of sampling again (design §4.8.3).
+	st := sched.Store{Dir: filepath.Join(sp.StateDir, "sched"), Alive: sp.Alive, Sample: take, Readings: &sched.Readings{}}
 	if reap := sp.ReapRun; reap != nil {
 		st.Reap = func(ctx context.Context, o sched.Orphan) { reap(ctx, o.Holder.RunID) }
 	}

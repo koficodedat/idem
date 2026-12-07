@@ -460,11 +460,32 @@ FIFO by ticket across repos and worktrees.
 4. A job admitted a moment ago has not shown its memory in the samples, so for its first 30 s its lease counts as
    `max(measured, memory ask)`; after that it counts as measured. A heavy lease counts as `max(measured, memory
    ask)` for its whole life: heavy jobs are long and reach their peak late. Admissions are at least 3 s apart.
-   **Proposed:** 30 s and 3 s. **Known cost:** an admission takes the 3 s spacing plus a fresh machine sample (about
-   3.5 s on a Mac), which a waiter takes outside the admit lock. On an idle machine four trivial jobs start about
-   4 s apart, and in `enforce` that time counts against `limits.run` (4.8.5). A cheaper memory-only sample is a
-   candidate for a later 0.4 release.
+   **Proposed:** 30 s and 3 s.
 5. Waiters poll with backoff (1 s up to 5 s), and re-check when a lease disappears.
+
+**The reading behind a decision.** A decision reads one machine reading: a sample, and what each lease had measured
+just before it, so a lease never reports memory the sample does not show. The reading is at most 5 s old, counted
+from the end of its sample (**Proposed**). The run's monitor reads the machine every 5 s and keeps its reading for the
+run's waiters; a waiter decides on that reading while it is fresh enough, and otherwise samples the machine itself,
+outside the admit lock: before the monitor's first reading, after a partial one (Docker not answering), and after a
+refused decision when no newer reading has come, since each decision reads the machine anew. Within the 5 s:
+
+- **idem's own leases are never stale.** The lease files are read again under the admit lock for every decision. A
+  lease admitted after the reading, by this run or any other, counts at its whole memory ask (point 4), and one
+  released since counts in the reading's memory only, which errs on the safe side.
+- **Memory that is not idem's can be missed.** What another process took in the reading's age, and during the sample
+  itself (host memory is read at its start, and a sample takes about 3.5 s on a Mac), is not in the decision. A
+  sample of the waiter's own has the same blind spot for its own length. The ceiling's margin and the container
+  memory limits (4.8.4) cover it, as they cover other memory that grows after any admission (4.8.2).
+- **The pressure and swap gates read the same reading.** They exist to stop admitting into a host that is already
+  thrashing, a state that lasts far longer than 5 s, and every later decision reads it until a reading shows it gone.
+  A fresh reading only for them would cost a sample again, which is the cost this rule removes.
+
+5 s is the monitor's poll interval, so a running monitor nearly always has a reading that fresh, and the same bound
+holds for a sample a waiter takes itself, which can be up to 5 s old by its decision too. The hang rule's `HostFresh` (30 s, 4.8.6) is longer
+because it judges a job, not an admission. **Known cost:** the run's first admission still takes a sample of its own
+(about 3.5 s on a Mac) while the monitor takes its first, and in `enforce` that time counts against `limits.run`
+(4.8.5). A cheaper memory-only sample is a candidate for a later 0.4 release.
 
 **A light job never waits for the heavy slot.** It can still wait for memory, including memory a heavy job holds,
 behind a light head that waits for memory, and for an exclusive lock it shares with a heavy job. The lanes are
