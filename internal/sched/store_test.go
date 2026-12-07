@@ -1546,6 +1546,26 @@ func TestAFailedReapIsNotRetriedAtOnce(t *testing.T) {
 	}
 }
 
+// Re-review Minor 3: a waiter whose context has ended stops no more groups: a stop then would be an immediate SIGKILL,
+// with no grace.
+func TestClearStopsNothingOnceTheContextEnded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	s := fastStore(t.TempDir())
+	group, exited := sleepGroup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := cleanup{groups: []Orphan{{Lease: Lease{ID: "gone"}, Holder: lock.Holder{PID: 1 << 30, PGID: group, PGIDAt: time.Now()}}}}
+	s.clear(ctx, c, &Ticket{tried: map[string]time.Time{}})
+	// A signal is delivered asynchronously: a group that was signalled exits within moments; one that was not, never.
+	select {
+	case <-exited:
+		t.Error("a group was stopped after the context ended")
+	case <-time.After(time.Second):
+	}
+}
+
 // SetPGID writes the group to the lease file at once: the lease is written before the command starts (design §4.8.7).
 func TestSetPGIDRewritesTheLease(t *testing.T) {
 	s := fastStore(t.TempDir())

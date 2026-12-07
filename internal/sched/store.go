@@ -550,6 +550,9 @@ func (s Store) due(c cleanup, t *Ticket, now time.Time) cleanup {
 func (s Store) clear(ctx context.Context, c cleanup, t *Ticket) {
 	now := time.Now()
 	for _, o := range c.groups {
+		if ctx.Err() != nil {
+			break // a stop now would be an immediate SIGKILL, with no grace
+		}
 		t.tried[o.Lease.ID] = now
 		lock.ReapGroupCtx(ctx, o.Holder.PGID, o.Holder.PGIDAt, groupGrace)
 	}
