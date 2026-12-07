@@ -39,7 +39,7 @@ func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
 		Spacing: time.Millisecond, PollMin: 5 * time.Millisecond, PollMax: 10 * time.Millisecond}
 	hold, _ := st.Register(lock.Holder{PID: os.Getpid(), RunID: "x"}, sched.OnHost, sched.Pool{CPU: 1})
 	defer hold.Release()
-	tk, err := st.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r", Repo: "gamma", Sha: "abcdef0123", Job: "e2e"}, sched.InVM, sched.Pool{CPU: 9, Mem: 1 << 30})
+	tk, err := st.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r", Repo: "gamma", Sha: "abcdef0123", Job: "e2e"}, sched.InVM, sched.Pool{CPU: 9, Mem: 1 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"strings"
@@ -558,7 +559,7 @@ func TestLeaseCheckFinishedAfterTheDeadlineDoesNotAdmit(t *testing.T) {
 
 func TestLeaseRecordsAskAndGrant(t *testing.T) {
 	s := fastStore(t.TempDir())
-	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
+	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
 	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Grant: Pool{CPU: 4.2, Mem: 4}} }
 	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil)
 	if err != nil {
@@ -613,7 +614,7 @@ func TestOldLeaseFileReadsWeightAsAskAndGrant(t *testing.T) {
 
 func TestNewLeaseKeepsWeightForOlderReaders(t *testing.T) {
 	s := fastStore(t.TempDir())
-	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
+	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
 	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Grant: Pool{CPU: 4.2, Mem: 4}} }
 	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil)
 	if err != nil {
@@ -641,7 +642,7 @@ func TestQueuedNoteRepeatsOnlyWhenKindOrHoldersChange(t *testing.T) {
 		polls++
 		return Decision{Kind: kind, Why: fmt.Sprintf("%d.0 cores free", polls)} // the numbers change on every poll
 	}
-	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 1})
+	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 1})
 	var notes []string
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -680,7 +681,7 @@ func TestWaitingCarriesAskFloorAndWhy(t *testing.T) {
 	s := fastStore(t.TempDir())
 	hold, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0"}, OnHost, Pool{CPU: 1})
 	defer hold.Release()
-	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, Pool{CPU: 9, Mem: 4})
+	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, Pool{CPU: 9, Mem: 4})
 	decide := func(Sample, []Lease) Decision {
 		return Decision{Kind: KindCPU, Why: "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)", Floor: 2.25}
 	}
@@ -749,7 +750,7 @@ func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
 		return sm, nil
 	}
 	ask := Pool{CPU: 9, Mem: 1 << 30}
-	tk, err := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta"}, InVM, ask)
+	tk, err := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta"}, InVM, ask)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,7 +763,7 @@ func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
 	if len(saw) != 1 || saw[0].Measured != (Pool{}) {
 		t.Fatalf("decide saw %+v, want lease a as measured before the sample", saw)
 	}
-	if d := Admission(sm, saw, ask, InVM, 85, time.Now()); d.OK {
+	if d := GrantAdmission(sm, saw, ask, InVM, 85, time.Now()); d.OK {
 		t.Errorf("admitted with %v cores while a young lease's 7 are not in the sample", d.Grant.CPU)
 	}
 }
@@ -772,7 +773,7 @@ func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
 func TestFloorChangeIsWrittenWithTheSameReason(t *testing.T) {
 	s := fastStore(t.TempDir())
 	ask := Pool{CPU: 9, Mem: 4}
-	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, ask)
+	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, ask)
 	var mu sync.Mutex
 	floor := 1.7
 	decide := func(Sample, []Lease) Decision {
@@ -798,9 +799,9 @@ func TestCapFloorCapsAContainerTicket(t *testing.T) {
 	var mu sync.Mutex
 	limit := 2.0
 	s.CapFloor = func(p Place, f float64) float64 { mu.Lock(); defer mu.Unlock(); return math.Min(f, limit) }
-	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "ahead"}, OnHost, Pool{CPU: 9})
+	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "ahead"}, OnHost, Pool{CPU: 9})
 	ask := Pool{CPU: 9, Mem: 4}
-	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, ask)
+	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, ask)
 	if w := s.Waiting(); len(w) != 2 || w[0].Floor != 9 || w[1].Floor != 2 {
 		t.Fatalf("on taking: %+v", w)
 	}
@@ -823,10 +824,229 @@ func TestCapFloorCapsAContainerTicket(t *testing.T) {
 // A waiter says where it runs, so a view can cap a container job's floor by the pools it loads.
 func TestWaitingCarriesThePlace(t *testing.T) {
 	s := fastStore(t.TempDir())
-	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9})
-	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Pool{CPU: 9})
+	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9})
+	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Pool{CPU: 9})
 	w := s.Waiting()
 	if len(w) != 2 || w[0].Place != InVM || w[1].Place != OnHost {
 		t.Errorf("%+v", w)
+	}
+}
+
+// A waiter says its lane and its memory ask, so `idem status` and `idem load` can show two queues.
+func TestWaitingCarriesTheLane(t *testing.T) {
+	s := fastStore(t.TempDir())
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Heavy, 6*gib)
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Light, gib)
+	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r3"}, InVM, Pool{CPU: 9, Mem: 2 * gib})
+	w := s.Waiting()
+	if len(w) != 3 || w[0].Lane != Heavy || w[0].AskMem != 6*gib || w[1].Lane != Light || w[1].AskMem != gib || w[2].Lane != Light {
+		t.Errorf("%+v", w)
+	}
+}
+
+// Each lane is its own FIFO: a light ticket behind a waiting heavy ticket is its lane's head, and a heavy ticket
+// behind another heavy ticket says it waits for the heavy lane.
+func TestEachLaneHasItsOwnHead(t *testing.T) {
+	s := fastStore(t.TempDir())
+	ctx := context.Background()
+	first, _ := s.TicketFor(ctx, lock.Holder{PID: os.Getpid(), RunID: "r0", Repo: "alpha", Job: "e2e", Sha: "3f1c2abdeadbeef"}, InVM, Heavy, gib)
+	light, _ := s.TicketFor(ctx, lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "beta", Job: "unit"}, InVM, Light, gib)
+	second, _ := s.TicketFor(ctx, lock.Holder{PID: os.Getpid(), RunID: "r2", Repo: "gamma", Job: "e2e"}, InVM, Heavy, gib)
+	ok := func(Sample, []Lease) Decision { return Decision{OK: true} }
+
+	h, w, err := s.try(ctx, second, InVM, Pool{Mem: gib}, ok)
+	if err != nil || h != nil {
+		t.Fatalf("the second heavy ticket was admitted ahead of the first (err %v)", err)
+	}
+	if !strings.HasPrefix(w.why, HeavyQueuedPrefix+"alpha e2e @ 3f1c2ab (") || !strings.HasSuffix(w.why, "), position 2") {
+		t.Errorf("%q", w.why)
+	}
+	if !strings.HasPrefix(w.key, KindQueued+"|") {
+		t.Errorf("key %q", w.key)
+	}
+	h, w, err = s.try(ctx, light, InVM, Pool{Mem: gib}, ok)
+	if err != nil || h == nil {
+		t.Fatalf("the light head waited behind a heavy ticket: %q %v", w.why, err)
+	}
+	h.Release()
+	_ = first
+}
+
+// simJob is one job in the lane simulation.
+type simJob struct {
+	tk   *Ticket
+	lane Lane
+	mem  int64
+	hold int // fake seconds it runs once admitted
+	end  int
+	h    *Handle
+}
+
+// P6 (design §4.8.3): a light job never waits for the heavy slot. Light and heavy tickets from three repos arrive at
+// random over fake time; heavy jobs hold 5 to 60 s. Every waiting ticket is polled once per fake second, in random
+// order, through the store's own pass under the admit lock. A light ticket must be admitted on the poll where it is
+// its lane's head and its memory fits, and never otherwise; a heavy ticket on the poll where it is its lane's head,
+// the slot is free and its memory fits. Heavy tickets so start in the order they were taken.
+func TestLightNeverWaitsForHeavy(t *testing.T) {
+	for seed := uint64(1); seed <= 3; seed++ {
+		simulateLanes(t, seed)
+	}
+}
+
+func simulateLanes(t *testing.T, seed uint64) {
+	r := rand.New(rand.NewPCG(seed, 6))
+	s := fastStore(t.TempDir())
+	s.Spacing = time.Nanosecond // spacing is not what this test is about
+	s.Heartbeat = time.Hour
+	hostCap, vmCap := Pool{CPU: 12, Mem: 32 << 30}, Pool{CPU: 12, Mem: 16 << 30}
+	otherHost, otherVM := int64(8<<30), int64(2<<30)
+	var running, waiting []*simJob
+	// The machine as a sampler would read it: each job uses its whole memory ask from the start.
+	s.Sample = func(context.Context) (Sample, error) {
+		var used int64
+		for _, j := range running {
+			used += j.mem
+		}
+		sm := Sample{HostCap: hostCap, VMCap: vmCap, MemPressure: 2}
+		sm.VM.Mem = otherVM + used
+		sm.VMHost.Mem = sm.VM.Mem
+		sm.Host.Mem = otherHost + sm.VMHost.Mem
+		return sm, nil
+	}
+	fits := func(mem int64) bool {
+		var used int64
+		for _, j := range running {
+			used += j.mem
+		}
+		return float64(otherVM+used+mem) <= 0.85*float64(vmCap.Mem) && float64(otherHost+otherVM+used+mem) <= 0.85*float64(hostCap.Mem)
+	}
+	headOf := func(lane Lane) *simJob {
+		for _, j := range waiting {
+			if j.lane == lane {
+				return j
+			}
+		}
+		return nil
+	}
+	heavyHeld := func() int {
+		n := 0
+		for _, j := range running {
+			if j.lane == Heavy {
+				n++
+			}
+		}
+		return n
+	}
+	ctx := context.Background()
+	repos := []string{"alpha", "beta", "gamma"}
+	var heavyOrder []int
+	lightPastHeavy := 0 // light admissions while a heavy ticket waited for the slot
+	defer func() {
+		for _, j := range append(running, waiting...) {
+			if j.h != nil {
+				j.h.Release()
+			} else {
+				j.tk.Cancel()
+			}
+		}
+	}()
+	for now := 0; now < 200; now++ {
+		kept := running[:0]
+		for _, j := range running {
+			if j.end <= now {
+				j.h.Release()
+				continue
+			}
+			kept = append(kept, j)
+		}
+		running = kept
+		for n := r.IntN(2); n > 0; n-- {
+			j := &simJob{lane: Light, mem: int64(512+r.IntN(2560)) << 20, hold: 1 + r.IntN(10)}
+			if r.IntN(7) == 0 {
+				j.lane, j.mem, j.hold = Heavy, int64(2048+r.IntN(4096))<<20, 5+r.IntN(56)
+			}
+			repo := repos[r.IntN(len(repos))]
+			tk, err := s.TicketFor(ctx, lock.Holder{PID: os.Getpid(), RunID: fmt.Sprintf("s%d-t%d-%d", seed, now, n), Repo: repo, Job: string(j.lane),
+				Sha: "3f1c2abdeadbeef"}, InVM, j.lane, j.mem)
+			if err != nil {
+				t.Fatal(err)
+			}
+			j.tk = tk
+			waiting = append(waiting, j)
+		}
+		poll := append([]*simJob(nil), waiting...)
+		r.Shuffle(len(poll), func(a, b int) { poll[a], poll[b] = poll[b], poll[a] })
+		for _, j := range poll {
+			want := headOf(j.lane) == j && fits(j.mem) && (j.lane == Light || heavyHeld() < 1)
+			heavyWaits := headOf(Heavy) != nil && heavyHeld() >= 1
+			decide := func(sm Sample, ls []Lease) Decision {
+				return Admission(sm, ls, j.mem, j.lane, InVM, 85, 1, time.Now())
+			}
+			h, w, err := s.try(ctx, j.tk, InVM, Pool{Mem: j.mem}, decide)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (h != nil) != want {
+				t.Fatalf("seed %d, second %d: %s ticket %d (%d MiB): admitted %v, want %v (%s; %d running, %d heavy held)",
+					seed, now, j.lane, j.tk.Seq, j.mem>>20, h != nil, want, w.why, len(running), heavyHeld())
+			}
+			if h == nil {
+				continue
+			}
+			h.SetMeasured(Pool{Mem: j.mem})
+			j.h, j.end = h, now+j.hold
+			running = append(running, j)
+			for i, x := range waiting {
+				if x == j {
+					waiting = append(waiting[:i], waiting[i+1:]...)
+					break
+				}
+			}
+			if j.lane == Heavy {
+				heavyOrder = append(heavyOrder, j.tk.Seq)
+			} else if heavyWaits {
+				lightPastHeavy++
+			}
+		}
+	}
+	for i := 1; i < len(heavyOrder); i++ {
+		if heavyOrder[i] < heavyOrder[i-1] {
+			t.Fatalf("seed %d: heavy tickets admitted out of order: %v", seed, heavyOrder)
+		}
+	}
+	t.Logf("seed %d: %d heavy admissions, %d light admissions past a waiting heavy job, %d still waiting", seed, len(heavyOrder), lightPastHeavy, len(waiting))
+	if len(heavyOrder) < 3 || lightPastHeavy < 10 {
+		t.Errorf("seed %d: %d heavy admissions, %d light admissions past a waiting heavy job: the case was barely exercised",
+			seed, len(heavyOrder), lightPastHeavy)
+	}
+}
+
+// A lease whose idem process is gone while its containers still run is an orphan: it still counts (it holds memory,
+// and maybe the heavy slot), and a waiter reaps its containers (design §4.8.3, "A holder that is gone"). A lease with
+// neither is stale and is removed as before.
+func TestOrphanedLeaseIsFound(t *testing.T) {
+	s := fastStore(t.TempDir())
+	gone := 1 << 30 // no such process
+	s.Alive = func(h lock.Holder) bool { return h.RunID == "r-orphan" || pidAlive(h.PID) }
+	orphan, err := s.Register(lock.Holder{PID: gone, RunID: "r-orphan", Repo: "gamma", Job: "e2e"}, InVM, Pool{Mem: gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orphan.Release()
+	live, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r-live", Repo: "beta"}, InVM, Pool{Mem: gib})
+	defer live.Release()
+	stale, _ := s.Register(lock.Holder{PID: gone, RunID: "r-stale", Repo: "delta"}, InVM, Pool{Mem: gib})
+	defer stale.Release()
+
+	orphans := s.Orphans()
+	if len(orphans) != 1 || orphans[0].Holder.RunID != "r-orphan" || orphans[0].Lease.Repo != "gamma" || orphans[0].Lease.ID != orphan.Lease().ID {
+		t.Fatalf("orphans = %+v", orphans)
+	}
+	ls := s.Leases()
+	if len(ls) != 2 {
+		t.Errorf("leases = %+v, want the orphan and the live one; the stale one removed", ls)
+	}
+	if again := s.Orphans(); len(again) != 1 {
+		t.Errorf("Orphans must not remove the orphan: %+v", again)
 	}
 }

@@ -131,7 +131,7 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 	st := m.Store
 	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
 	st.CapFloor = m.capFloor
-	tk, err := st.TicketFor(qctx, who, place, ask)
+	tk, err := st.TicketForAsk(qctx, who, place, ask)
 	if err != nil {
 		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, "")
 	}
@@ -140,7 +140,7 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 	var dec sched.Decision
 	var seen *seenAdmission // what the last decision saw, for a refusal's message
 	decide := func(sm sched.Sample, leases []sched.Lease) sched.Decision {
-		d := sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())
+		d := sched.GrantAdmission(sm, leases, ask, place, m.ceiling()*100, m.now())
 		if d.OK {
 			vm, dec = sm.VMCap, d
 		}
@@ -183,7 +183,7 @@ func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place,
 			return
 		}
 		leases := m.Store.Leases()
-		seen = &seenAdmission{sm, leases, sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())}
+		seen = &seenAdmission{sm, leases, sched.GrantAdmission(sm, leases, ask, place, m.ceiling()*100, m.now())}
 	}
 	busy.Ask, busy.Floor, busy.OtherBelowFloor, busy.inVM = ask, seen.d.Floor, seen.d.OtherBelowFloor, place == sched.InVM
 	busy.otherMem = seen.d.Kind == sched.KindOtherMem

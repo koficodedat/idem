@@ -27,7 +27,8 @@ func TestFloor(t *testing.T) {
 	}
 }
 
-func TestAdmission(t *testing.T) {
+// TestGrantAdmission covers the CPU-granting admission load still uses until its callers move to Admission.
+func TestGrantAdmission(t *testing.T) {
 	young := t0.Add(-10 * time.Second) // inside the 30 s ramp
 	old := t0.Add(-40 * time.Second)   // past it
 	held := []Lease{lease(old, Pool{1, gib}, Pool{CPU: 0.2, Mem: gib / 4}, InVM)}
@@ -132,7 +133,7 @@ func TestAdmission(t *testing.T) {
 			if tc.mut != nil {
 				tc.mut(&s)
 			}
-			d := Admission(s, tc.leases, tc.ask, tc.place, 85, t0)
+			d := GrantAdmission(s, tc.leases, tc.ask, tc.place, 85, t0)
 			if d.OK != tc.wantOK {
 				t.Fatalf("OK = %v (%s: %q), want %v", d.OK, d.Kind, d.Why, tc.wantOK)
 			}
@@ -163,10 +164,10 @@ func TestAdmission(t *testing.T) {
 	}
 }
 
-func TestAdmissionReportsOtherCPUAndFit(t *testing.T) {
+func TestGrantAdmissionReportsOtherCPUAndFit(t *testing.T) {
 	s := base()
 	s.Host.CPU = 1.9
-	d := Admission(s, nil, Pool{9, 4 * gib}, InVM, 85, t0)
+	d := GrantAdmission(s, nil, Pool{9, 4 * gib}, InVM, 85, t0)
 	if math.Abs(d.OtherCPU-1.3) > 1e-9 {
 		t.Errorf("OtherCPU = %v, want 1.3 (host use less the VM's own footprint)", d.OtherCPU)
 	}
@@ -206,7 +207,7 @@ func TestGrantNeverAboveHeadroomNorBelowFloor(t *testing.T) {
 				s.VMCap.CPU = vmCPUs
 				s.VM = Pool{}
 				s.Host.CPU = float64(u) * 0.05
-				d := Admission(s, nil, Pool{ask, gib}, InVM, 85, t0)
+				d := GrantAdmission(s, nil, Pool{ask, gib}, InVM, 85, t0)
 				if !d.OK {
 					if d.Fit >= d.Floor-1e-9 {
 						t.Fatalf("vm %v ask %v used %v: refused with fit %v at or above floor %v (%s)", vmCPUs, ask, s.Host.CPU, d.Fit, d.Floor, d.Why)
@@ -231,7 +232,7 @@ func TestNativeNeedsTextHasNoAsk(t *testing.T) {
 	s := base()
 	s.Host.CPU = 9
 	for _, ask := range []float64{9, 4} {
-		d := Admission(s, nil, Pool{ask, gib}, OnHost, 85, t0)
+		d := GrantAdmission(s, nil, Pool{ask, gib}, OnHost, 85, t0)
 		if d.OK || strings.Contains(d.Why, "at least") || strings.Contains(d.Why, "asks") {
 			t.Errorf("ask %v: %q", ask, d.Why)
 		}
@@ -245,7 +246,7 @@ func TestOtherLoadMessageNeverPrintsFloorAboveCeiling(t *testing.T) {
 		s := base()
 		s.VMCap.CPU = vmCPUs
 		s.VM = Pool{CPU: vmCPUs}
-		d := Admission(s, nil, Pool{9, gib}, InVM, 85, t0)
+		d := GrantAdmission(s, nil, Pool{9, gib}, InVM, 85, t0)
 		if d.Kind != KindOtherCPU {
 			t.Fatalf("vm %v: kind %q (%s)", vmCPUs, d.Kind, d.Why)
 		}

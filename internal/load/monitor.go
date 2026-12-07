@@ -257,7 +257,7 @@ func (s *Slot) fill(sm sched.Sample) {
 		s.noteBusy(e.HostCPU, e.HostMem)
 	}
 	e.HostCapCPU, e.HostCapMem, e.VMCapCPU, e.VMCapMem = sm.HostCap.CPU, sm.HostCap.Mem, sm.VMCap.CPU, sm.VMCap.Mem
-	d := sched.Admission(sm, leases, s.ask, place, s.m.ceiling()*100, s.m.now())
+	d := sched.GrantAdmission(sm, leases, s.ask, place, s.m.ceiling()*100, s.m.now())
 	if !d.OK {
 		e.WouldDelay = d.Why
 	}

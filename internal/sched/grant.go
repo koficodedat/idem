@@ -7,59 +7,43 @@ import (
 	"time"
 )
 
-// The CPU floor (design §4.8.3): a container job is admitted with less CPU than it asks for, but not less than this.
+// This file is the CPU-granting admission of 0.3 (reduced grants and the CPU floor). Admission no longer uses any
+// of it; the load package still does until its callers move to Admission and lanes.
+
+// The CPU floor of 0.3: a container job was admitted with less CPU than it asked for, but not less than this.
 const (
 	// FloorShare is the part of the CPU ask a job must get at least.
-	FloorShare = 0.25 // Proposed (design §4.8.3)
+	FloorShare = 0.25
 	// FloorMinCPU is the floor in cores for any ask above it.
-	FloorMinCPU = 2.0 // Proposed (design §4.8.3)
-	// GrantStep is what a reduced CPU grant is rounded down to (design §4.8.3).
+	FloorMinCPU = 2.0
+	// GrantStep is what a reduced CPU grant is rounded down to.
 	GrantStep = 0.1
 )
 
-// QueuedPrefix starts the note of a job that is not first in the queue.
-const QueuedPrefix = "queued behind "
+// held is what a lease was granted and counts at during its ramp.
+func held(l Lease) Pool { return l.Grant }
 
-// Why kinds. A waiter's note repeats only when its kind or the holders change.
-const (
-	KindNoReading = "no-reading"
-	KindPressure  = "pressure"
-	KindSwap      = "swap"
-	KindCPU       = "cpu"
-	KindMem       = "mem"
-	KindOtherCPU  = "other-cpu"
-	KindOtherMem  = "other-mem"
-	// KindQueued is a job that is not first in line. The store gives it; Admission never does.
-	KindQueued = "queued"
-	// KindOversized is a memory ask (or, for a native run or `idem lock`, a CPU or memory ask) over the ceiling
-	// while a lease is held.
-	KindOversized = "oversized"
-)
-
-// tolerance absorbs float noise in comparisons: 10.2 − 7.95 is 2.2499999999999991, and that fits a 2.25 floor.
-const tolerance = 1e-9
-
-// Decision is the answer to "may this job start now, and with how much".
-type Decision struct {
-	OK bool
-	// Grant is set when OK. Its memory is the memory ask. Its CPU is the CPU ask when that fits, otherwise
-	// between Floor and Fit.
-	Grant Pool
-	// Floor is the least CPU the job may start with. Fit is min(ask, CPU headroom of each pool it loads),
-	// unrounded. For a native run or `idem lock` the floor is the whole ask.
-	Floor, Fit float64
-	// OtherCPU is the host's other load in cores, for the start line and messages.
-	OtherCPU float64
-	// OtherBelowFloor says other load alone leaves less than the floor (CPU) or the ask (memory) under the ceiling
-	// in some pool, so no idem job ending would let this one in.
-	OtherBelowFloor bool
-	// Kind and Why say why the job waits. Both are empty when OK, except that Why explains an admission of a job
-	// that exceeds the ceiling on its own.
-	Kind, Why string
+// inUseGrant is what each pool carries for GrantAdmission: what is measured, plus, for leases still inside the
+// ramp window, the CPU and memory they were granted that has not shown up yet.
+func inUseGrant(s Sample, leases []Lease, now time.Time) (host, vm Pool) {
+	host, vm = s.Host, s.VM
+	for _, l := range leases {
+		if now.Sub(l.Admitted) >= RampWindow {
+			continue
+		}
+		unseen := held(l).sub(l.Measured)
+		host = host.add(unseen)
+		if l.Place == InVM {
+			vm = vm.add(unseen)
+		}
+	}
+	return host, vm
 }
 
 // Floor is a CPU ask's floor: max(FloorShare × ask, FloorMinCPU), never more than the ask, and never more than
 // poolCeilingCPU, the ceiling of the smaller pool the job loads. poolCeilingCPU <= 0 means no cap.
+//
+// Deprecated: removed in Task 6.
 func Floor(askCPU, poolCeilingCPU float64) float64 {
 	f := math.Min(math.Max(FloorShare*askCPU, FloorMinCPU), askCPU)
 	if poolCeilingCPU > 0 {
@@ -86,7 +70,7 @@ func pools(s Sample, leases []Lease, place Place, ceiling float64, now time.Time
 	if place == InVM && (s.VMCap.CPU <= 0 || s.VMCap.Mem <= 0) {
 		return nil, "no capacity reading for the Docker VM"
 	}
-	host, vm := inUse(s, leases, now)
+	host, vm := inUseGrant(s, leases, now)
 	hostOther, vmOther := Other(s, leases)
 	mk := func(name string, used, other, capacity Pool) pool {
 		return pool{name, used, other, capacity.CPU * ceiling / 100, float64(capacity.Mem) * ceiling / 100}
@@ -98,6 +82,8 @@ func pools(s Sample, leases []Lease, place Place, ceiling float64, now time.Time
 }
 
 // FreeCPU is the smallest CPU headroom under the ceiling of the pools a job at place loads, never below zero.
+//
+// Deprecated: removed in Task 6.
 func FreeCPU(s Sample, leases []Lease, place Place, ceiling float64, now time.Time) float64 {
 	ps, why := pools(s, leases, place, ceiling, now)
 	if why != "" {
@@ -110,11 +96,13 @@ func FreeCPU(s Sample, leases []Lease, place Place, ceiling float64, now time.Ti
 	return math.Max(free, 0)
 }
 
-// Admission says whether a job asking for ask may start now at ceiling percent of each pool it loads, and with
-// what grant (design §4.8.3). A container job's memory is all or nothing; its CPU may be reduced to what fits, down
-// to its floor. A native run or `idem lock` (OnHost) gets no grant: CPU and memory are all or nothing on the host
-// pool, and an ask over the ceiling on its own is admitted only when no lease is held (§4.8.7).
-func Admission(s Sample, leases []Lease, ask Pool, place Place, ceiling float64, now time.Time) Decision {
+// GrantAdmission is the admission of 0.3: whether a job asking for ask may start now at ceiling percent of each
+// pool it loads, and with what grant. A container job's memory is all or nothing; its CPU may be reduced to what
+// fits, down to its floor. A native run or `idem lock` (OnHost) gets no grant: CPU and memory are all or nothing on
+// the host pool, and an ask over the ceiling on its own is admitted only when no lease is held. It reads no lanes.
+//
+// Deprecated: removed in Task 6. Admission decides by memory and the heavy lane.
+func GrantAdmission(s Sample, leases []Lease, ask Pool, place Place, ceiling float64, now time.Time) Decision {
 	hostOther, _ := Other(s, leases)
 	d := Decision{OtherCPU: hostOther.CPU}
 	ps, why := pools(s, leases, place, ceiling, now)
@@ -209,16 +197,6 @@ func Admission(s Sample, leases []Lease, ask Pool, place Place, ceiling float64,
 	return d.admit(g, "")
 }
 
-func (d Decision) wait(kind, why string) Decision {
-	d.OK, d.Grant, d.Kind, d.Why = false, Pool{}, kind, why
-	return d
-}
-
-func (d Decision) admit(grant Pool, why string) Decision {
-	d.OK, d.Grant, d.Kind, d.Why = true, grant, "", why
-	return d
-}
-
 // grantCPU is the CPU grant for an admitted job: the ask when it fits, otherwise fit rounded down to GrantStep and
 // raised to the floor. It is never above the ask.
 func grantCPU(ask, fit, floor float64) float64 {
@@ -269,6 +247,8 @@ func ceilStep(v float64) float64 {
 // ShowFloor prints a floor rounded up to GrantStep, so a message never shows less than the real floor: a 2.25
 // floor shows as "2.3". When that would exceed the pool's ceiling (a tiny VM: the floor is capped by the
 // ceiling), it prints two decimals, as showCeiling does for the ceiling. ceiling <= 0 means none.
+//
+// Deprecated: removed in Task 6.
 func ShowFloor(f, ceiling float64) string {
 	if ceiling > 0 && ceilStep(f) > printed(ceiling)+tolerance {
 		return fmt.Sprintf("%.2f", f)
