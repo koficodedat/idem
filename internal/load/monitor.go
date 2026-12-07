@@ -70,6 +70,7 @@ type Monitor struct {
 	verdicts map[string]sched.Verdict
 	last     sched.Sample
 	haveLast bool
+	lastAt   time.Time // when last was taken (m.now)
 	pollCtx  context.Context
 	pollStop context.CancelFunc
 	stop     chan struct{}
@@ -496,7 +497,7 @@ func (m *Monitor) pollOnce() {
 	if m.Take != nil {
 		sm, _ := m.Take(ctx) // partial readings are kept; Admission names what is missing
 		m.mu.Lock()
-		m.last, m.haveLast = sm, true
+		m.last, m.haveLast, m.lastAt = sm, true, m.now()
 		m.mu.Unlock()
 		for _, s := range snapshot() {
 			s.fill(sm)
@@ -704,6 +705,26 @@ func FactsFromLine(l metrics.Line) sched.JobFacts {
 		f.Exit = &code
 	}
 	return f
+}
+
+// HostFresh is how old the last host sample may be for HostCalm: twice the longest interval the hang rule allows
+// between its own reads (design §4.8.6). Sampling every 5 s, an older sample means the host or idem stalled.
+const HostFresh = 30 * time.Second
+
+// HostCalm reports whether the host's last sample shows memory pressure below critical and swap-out within the
+// admission gate (design §4.8.6, condition 5). A missing sample, or one older than HostFresh, is not calm. With no
+// host sampler (Take nil), or no scheduler, there is nothing to read: calm. Safe on a nil Monitor.
+func (m *Monitor) HostCalm() bool {
+	if !m.Enabled() || m.Take == nil {
+		return true
+	}
+	m.mu.Lock()
+	last, have, at := m.last, m.haveLast, m.lastAt
+	m.mu.Unlock()
+	if !have || m.now().Sub(at) > HostFresh {
+		return false
+	}
+	return last.MemPressure < sched.CriticalPressure && last.SwapOutBytesPerSec <= sched.SwapBlockBytesPerSec
 }
 
 // HostBusy reports whether the host was over the ceiling at any sample during this run.
