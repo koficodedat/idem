@@ -590,6 +590,14 @@ func (m *Monitor) Usage(job string) Usage {
 	return m.used[job]
 }
 
+// SetPGID records a host command's process group in the slot's lease (`idem lock`): a heavy lock lease whose idem
+// is gone is stale, and the next waiter stops that group (design §4.8.7). Safe on a nil Slot.
+func (s *Slot) SetPGID(pgid int) {
+	if s != nil && s.h != nil {
+		s.h.SetPGID(pgid)
+	}
+}
+
 // Done releases the lease and writes the job's metrics line. Safe on a nil Slot.
 func (s *Slot) Done(e JobEnd) {
 	if s == nil {

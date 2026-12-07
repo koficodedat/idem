@@ -27,6 +27,9 @@ type Holder struct {
 	Sha   string    `json:"sha"`
 	Job   string    `json:"job,omitempty"` // the scheduler's lease and ticket holders name their job (design §4.8)
 	Since time.Time `json:"since"`
+	// Heavy marks an `idem lock --heavy` holder: its lock lives only while its idem does, since the command's
+	// timeout dies with idem, and a waiter stops the group it leaves (design §4.8.7). Set on lock files only.
+	Heavy bool `json:"heavy,omitempty"`
 }
 
 const (
@@ -107,6 +110,18 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 		}
 		raw, _ := os.ReadFile(file)
 		holder := parse(raw)
+		if heavyGone(holder) {
+			// The holder's idem is gone and with it the command's timeout: stop what it left, then take the lock.
+			ReapGroup(holder.PGID, groupGrace)
+			if syscall.Kill(-holder.PGID, 0) == nil {
+				sleep(ctx, retryEvery) // a member outlived the reap; try again
+				continue
+			}
+			if removeStale(file, inode(st), raw) {
+				note(fmt.Sprintf("removed a stale %s lock (pid %d has exited; its command's process group was stopped)", name, holder.PID))
+			}
+			continue
+		}
 		if why := StaleReason(holder, time.Now(), alive, time.Since(st.ModTime())); why != "" {
 			if removeStale(file, inode(st), raw) {
 				note(fmt.Sprintf("removed a stale %s lock (%s)", name, why))
@@ -263,6 +278,19 @@ func SetPGID(dir, name string, pgid int) error {
 		return err
 	}
 	return os.Rename(tmp, file)
+}
+
+// groupGrace is how long a gone heavy holder's group gets between SIGTERM and SIGKILL.
+var groupGrace = 10 * time.Second
+
+// heavyGone reports an `idem lock --heavy` holder whose idem process is gone while its command's process group
+// may live on: stale whatever the group does (design §4.8.7).
+func heavyGone(h *Holder) bool {
+	if h == nil || !h.Heavy || h.PGID <= 0 || h.PID <= 0 {
+		return false
+	}
+	err := syscall.Kill(h.PID, 0)
+	return err != nil && !errors.Is(err, syscall.EPERM)
 }
 
 // ReapGroup stops whatever is left of a process group: SIGTERM, SIGKILL after grace, and returns once no member

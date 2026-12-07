@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -113,6 +115,79 @@ func TestAcquireReplacesStaleLock(t *testing.T) {
 	defer release()
 	if len(notes) == 0 || !strings.Contains(notes[0], "removed a stale e2e lock") {
 		t.Errorf("notes %v", notes)
+	}
+}
+
+// sleepGroup starts `sleep 30` as the leader of its own process group, killed with the test.
+func sleepGroup(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); <-exited })
+	return cmd.Process.Pid
+}
+
+func groupLives(pgid int) bool { return syscall.Kill(-pgid, 0) == nil }
+
+// Design §4.8.7: an `idem lock --heavy` holder whose idem is gone is stale whatever its process group does: the
+// command's timeout died with idem. The next waiter for the lock stops the group, then takes the lock. A plain
+// holder's lock is held while its group lives, as before.
+func TestHeavyHolderGoneStopsItsGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	old := groupGrace
+	groupGrace = 100 * time.Millisecond
+	t.Cleanup(func() { groupGrace = old })
+	// The holder rule `idem lock` uses: its pid, or a member of its command's process group.
+	alive := func(h Holder) bool { return pidAlive(h) || (h.PGID > 0 && groupLives(h.PGID)) }
+
+	plain := t.TempDir()
+	pg := sleepGroup(t)
+	writeHolder(t, plain, Holder{PID: 1 << 30, PGID: pg, RunID: "gone", Since: time.Now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if release, err := Acquire(ctx, plain, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, alive, nil); err == nil {
+		release()
+		t.Fatal("took a plain lock whose command still runs")
+	}
+	if !groupLives(pg) {
+		t.Error("stopped a plain holder's group")
+	}
+
+	heavy := t.TempDir()
+	hg := sleepGroup(t)
+	writeHolder(t, heavy, Holder{PID: 1 << 30, PGID: hg, RunID: "gone", Heavy: true, Since: time.Now()})
+	var notes []string
+	hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer hcancel()
+	release, err := Acquire(hctx, heavy, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, alive, func(s string) { notes = append(notes, s) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if groupLives(hg) {
+		t.Error("the heavy holder's group still runs")
+	}
+	if len(notes) == 0 || !strings.Contains(notes[0], "removed a stale e2e lock (pid 1073741824 has exited; its command's process group was stopped)") {
+		t.Errorf("notes %q", notes)
+	}
+}
+
+// A heavy holder whose idem lives keeps its lock.
+func TestHeavyHolderAliveKeepsItsLock(t *testing.T) {
+	dir := t.TempDir()
+	writeHolder(t, dir, Holder{PID: os.Getpid(), PGID: 1 << 30, RunID: "other", Heavy: true, Since: time.Now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if release, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, pidAlive, nil); err == nil {
+		release()
+		t.Fatal("took a lock whose heavy holder lives")
 	}
 }
 

@@ -84,7 +84,8 @@ idem report --since 7d  # per repo and job: lane, durations, CPU work, not-teste
 `~/.config/idem/config.yml` (all optional): `scheduler: off|observe|enforce` (default `observe`), `ceiling: 85`,
 `queue: 15m`, `heavy-lane: 1`. In `.idem.yml` a job may set `heavy: true|false`, `hang: 3m|off` and
 `weight: {mem: 4g}` (the `cpu` part of `weight` is ignored since 0.4). `idem lock <name> --heavy --mem 4g -- cmd`
-does the same for a host command. Design §4.8.
+does the same for a host command, with a timeout (`--timeout`, default 5m): at it idem stops the command's process
+group and exits 3. Design §4.8.
 
 ## Post-deploy targets
 
