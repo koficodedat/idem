@@ -12,8 +12,9 @@ package app
 // Safety rules (the test enforces the first four before any case starts):
 //   - It stops at once (a failure, not a skip) when `idem load` against the REAL state directory shows a lease or a
 //     waiter, when the host has fewer than 4 CPUs, when a `yes` process or a container labeled idem.run already
-//     exists, or when Docker does not answer. Reading the real state is the only thing it does there. It reads the
-//     real state again before each case and stops if a real run started meanwhile.
+//     exists, or when Docker does not answer. Running `idem load` on the real state is the only thing it does there;
+//     like any `idem load`, that removes the lease files of holders that are gone, as the next real run would. It
+//     runs it again before each case and stops if a real run started meanwhile.
 //   - It removes only the containers and volumes whose idem.pid label names an idem it started, never a real run's.
 //   - Everything it runs uses an isolated HOME, XDG_STATE_HOME, XDG_CONFIG_HOME and XDG_CACHE_HOME under a temp
 //     directory, so it never reads or writes the owner's idem state, config, records or metrics. (Docker's own config
@@ -262,8 +263,8 @@ func soakRemoveLabeled() {
 	}
 }
 
-// soakRealIdle stops the soak when `idem load` against the REAL state directory shows a lease or a waiter. It reads
-// that state and changes nothing.
+// soakRealIdle stops the soak when `idem load` against the REAL state directory shows a lease or a waiter. That
+// `idem load` changes nothing but the lease files of holders that are gone, which it removes as any run would.
 func soakRealIdle(t *testing.T, why string) {
 	t.Helper()
 	out, err := exec.Command(idemBin, "load", "--json").Output()
@@ -693,8 +694,9 @@ func TestSoak(t *testing.T) {
 			if !h.NotStarted && !h.Cancelled && h.Stop == "" {
 				wins = append(wins, win{n, h.At.Add(-time.Duration(h.DurMs) * time.Millisecond), h.At})
 			}
-			// Admissions are spaced machine-wide (design §4.8.3): with three light jobs asking at once, the last
-			// starts two turns after the first, plus a machine sample each.
+			// Admissions are spaced machine-wide (design §4.8.3): the first burst is one heavy and three light
+			// admissions, so the last light job may start three turns after the first admission, plus a machine sample
+			// each. The bound allows three turns of spacing plus 5 s each.
 			l := repos[i].job("light"+n, since)
 			if l.WaitedFor == load.WaitedHeavy {
 				t.Errorf("light job of %s waited for the heavy lane", n)
