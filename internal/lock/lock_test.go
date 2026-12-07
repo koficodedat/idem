@@ -17,6 +17,28 @@ import (
 
 func pidAlive(h Holder) bool { return h.PID == os.Getpid() || h.PID == 1 }
 
+// Design §4.8.5: a job still waiting for a lock when the run ends names who holds it, as "beta e2e @ 3f1c2ab".
+func TestHeldNamesTheHolder(t *testing.T) {
+	dir := t.TempDir()
+	if h := Held(dir, "e2e"); h != nil {
+		t.Errorf("no lock: %+v", h)
+	}
+	rel, err := Acquire(context.Background(), dir, "e2e", Holder{PID: os.Getpid(), RunID: "R", Repo: "beta", Job: "e2e", Sha: "3f1c2ab9d0"}, pidAlive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	h := Held(dir, "e2e")
+	if h == nil || h.Name() != "beta e2e @ 3f1c2ab" {
+		t.Errorf("holder %+v", h)
+	}
+	for want, h := range map[string]Holder{"another run": {}, "gamma": {Repo: "gamma"}, "gamma @ deadbee": {Repo: "gamma", Sha: "deadbeef"}} {
+		if got := h.Name(); got != want {
+			t.Errorf("%+v: %q, want %q", h, got, want)
+		}
+	}
+}
+
 func TestStaleReason(t *testing.T) {
 	now := time.Now()
 	live := &Holder{PID: os.Getpid(), Since: now.Add(-time.Minute)}

@@ -165,6 +165,31 @@ func parse(raw []byte) *Holder {
 	return &h
 }
 
+// Held is the holder lock name under dir records now, or nil when it is free or its file can't be read. A job still
+// waiting for the lock when its run ends names it (design §4.8.5).
+func Held(dir, name string) *Holder {
+	raw, err := os.ReadFile(Path(dir, name))
+	if err != nil {
+		return nil
+	}
+	return parse(raw)
+}
+
+// Name names the holder for a message: "beta e2e @ 3f1c2ab", its repo, job and commit as far as it records them.
+func (h Holder) Name() string {
+	s := h.Repo
+	if s == "" {
+		s = "another run"
+	}
+	if h.Job != "" {
+		s += " " + h.Job
+	}
+	if h.Sha != "" {
+		s += " @ " + short(h.Sha)
+	}
+	return s
+}
+
 var lockName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 func nonce() string {
