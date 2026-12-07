@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1154,8 +1155,65 @@ func TestMemoryRetryCutShortIsNotNotStarted(t *testing.T) {
 	o := Options{Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", RunID: "R", LogDir: t.TempDir(), LockDir: t.TempDir(),
 		View: &ui.Plain{W: io.Discard}, Monitor: mon, Native: true, Alive: func(lock.Holder) bool { return true }, abort: func(error) {}}
 	r := runJob(ctx, o, &oomThenEndExec{end: cancel}, cfg.Jobs["a"])
-	if r.NotStarted || r.OK || !r.Resource || !strings.Contains(r.Reason, "out of memory") {
+	if r.NotStarted || r.OK || !strings.Contains(r.Reason, "out of memory") {
 		t.Errorf("%+v: want the first attempt's memory kill, not a job that never started", r)
+	}
+	// In enforce one memory kill is never the verdict (design §4.8.6): the job is not tested.
+	if r.Resource || r.Verdict() != sched.VerdictNotTested {
+		t.Errorf("%+v: verdict %s, want not tested", r, r.Verdict())
+	}
+}
+
+// killOnceExec is killed for memory on its first step and passes after that; killed says the kill happened.
+type killOnceExec struct {
+	killed atomic.Bool
+}
+
+func (f *killOnceExec) step(context.Context, *config.Job, int, config.Step, io.Writer) (int, error) {
+	if f.killed.CompareAndSwap(false, true) {
+		return 137, &oomError{limit: 1 << 30}
+	}
+	return 0, nil
+}
+
+func (f *killOnceExec) finish(context.Context, *config.Job, bool) (map[string]string, error) {
+	return nil, nil
+}
+
+// In enforce a memory-killed job whose retry waits for memory until limits.run falls is not tested, not failed: one
+// kill is never the verdict (design §4.8.6). The run exits 3, and the reason keeps the kill.
+func TestRetryKeptFromStartingByTheDeadlineIsNotTested(t *testing.T) {
+	ex := &killOnceExec{}
+	take := func(context.Context) (sched.Sample, error) {
+		s := roomFor(4)
+		if ex.killed.Load() {
+			s.MemPressure = sched.CriticalPressure // the retry waits for memory
+		}
+		return s, nil
+	}
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	defer mon.Finish(load.RunEnd{})
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	var s *Session
+	var once sync.Once
+	o.View = &onWaitView{Plain: ui.Plain{W: io.Discard}, on: func(string) {
+		if ex.killed.Load() {
+			once.Do(func() { s.cancelRun(runDeadline{9 * time.Minute}) })
+		}
+	}}
+	s = fakeSession(t, o, ex)
+	res, err := s.RunJobs(context.Background(), nil)
+	if !errors.Is(err, ErrRunDeadline) {
+		t.Fatalf("err = %v, want the run deadline", err)
+	}
+	j := jobNamed(res, "a")
+	if f := res.Failed([]string{"a"}); len(f) != 0 {
+		t.Errorf("failed %v: one memory kill in enforce was posted as a failure", f)
+	}
+	if j.Resource || j.NotStarted || j.Verdict() != sched.VerdictNotTested || j.StoppedBy != StopRunDeadline ||
+		!strings.Contains(j.Reason, "out of memory") || !strings.Contains(j.Reason, "the retry never started") {
+		t.Errorf("%+v: verdict %s, want not tested with the kill in its reason", j, j.Verdict())
 	}
 }
 

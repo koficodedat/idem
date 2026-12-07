@@ -120,6 +120,7 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
 	timeout := "{a: {timeout: 50ms, steps: [{run: x}]}}"
 	plain := "{a: {steps: [{run: x}]}}"
+	waits := &killOnceExec{}
 	cases := []struct {
 		name    string
 		enforce bool
@@ -127,8 +128,9 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 		jobs    string
 		session bool // run every job of jobs in a session, not job a alone
 		ex      executor
-		cause   error // ends the run while the step works; nil: it goes on
-		ended   bool  // the run had ended before the job could start
+		cause   error         // ends the run while the step works; nil: it goes on
+		ended   bool          // the run had ended before the job could start
+		retry   *killOnceExec // enforce: after this executor's memory kill, the machine never has memory for the retry
 		want    sched.Verdict
 		wantRun string // the run line's outcome, when set
 	}{
@@ -152,6 +154,8 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 			ex:   &seqExec{codes: []int{137, 125}, errs: []error{&oomError{limit: 1 << 30}, &docker.StartError{Code: 125, Msg: "boom"}}},
 			want: sched.VerdictNotTested},
 		{name: "refused for room", enforce: true, noRoom: true, ex: trapExec{}, want: sched.VerdictNotTested},
+		{name: "memory kill, the run deadline kept the retry from starting", retry: waits, ex: waits,
+			cause: runDeadline{time.Minute}, want: sched.VerdictNotTested},
 		{name: "a memory kill beside a failure", session: true, jobs: "{a: {steps: [{run: x}]}, b: {steps: [{run: x}]}}",
 			ex:   byJobExec{"a": {code: 137, stepErr: &oomError{limit: 1 << 30}}, "b": {code: 1}},
 			want: sched.VerdictResource, wantRun: sched.OutcomeResource},
@@ -169,6 +173,14 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer h.Release()
+			case c.retry != nil:
+				mon, _ = enforceMon(t, func(context.Context) (sched.Sample, error) {
+					s := roomFor(4)
+					if c.retry.killed.Load() {
+						s.MemPressure = sched.CriticalPressure
+					}
+					return s, nil
+				}, 20*time.Second)
 			case c.enforce:
 				mon, _ = enforceMon(t, take, 5*time.Second)
 			}
@@ -220,7 +232,13 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 			}
 			// Each job's result has the verdict its last line records; job a's is the one this case is about.
 			for _, r := range results {
-				if got, rec := r.Verdict(), recorded[last[r.Name].Outcome]; got != rec {
+				// A retry that never started writes no line: the last line is the first attempt's kill, which it
+				// records truly. The job's verdict is not that line's.
+				if c.retry != nil {
+					if last[r.Name].Outcome != sched.OutcomeResource || !last[r.Name].OOM {
+						t.Errorf("%s: last line %+v, want the first attempt's memory kill", r.Name, last[r.Name])
+					}
+				} else if got, rec := r.Verdict(), recorded[last[r.Name].Outcome]; got != rec {
 					t.Errorf("%s: result %s, last line %s: %+v", r.Name, got, last[r.Name].Outcome, r)
 				}
 				if r.Name == "a" && r.Verdict() != c.want {

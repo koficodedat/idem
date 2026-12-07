@@ -590,6 +590,14 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				if errors.As(err, &busy) {
 					o.refuse(&r, busy)
 					r.NotStarted = false
+				} else {
+					// The run ended while the retry waited for the machine. In enforce one memory kill is never the
+					// verdict (design §4.8.6): the job is not tested, and its reason keeps the kill.
+					r.Resource, r.StoppedBy = false, runStop(ctx)
+					if r.StoppedBy == StopRunDeadline {
+						r.Stop = StopRunDeadline
+					}
+					r.Reason += "; the retry never started: run stopped: " + context.Cause(ctx).Error()
 				}
 			case errors.As(err, &busy):
 				o.refuse(&r, busy)
