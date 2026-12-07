@@ -88,6 +88,11 @@ func TestCheckHealthExpect(t *testing.T) {
 		{"int equals float", `{"v":2.0,"sha":"9a0b1c2"}`, map[string]any{"v": 2}, true, ""},
 		{"number mismatch", `{"v":3,"sha":"9a0b1c2"}`, map[string]any{"v": 2}, false, `health field "v" is 3, want 2`},
 		{"string is not a number", `{"v":"2","sha":"9a0b1c2"}`, map[string]any{"v": 2}, false, `health field "v" is "2", want 2`},
+		{"float equals float", `{"v":1.5,"sha":"9a0b1c2"}`, map[string]any{"v": 1.5}, true, ""},
+		{"exponent equals int", `{"v":1e3,"sha":"9a0b1c2"}`, map[string]any{"v": 1000}, true, ""},
+		// Above 2^53 a float64 rounds 9007199254740993 to its neighbor: integers compare exactly.
+		{"large int neighbor", `{"v":9007199254740992,"sha":"9a0b1c2"}`, map[string]any{"v": 9007199254740993}, false, `"v" is 9007199254740992, want 9007199254740993`},
+		{"large int equal", `{"v":9007199254740993,"sha":"9a0b1c2"}`, map[string]any{"v": 9007199254740993}, true, ""},
 		{"two fields", `{"ok":true,"db":"up","sha":"9a0b1c2"}`, map[string]any{"ok": true, "db": "up"}, true, ""},
 		{"first field in order fails", `{"ok":false,"db":"down","sha":"9a0b1c2"}`, map[string]any{"ok": true, "db": "up"}, false, `"db" is "down"`},
 	}
@@ -109,6 +114,18 @@ func TestCheckHealthExpectBoundsWhatItSaw(t *testing.T) {
 	_, msg = CheckHealth([]byte(`{"ok":"`+strings.Repeat("z", 200)+`"}`), "sha", map[string]any{"ok": true}, strings.Repeat("9", 40))
 	if strings.Count(msg, "z") > 40 || !strings.Contains(msg, `"…`) {
 		t.Errorf("message %q: want the string quoted and cut", msg)
+	}
+	// A field name comes from the config and may be long: it is cut too, missing or different.
+	long := strings.Repeat("k", 500)
+	for _, body := range []string{`{"sha":"9999999"}`, `{"` + long + `":false,"sha":"9999999"}`} {
+		_, msg = CheckHealth([]byte(body), "sha", map[string]any{long: true}, strings.Repeat("9", 40))
+		if strings.Count(msg, "k") > 40 || !strings.Contains(msg, `"…`) {
+			t.Errorf("message %q: want the field name quoted and cut", msg)
+		}
+	}
+	_, msg = CheckHealth([]byte(`{"sha":"9999999"}`), long, nil, strings.Repeat("9", 40))
+	if strings.Count(msg, "k") > 40 {
+		t.Errorf("message %q: want the sha field name cut", msg)
 	}
 }
 

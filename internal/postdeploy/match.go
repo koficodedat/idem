@@ -1,9 +1,11 @@
 package postdeploy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
@@ -63,29 +65,32 @@ func capture(re *regexp.Regexp, b []byte) (string, bool) {
 // name order: a site that says it is not ok says the most.
 func CheckHealth(body []byte, field string, expect map[string]any, sha string) (ok bool, msg string) {
 	var parsed any
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber() // numbers compare exactly, never through a rounded float64
+	if err := dec.Decode(&parsed); err != nil || dec.More() {
 		return false, "health response is not JSON"
 	}
 	doc, isObject := parsed.(map[string]any)
 	if !isObject {
 		return false, "health response is not a JSON object"
 	}
+	// Field names come from the config and may be long: messages quote them cut, like text from the site.
 	for _, k := range slices.Sorted(maps.Keys(expect)) {
 		got, found := doc[k]
 		switch {
 		case !found:
-			return false, fmt.Sprintf("health response has no %q field", k)
+			return false, fmt.Sprintf("health response has no %s field", quote(k))
 		case !sameJSON(got, expect[k]):
-			return false, fmt.Sprintf("health field %q is %s, want %s", k, shown(got), shown(expect[k]))
+			return false, fmt.Sprintf("health field %s is %s, want %s", quote(k), shown(got), shown(expect[k]))
 		}
 	}
 	v, found := doc[field]
 	if !found {
-		return false, fmt.Sprintf("health response has no %q field", field)
+		return false, fmt.Sprintf("health response has no %s field", quote(field))
 	}
 	s, isStr := v.(string)
 	if !isStr {
-		return false, fmt.Sprintf("health field %q is not a string", field)
+		return false, fmt.Sprintf("health field %s is not a string", quote(field))
 	}
 	switch {
 	case len(s) < 7:
@@ -96,20 +101,27 @@ func CheckHealth(body []byte, field string, expect map[string]any, sha string) (
 	return true, ""
 }
 
-// sameJSON reports whether a decoded JSON value equals an expected one from the config: a bool, a string or a number
-// (an int from YAML equals the same float64 from JSON).
+// sameJSON reports whether a decoded JSON value (numbers as json.Number) equals an expected one from the config: a
+// bool, a string or a number. Numbers compare by exact value, so 2 equals 2.0 and 1e3 equals 1000, but no integer
+// equals its rounded neighbor.
 func sameJSON(got, want any) bool {
-	switch w := want.(type) {
+	var w *big.Rat
+	switch x := want.(type) {
 	case int:
-		g, isNum := got.(float64)
-		return isNum && g == float64(w)
+		w = big.NewRat(int64(x), 1)
 	case float64:
-		g, isNum := got.(float64)
-		return isNum && g == w
+		w = new(big.Rat).SetFloat64(x)
 	case bool, string:
 		return got == want
+	default:
+		return false
 	}
-	return false
+	n, isNum := got.(json.Number)
+	if !isNum || w == nil {
+		return false
+	}
+	g, parsed := new(big.Rat).SetString(n.String())
+	return parsed && g.Cmp(w) == 0
 }
 
 // shown is a JSON value for a message: a string quoted, anything else as JSON; either cut to maxQuoted characters.
