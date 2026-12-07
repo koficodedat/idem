@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -48,8 +49,56 @@ type TargetStep struct {
 	Run   string
 }
 
-// Wait holds until a condition is true. Exactly one field is set.
-type Wait struct{ Workflow, Comment, URL, Run string }
+// Wait holds until a condition is true. Exactly one of Workflow, Comment, URL and Run is set. Author goes with
+// Comment, and only with it: the logins whose comment counts.
+type Wait struct {
+	Workflow, Comment, URL, Run string
+	Author                      Logins
+}
+
+// Logins is one GitHub login or a list of them. In YAML it is a string or a sequence of strings.
+type Logins []string
+
+// UnmarshalYAML takes one login or a list. Each must be a YAML string: author: true would otherwise become the
+// login "true".
+func (l *Logins) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		s, err := loginNode(n)
+		if err != nil {
+			return err
+		}
+		*l = Logins{s}
+		return nil
+	case yaml.SequenceNode:
+		out := make(Logins, 0, len(n.Content))
+		for _, e := range n.Content {
+			if e.Kind != yaml.ScalarNode {
+				return errors.New("author: one login or a list of logins")
+			}
+			s, err := loginNode(e)
+			if err != nil {
+				return err
+			}
+			out = append(out, s)
+		}
+		*l = out
+		return nil
+	}
+	return errors.New("author: one login or a list of logins")
+}
+
+// loginNode is a scalar's value if YAML reads it as a string.
+func loginNode(n *yaml.Node) (string, error) {
+	if n.ShortTag() != "!!str" {
+		return "", fmt.Errorf("author: %s is not a string: quote the login, as in author: \"%s\"", n.Value, n.Value)
+	}
+	return n.Value, nil
+}
+
+// login is a GitHub login: a user's or organization's (letters, digits, '-', and '_' for a managed user), or an
+// app's, which ends in "[bot]" (in any case, as logins are compared).
+var login = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}(?i:\[bot\])?$`)
 
 // Match checks that the hosted site is this commit's. At least one field is set; every one set must match.
 type Match struct {
@@ -61,8 +110,12 @@ type Match struct {
 // Entry compares the first capture group of Pattern over File and over the hosted page.
 type Entry struct{ File, Pattern string }
 
-// Health reads a JSON field (default "sha") from Path on the hosted site.
-type Health struct{ Path, Field string }
+// Health reads a JSON object from Path on the hosted site. Its Field (default "sha") must name this commit, and each
+// field of Expect must be there and equal its value: a bool, a number or a string, with its type.
+type Health struct {
+	Path, Field string
+	Expect      map[string]any
+}
 
 // DefaultHealthField is the JSON field a Health check reads when none is set.
 const DefaultHealthField = "sha"
@@ -307,6 +360,24 @@ func validateWait(at string, w *Wait, on string) error {
 	if w.Comment != "" && on != "pull_request" {
 		return fmt.Errorf("%s.comment: only allowed with on: pull_request", at)
 	}
+	return validateAuthor(at+".author", w)
+}
+
+// validateAuthor requires an author on a comment wait: anyone who can comment on the pull request could post the
+// text, and a comment releases the wait.
+func validateAuthor(at string, w *Wait) error {
+	switch {
+	case w.Comment == "" && len(w.Author) > 0:
+		return fmt.Errorf("%s: only goes with comment", at)
+	case w.Comment != "" && len(w.Author) == 0:
+		return fmt.Errorf("%s: required with comment: name the login that posts it, as in author: \"github-actions[bot]\" "+
+			"for a workflow's GITHUB_TOKEN, since anyone who can comment on the pull request can post the text", at)
+	}
+	for _, a := range w.Author {
+		if !login.MatchString(a) {
+			return fmt.Errorf("%s: %q is not a GitHub login (letters, digits, '-' and '_', and [bot] at the end for an app)", at, a)
+		}
+	}
 	return nil
 }
 
@@ -326,8 +397,51 @@ func validateMatch(at string, m *Match) error {
 			return fmt.Errorf("%s.entry.pattern: needs a capture group", at)
 		}
 	}
-	if m.Health != nil && !strings.HasPrefix(m.Health.Path, "/") {
-		return fmt.Errorf("%s.health.path: %q must start with /", at, m.Health.Path)
+	if m.Health != nil {
+		if !strings.HasPrefix(m.Health.Path, "/") {
+			return fmt.Errorf("%s.health.path: %q must start with /", at, m.Health.Path)
+		}
+		return validateExpect(at+".health.expect", m.Health.Expect)
+	}
+	return nil
+}
+
+// maxExactFloat is 2^53: from there a float64 no longer holds every whole number, so the value YAML read may not be
+// the one written.
+const maxExactFloat = 1 << 53
+
+// checkExpectFloat refuses a float that cannot compare safely with a JSON number.
+func checkExpectFloat(v float64) error {
+	switch {
+	case math.IsInf(v, 0) || math.IsNaN(v):
+		return errors.New("not a finite number: a JSON number is always finite; quote it if the site sends a string")
+	case math.Abs(v) >= maxExactFloat && v == math.Trunc(v):
+		return errors.New("a whole number this large loses digits as a float: write it as an integer, or quote it if the site sends a string")
+	}
+	return nil
+}
+
+// validateExpect allows top-level fields with scalar values only: a value is compared, never searched.
+func validateExpect(at string, expect map[string]any) error {
+	if expect == nil {
+		return nil
+	}
+	if len(expect) == 0 {
+		return fmt.Errorf("%s: name at least one field, as in expect: { ok: true }, or leave expect out", at)
+	}
+	for _, k := range slices.Sorted(maps.Keys(expect)) {
+		if k == "" {
+			return fmt.Errorf("%s: a field name is empty", at)
+		}
+		switch v := expect[k].(type) {
+		case bool, string, int:
+		case float64:
+			if err := checkExpectFloat(v); err != nil {
+				return fmt.Errorf("%s.%s: %w", at, k, err)
+			}
+		default:
+			return fmt.Errorf("%s.%s: want true, false, a number or a string", at, k)
+		}
 	}
 	return nil
 }

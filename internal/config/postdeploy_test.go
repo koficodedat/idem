@@ -19,7 +19,7 @@ const pdExample = head + pdJobs + `post-deploy:
     hint: See the runbook
     steps:
       - wait: { workflow: ci.yml }
-      - wait: { comment: "Preview (commit {sha7})" }
+      - wait: { comment: "Preview (commit {sha7})", author: "github-actions[bot]" }
       - jobs: [build]
       - match: { entry: { file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)' }, health: { path: /api/health } }
       - jobs: [e2e-hosted]
@@ -53,7 +53,7 @@ func TestPostDeployExampleParses(t *testing.T) {
 		Timeout: DefaultTargetTimeout, Hint: "See the runbook",
 		Steps: []TargetStep{
 			{Kind: KindWait, Wait: &Wait{Workflow: "ci.yml"}},
-			{Kind: KindWait, Wait: &Wait{Comment: "Preview (commit {sha7})"}},
+			{Kind: KindWait, Wait: &Wait{Comment: "Preview (commit {sha7})", Author: Logins{"github-actions[bot]"}}},
 			{Kind: KindJobs, Jobs: []string{"build"}},
 			{Kind: KindMatch, Match: &Match{
 				Entry:  &Entry{File: "dist/index.html", Pattern: pattern},
@@ -110,7 +110,32 @@ func TestPostDeployErrors(t *testing.T) {
 		{"no steps", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n"), "post-deploy.alpha.steps: "},
 		{"wait two kinds", pdTarget(pdJobs, ok+"      - wait: {workflow: a.yml, run: x}\n"), "post-deploy.alpha.steps[1].wait: set exactly one"},
 		{"wait none", pdTarget(pdJobs, ok+"      - wait: {}\n"), "post-deploy.alpha.steps[1].wait: set exactly one"},
-		{"comment on push", pdTarget(pdJobs, okPush+"      - wait: {comment: hi}\n"), "post-deploy.alpha.steps[1].wait.comment: "},
+		{"comment on push", pdTarget(pdJobs, okPush+"      - wait: {comment: hi, author: \"alpha-bot[bot]\"}\n"), "post-deploy.alpha.steps[1].wait.comment: "},
+		// Anyone who can comment on the pull request could post the text: the step must say whose comment counts.
+		{"comment without author", pdTarget(pdJobs, ok+"      - wait: {comment: hi}\n"), "post-deploy.alpha.steps[1].wait.author: required with comment"},
+		{"comment without author says what to add", pdTarget(pdJobs, ok+"      - wait: {comment: hi}\n"), `author: "github-actions[bot]"`},
+		{"comment with null author", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: null}\n"), "post-deploy.alpha.steps[1].wait.author: required with comment"},
+		{"comment with no authors", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: []}\n"), "post-deploy.alpha.steps[1].wait.author: required with comment"},
+		{"author without comment", pdTarget(pdJobs, ok+"      - wait: {workflow: ci.yml, author: alpha}\n"), "post-deploy.alpha.steps[1].wait.author: only goes with comment"},
+		{"author not a login", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: \"alpha beta\"}\n"), `post-deploy.alpha.steps[1].wait.author: "alpha beta" is not a GitHub login`},
+		{"author empty login", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: [alpha, \"\"]}\n"), `post-deploy.alpha.steps[1].wait.author: "" is not a GitHub login`},
+		{"author placeholder", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: \"{pr}\"}\n"), `post-deploy.alpha.steps[1].wait.author: "{pr}" is not a GitHub login`},
+		{"expect empty", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {}}}\n"), "post-deploy.alpha.steps[0].match.health.expect: name at least one field"},
+		{"expect a list", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: [ok]}}\n"), "post-deploy.alpha.steps[0]: match: "},
+		{"expect a nested value", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: {a: 1}}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
+		{"expect a list value", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: [1]}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
+		{"expect null", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {ok: null}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.ok: want true, false, a number or a string`},
+		{"expect empty key", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {\"\": true}}}\n"), `post-deploy.alpha.steps[0].match.health.expect: a field name is empty`},
+		// A value that can never compare safely with a JSON number is refused with what to write instead.
+		{"expect inf", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: .inf}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.v: not a finite number`},
+		{"expect nan", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: .nan}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.v: not a finite number`},
+		{"expect huge float", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: 9007199254740993.0}}}\n"), `post-deploy.alpha.steps[0].match.health.expect.v: a whole number this large`},
+		{"expect huge float says what to write", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /h, expect: {v: 1e300}}}\n"), `write it as an integer, or quote it if the site sends a string`},
+		// author: true would otherwise become the login "true": a login is a string.
+		{"author a bool", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: true}\n"), `post-deploy.alpha.steps[1]: wait: author: true is not a string: quote the login`},
+		{"author a number", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: 123}\n"), `author: 123 is not a string: quote the login`},
+		{"author list with a bool", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: [alpha, yes, false]}\n"), `author: false is not a string: quote the login`},
+		{"author mapping", pdTarget(pdJobs, ok+"      - wait: {comment: hi, author: {login: alpha}}\n"), "post-deploy.alpha.steps[1]: wait: author: one login or a list of logins"},
 		{"match none", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {}\n"), "post-deploy.alpha.steps[0].match: "},
 		{"bad pattern", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {entry: {file: a, pattern: '('}}\n"), "post-deploy.alpha.steps[0].match.entry.pattern: "},
 		{"no capture group", pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {entry: {file: a, pattern: 'abc'}}\n"), "capture group"},
@@ -163,6 +188,53 @@ func TestPostDeployWaitURLValid(t *testing.T) {
 	y := pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - wait: {url: \"https://{sha7}.example.dev/up\"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
 	if _, err := Parse([]byte(y)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// expect keeps each value's YAML type: true is a bool, "true" a string, 2 a number.
+func TestPostDeployHealthExpect(t *testing.T) {
+	y := pdTarget(pdJobs, "    on: push\n    url: https://example.dev\n    steps:\n      - match: {health: {path: /api/health, field: build, expect: {ok: true, status: \"true\", v: 2, w: 1.5}}}\n      - jobs: [e2e-hosted]\n")
+	c, err := Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &Health{Path: "/api/health", Field: "build", Expect: map[string]any{"ok": true, "status": "true", "v": 2, "w": 1.5}}
+	if got := c.Targets["alpha"].Steps[0].Match.Health; !reflect.DeepEqual(got, want) {
+		t.Errorf("health = %#v, want %#v", got, want)
+	}
+}
+
+// author is one login or a list; an app keeps its [bot] suffix.
+func TestPostDeployCommentAuthorForms(t *testing.T) {
+	for _, tc := range []struct {
+		author string
+		want   Logins
+	}{
+		{`"github-actions[bot]"`, Logins{"github-actions[bot]"}},
+		{"Alpha-Bot", Logins{"Alpha-Bot"}},
+		{`"Deploy-Bot[BOT]"`, Logins{"Deploy-Bot[BOT]"}}, // compared without regard to case, suffix too
+		{`"123"`, Logins{"123"}},
+		{`[alpha, "true", yes]`, Logins{"alpha", "true", "yes"}}, // yes is a string in YAML 1.2
+		{`[alpha, "beta-ci[bot]", gamma_corp]`, Logins{"alpha", "beta-ci[bot]", "gamma_corp"}},
+	} {
+		y := pdTarget(pdJobs, "    on: pull_request\n    url: https://example.dev\n    steps:\n      - wait: {comment: hi, author: "+tc.author+"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
+		c, err := Parse([]byte(y))
+		if err != nil {
+			t.Errorf("author %s: %v", tc.author, err)
+			continue
+		}
+		if got := c.Targets["alpha"].Steps[0].Wait.Author; !slices.Equal(got, tc.want) {
+			t.Errorf("author %s = %q, want %q", tc.author, got, tc.want)
+		}
+	}
+	// In block style a [bot] login needs no quotes; in a flow mapping ({...}) YAML needs them.
+	y := pdTarget(pdJobs, "    on: pull_request\n    url: https://example.dev\n    steps:\n      - wait:\n          comment: hi\n          author: github-actions[bot]\n"+goodMatch+"      - jobs: [e2e-hosted]\n")
+	c, err := Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Targets["alpha"].Steps[0].Wait.Author; !slices.Equal(got, Logins{"github-actions[bot]"}) {
+		t.Errorf("block author = %q", got)
 	}
 }
 

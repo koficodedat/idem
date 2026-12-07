@@ -279,19 +279,32 @@ func (c *Client) Pull(ctx context.Context, owner, repo string, number int) (Pull
 	return out, err
 }
 
-// IssueComments lists the bodies of every comment on an issue or pull request, following pages (up to 1,000).
-func (c *Client) IssueComments(ctx context.Context, owner, repo string, number int) ([]string, error) {
-	var all []string
+// Comment is a comment on an issue or pull request: its text as it is now and its author's login ("" for a
+// deleted account).
+type Comment struct {
+	Body, Login string
+}
+
+// IssueComments lists every comment on an issue or pull request, oldest first, following pages (up to 1,000).
+func (c *Client) IssueComments(ctx context.Context, owner, repo string, number int) ([]Comment, error) {
+	var all []Comment
 	for page := 1; page <= 10; page++ {
 		var batch []struct {
 			Body string `json:"body"`
+			User *struct {
+				Login string `json:"login"`
+			} `json:"user"`
 		}
 		path := fmt.Sprintf("%s/issues/%d/comments?per_page=100&page=%d", repoPath(owner, repo), number, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
 		}
 		for _, b := range batch {
-			all = append(all, b.Body)
+			cm := Comment{Body: b.Body}
+			if b.User != nil {
+				cm.Login = b.User.Login
+			}
+			all = append(all, cm)
 		}
 		if len(batch) < 100 {
 			break

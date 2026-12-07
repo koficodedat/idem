@@ -56,9 +56,10 @@ func FormatTarget(t Target) string {
 		}
 		return p + strings.Join(kept, ",") + "…"
 	case "error":
-		// The reason may carry text from outside: no newlines or control characters.
+		// The reason may carry text from outside: no newlines, no C0 or C1 controls, and no format characters (Cf:
+		// bidi overrides and isolates, zero-width characters), which could reorder or hide what a reader sees.
 		reason := strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 				return ' '
 			}
 			return r

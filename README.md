@@ -99,8 +99,11 @@ post-deploy:
     env: {E2E_BASE_URL: "{url}"}
     steps:
       - wait: {workflow: ci.yml}
+      - wait: {comment: "Preview (commit {sha7})", author: "github-actions[bot]"}
       - jobs: [build]
-      - match: {entry: {file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)'}}
+      - match:
+          entry: {file: dist/index.html, pattern: '/assets/(index-[\w-]+\.js)'}
+          health: {path: /api/health, field: build, expect: {ok: true}}
       - jobs: [e2e-hosted]       # a job marked `post-deploy: true`
   production:
     on: push
@@ -120,6 +123,19 @@ URL, still checks the guards and posts nothing.
 container with **no `.git`** and passes `IDEM_TREE`, so a build that reads git (for example `git ls-tree` for a
 build marker) makes a different entry file than the deploy workflow does, and `match: entry` never agrees. Read the
 files, not git. While you try a new target, set a low `timeout`: `match` polls every 5 seconds until it.
+
+- **Comment waits need an author:** `wait: {comment: <text>, author: <login>}` (or a list of logins) counts only
+  comments by those logins, compared without regard to ASCII case. Anyone who can comment on the pull request can
+  post the text, so without `author` the config is refused. A login is a string: quote one YAML would read as a
+  number or `true`. A workflow's `GITHUB_TOKEN` comments as `github-actions[bot]`; keep the `[bot]`, and quote it
+  inside `{…}`. Edits count; nothing is read from the comment but the text. `github-actions[bot]` comments for every
+  workflow that uses `GITHUB_TOKEN`, and such a comment can quote a pull request's title, branch or commit message:
+  use the most specific text the deploy comment has, with `{sha7}` or `{sha}`, so an earlier commit's comment does
+  not count either.
+- **Health:** `match: {health: {path: /api/health}}` needs a 2xx JSON object whose `sha` (or `field:`) names this
+  commit. `expect: {ok: true}` adds that each listed top-level field equals its value, with its JSON type (`true`,
+  not `"true"`; numbers by exact value). A health endpoint with no JSON shows nothing about the commit; check its
+  status with `wait: {url: …}`.
 
 - **Guards:** the working tree is clean. A `pull_request` target needs HEAD to be the head of one open PR into the
   default branch, the branch to contain `origin/<default>`, and a trusted `idem` success on HEAD. A `push` target needs
