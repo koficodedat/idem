@@ -203,6 +203,7 @@ func TestPostDeployCommentAuthorForms(t *testing.T) {
 	}{
 		{`"github-actions[bot]"`, Logins{"github-actions[bot]"}},
 		{"Alpha-Bot", Logins{"Alpha-Bot"}},
+		{`"Deploy-Bot[BOT]"`, Logins{"Deploy-Bot[BOT]"}}, // compared without regard to case, suffix too
 		{`[alpha, "beta-ci[bot]", gamma_corp]`, Logins{"alpha", "beta-ci[bot]", "gamma_corp"}},
 	} {
 		y := pdTarget(pdJobs, "    on: pull_request\n    url: https://example.dev\n    steps:\n      - wait: {comment: hi, author: "+tc.author+"}\n"+goodMatch+"      - jobs: [e2e-hosted]\n")

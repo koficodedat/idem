@@ -76,8 +76,8 @@ func (l *Logins) UnmarshalYAML(n *yaml.Node) error {
 }
 
 // login is a GitHub login: a user's or organization's (letters, digits, '-', and '_' for a managed user), or an
-// app's, which ends in "[bot]".
-var login = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}(\[bot\])?$`)
+// app's, which ends in "[bot]" (in any case, as logins are compared).
+var login = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}(?i:\[bot\])?$`)
 
 // Match checks that the hosted site is this commit's. At least one field is set; every one set must match.
 type Match struct {
