@@ -304,10 +304,8 @@ func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 	p := mon.Peak(j.Name)
 	j.PeakCPU, j.PeakMem = p.CPU, p.Mem
 	if a, ok := mon.Admission(j.Name); ok {
-		j.AskCPU, j.OtherCPU, j.QueueMs = a.Ask.CPU, a.OtherCPU, a.QueueMs
-		if a.Limited {
-			j.GrantCPU = a.Grant.CPU
-		}
+		// GrantCPU is the --cpus the container ran under: a heavy container's quota in enforce, else none.
+		j.AskCPU, j.OtherCPU, j.QueueMs, j.GrantCPU = a.Ask.CPU, a.OtherCPU, a.QueueMs, a.Quota
 	}
 	return j
 }

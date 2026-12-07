@@ -45,6 +45,9 @@ type Store struct {
 	Spacing, Heartbeat, PollMin, PollMax time.Duration
 }
 
+// SpacingPrefix starts the note of a head that waits only for the spacing between admissions.
+const SpacingPrefix = "next in line; admissions are spaced "
+
 const (
 	DefaultSpacing   = 3 * time.Second
 	DefaultHeartbeat = 5 * time.Second
@@ -678,7 +681,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		return note(waiting{why, KindDrain + "|" + other.id, KindDrain}, 0)
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
-		why := "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart"
+		why := SpacingPrefix + or(s.Spacing, DefaultSpacing).String() + " apart"
 		// An oversized head keeps its mark while it waits only on the spacing: cleared, it would let the other lane
 		// start a job each time the machine empties within the spacing, and the oversized job might never run.
 		kind := ""

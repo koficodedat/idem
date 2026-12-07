@@ -357,6 +357,74 @@ func TestMostlyThrottledAskIsHeldAtThePoolCeiling(t *testing.T) {
 	}
 }
 
+// Design §4.8.4: a job's lane is its `heavy:`; else heavy when the median CPU work of its last 10 passed container runs
+// is at least 600 core-seconds. A run that failed, or that a clock, a signal or a hang stopped, did only part of its
+// work and is left out, as are native runs and other repos' runs. A line without workCpu uses mean × duration, and is
+// left out with no mean. No passed run is light.
+func TestLaneFromHistory(t *testing.T) {
+	m := newMon(t, nil, nil)
+	at := func(i int) time.Time { return t0.Add(-time.Duration(100-i) * time.Minute) }
+	add := func(job string, n int, l metrics.Line) {
+		for i := range n {
+			l.Kind, l.Job, l.At = metrics.KindJob, job, at(i)
+			if l.Repo == "" {
+				l.Repo = "gamma"
+			}
+			if l.Outcome == "" {
+				l.Outcome = sched.OutcomePass
+			}
+			_ = metrics.Append(m.MetricsDir, l, t0)
+		}
+	}
+	add("e2e", 10, metrics.Line{WorkCPU: 700})
+	add("mixed", 6, metrics.Line{WorkCPU: 700})
+	add("mixed", 4, metrics.Line{WorkCPU: 100})
+	add("even", 5, metrics.Line{WorkCPU: 700})
+	add("even", 5, metrics.Line{WorkCPU: 100})
+	add("old", 1, metrics.Line{CPUMean: 10, DurMs: 80000}) // a 0.3.1 line: 10 cores for 80 s is 800 core-seconds
+	add("nomean", 10, metrics.Line{PeakCPU: 9, DurMs: 80000})
+	// Each of these is 10 heavy-looking lines that are no passed container run of the job: any one counted is heavy.
+	left := map[string]metrics.Line{
+		"failed":      {WorkCPU: 5000, Outcome: sched.OutcomeGate, Exit: intp(1)},
+		"loadhit":     {WorkCPU: 5000, Outcome: sched.OutcomeLoadAffected},
+		"timeout":     {WorkCPU: 5000, Outcome: sched.OutcomePass, Stop: "timeout"},
+		"noprogress":  {WorkCPU: 5000, Outcome: sched.OutcomePass, Stop: "no-progress"},
+		"hung":        {WorkCPU: 5000, Outcome: sched.OutcomePass, Hung: true},
+		"notstarted":  {WorkCPU: 5000, Outcome: sched.OutcomePass, NotStarted: true},
+		"cancelled":   {WorkCPU: 5000, Outcome: sched.OutcomePass, Cancelled: true},
+		"timedout":    {WorkCPU: 5000, Outcome: sched.OutcomePass, TimedOut: true},
+		"native":      {WorkCPU: 5000, Native: true},
+		"otherrepo":   {WorkCPU: 5000, Repo: "beta"},
+		"resource":    {WorkCPU: 5000, Outcome: sched.OutcomeResource, OOM: true},
+		"notTestedOK": {WorkCPU: 5000, Outcome: sched.OutcomeNotTested},
+	}
+	for job, l := range left {
+		add(job, 10, l)
+	}
+	for _, tc := range []struct {
+		job  *config.Job
+		want sched.Lane
+	}{
+		{job("e2e"), sched.Heavy},
+		{job("mixed"), sched.Heavy},
+		{job("even"), sched.Light},
+		{job("old"), sched.Heavy},
+		{job("nomean"), sched.Light},
+		{job("fresh"), sched.Light},
+		{&config.Job{Name: "e2e", Heavy: &no}, sched.Light},
+		{&config.Job{Name: "fresh", Heavy: &yes}, sched.Heavy},
+	} {
+		if got := m.laneFor(tc.job); got != tc.want {
+			t.Errorf("%s (heavy: %v): lane %s, want %s", tc.job.Name, tc.job.Heavy, got, tc.want)
+		}
+	}
+	for name := range left {
+		if got := m.laneFor(job(name)); got != sched.Light {
+			t.Errorf("%s lines were counted: lane %s", name, got)
+		}
+	}
+}
+
 // A native job has no container: the container samples polling takes for it read 0, which is no measure of the CPU
 // its processes used. Its usage has no samples, so a clock stop says "CPU use unknown", and its line no work.
 func TestNativeJobHasNoCPUSamples(t *testing.T) {

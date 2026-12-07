@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/sample"
@@ -21,7 +22,7 @@ func (a *App) MetricsDir() string   { return filepath.Join(a.StateDir, "metrics"
 // a note, never a failed run. Mode off returns a monitor that does nothing.
 func (a *App) Monitor(runID string) *load.Monitor {
 	return NewMonitor(MonitorSpec{StateDir: a.StateDir, Repo: filepath.Base(a.Repo.Dir), RunID: runID, Version: a.Version,
-		DockerBin: a.Docker.Bin, Alive: holderAlive(a.Docker), Now: a.Now, Note: a.View.Note, Sample: a.sample})
+		DockerBin: a.Docker.Bin, Alive: holderAlive(a.Docker), Now: a.Now, Note: a.View.Note, Sample: a.sample, ReapRun: ReapWith(a.Docker)})
 }
 
 // MonitorSpec is what NewMonitor needs; `idem lock` has no App, so the pieces are explicit.
@@ -31,6 +32,20 @@ type MonitorSpec struct {
 	Now                                       func() time.Time
 	Note                                      func(string)
 	Sample                                    func(context.Context) (sched.Sample, error) // nil reads the machine
+	// ReapRun stops and removes a gone holder's containers by its run id (ReapWith). Nil reaps nothing.
+	ReapRun func(ctx context.Context, runID string)
+}
+
+// reapTimeout bounds a waiter's reap of a gone holder's containers: it runs under the admit lock.
+const reapTimeout = 30 * time.Second
+
+// ReapWith is MonitorSpec.ReapRun over Docker: the gone run's containers whose holder pid is gone.
+func ReapWith(d *docker.CLI) func(context.Context, string) {
+	return func(ctx context.Context, runID string) {
+		ctx, cancel := context.WithTimeout(ctx, reapTimeout)
+		defer cancel()
+		_, _ = d.ReapRun(ctx, runID, docker.PIDAlive)
+	}
 }
 
 // NewMonitor builds a monitor over the state directory's scheduler files and the user config.
@@ -55,15 +70,20 @@ func NewMonitor(sp MonitorSpec) *load.Monitor {
 	if sp.Sample != nil {
 		take = sp.Sample
 	}
+	st := sched.Store{Dir: filepath.Join(sp.StateDir, "sched"), Alive: sp.Alive, Sample: take}
+	if reap := sp.ReapRun; reap != nil {
+		st.Reap = func(ctx context.Context, o sched.Orphan) { reap(ctx, o.Holder.RunID) }
+	}
 	return &load.Monitor{
 		Mode:       uc.Scheduler,
-		Store:      sched.Store{Dir: filepath.Join(sp.StateDir, "sched"), Alive: sp.Alive, Sample: take},
+		Store:      st,
 		MetricsDir: filepath.Join(sp.StateDir, "metrics"),
 		Repo:       sp.Repo,
 		RunID:      sp.RunID,
 		Idem:       sp.Version,
 		Ceiling:    uc.Ceiling / 100,
 		Queue:      uc.Queue,
+		HeavyLane:  uc.HeavyLane,
 		Take:       take,
 		Stats:      func(ctx context.Context) ([]sample.RunStat, error) { return opts.ContainerStats(ctx) },
 		Now:        sp.Now,

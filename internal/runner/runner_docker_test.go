@@ -359,8 +359,9 @@ func readLog(t *testing.T, dir, job string) string {
 	return string(b)
 }
 
-// A container job in enforce sees IDEM_CPUS from its grant: 0.85 cores on a one-core machine is "1" (design §4.8.4).
-func TestContainerSeesIdemCPUsFromItsGrant(t *testing.T) {
+// A light container job in enforce sees IDEM_CPUS: a cap of 0.85 cores on a one-core machine is "1", the least
+// (design §4.8.4). It runs under no CPU limit.
+func TestContainerSeesIdemCPUs(t *testing.T) {
 	o, _ := setup(t, "  unit:\n    weight: {cpu: 1, mem: 64m}\n    steps: [{run: 'echo \"cpus=${IDEM_CPUS-unset}\"'}]\n")
 	mon, _ := enforceMon(t, func(context.Context) (sched.Sample, error) {
 		return sched.Sample{HostCap: sched.Pool{CPU: 1, Mem: 32 << 30}, VMCap: sched.Pool{CPU: 1, Mem: 16 << 30}, MemPressure: 2}, nil
@@ -375,7 +376,7 @@ func TestContainerSeesIdemCPUsFromItsGrant(t *testing.T) {
 	if !strings.Contains(string(b), "cpus=1\n") {
 		t.Errorf("log:\n%s", b)
 	}
-	if a, _ := mon.Admission("unit"); a.Grant.CPU < 0.85-1e-9 || a.Grant.CPU > 0.85+1e-9 || !a.Limited {
+	if a, _ := mon.Admission("unit"); a.Lane != sched.Light || a.IdemCPUs != 1 || a.Quota != 0 {
 		t.Errorf("fixture: %+v", a)
 	}
 }
@@ -394,14 +395,16 @@ func dockerCPUs(t *testing.T) int {
 	return n
 }
 
-// otherLoadMon is an enforce monitor on a fake machine of n cores where other processes use otherCPU cores.
-func otherLoadMon(t *testing.T, n int, otherCPU float64, queue time.Duration) (*load.Monitor, string) {
+// otherLoadMon is an enforce monitor on a fake machine of n cores and 16 GiB where other processes use other.
+func otherLoadMon(t *testing.T, n int, other sched.Pool, queue time.Duration) (*load.Monitor, string) {
 	t.Helper()
-	take := func(context.Context) (sched.Sample, error) {
-		cap := sched.Pool{CPU: float64(n), Mem: 16 << 30}
-		return sched.Sample{HostCap: cap, VMCap: cap, Host: sched.Pool{CPU: otherCPU}, MemPressure: 2}, nil
-	}
+	take := func(context.Context) (sched.Sample, error) { return otherLoadSample(n, other), nil }
 	return enforceMon(t, take, queue)
+}
+
+func otherLoadSample(n int, other sched.Pool) sched.Sample {
+	cap := sched.Pool{CPU: float64(n), Mem: 16 << 30}
+	return sched.Sample{HostCap: cap, VMCap: cap, Host: other, MemPressure: 2}
 }
 
 func removeKept(t *testing.T, runID string) {
@@ -416,15 +419,15 @@ func removeKept(t *testing.T, runID string) {
 	}
 }
 
-// A job whose whole CPU ask does not fit next to other load starts at a reduced grant, and the container really
-// runs under it: --cpus, IDEM_CPUS, the start line and the metrics line agree (design §4.8.3, §4.8.4).
-func TestReducedGrantRunsTheContainerAtItsGrant(t *testing.T) {
+// A heavy container really runs under its quota (85% of the VM's CPUs), --cpu-shares 512 and 125% of its memory;
+// its IDEM_CPUS is the cap less the other load; the metrics line agrees (design §4.8.4, §4.8.9). Nothing is said at
+// its start.
+func TestHeavyContainerRunsUnderItsQuota(t *testing.T) {
 	n := dockerCPUs(t)
-	ask := 0.85 * float64(n)
-	floor := sched.Floor(ask, ask)
-	grant := math.Floor((floor+0.5)*10) / 10
-	other := ask - floor - 0.5
-	o, out := setup(t, fmt.Sprintf("  unit:\n    weight: {cpu: %g, mem: 512m}\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n", ask))
+	other := sched.Pool{CPU: 1.5}
+	quota := sched.HeavyQuota(float64(n), 85)
+	cpus := sched.IdemCPUs(otherLoadSample(n, other), nil, 85)
+	o, out := setup(t, "  unit:\n    heavy: true\n    weight: {mem: 512m}\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n")
 	mon, dir := otherLoadMon(t, n, other, 20*time.Second)
 	o.Monitor, o.Keep = mon, true
 	t.Cleanup(func() { removeKept(t, o.RunID) })
@@ -440,32 +443,36 @@ func TestReducedGrantRunsTheContainerAtItsGrant(t *testing.T) {
 	if len(strings.Fields(string(ids))) == 0 {
 		t.Fatalf("no kept container for run %s", o.RunID)
 	}
-	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}", strings.Fields(string(ids))[0]).Output()
+	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.CpuShares}} {{.HostConfig.Memory}}", strings.Fields(string(ids))[0]).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := strings.Fields(string(insp))
 	nano, _ := strconv.ParseFloat(f[0], 64)
-	mem, _ := strconv.ParseInt(f[1], 10, 64)
-	if math.Abs(nano-grant*1e9) > 1e6 {
-		t.Errorf("NanoCpus = %v, want %v (grant %.1f)", nano, grant*1e9, grant)
+	shares, _ := strconv.Atoi(f[1])
+	mem, _ := strconv.ParseInt(f[2], 10, 64)
+	if math.Abs(nano-quota*1e9) > 1e7 {
+		t.Errorf("NanoCpus = %v, want %v (quota %.2f)", nano, quota*1e9, quota)
+	}
+	if shares != sched.HeavyShares {
+		t.Errorf("CpuShares = %d, want %d", shares, sched.HeavyShares)
 	}
 	if want := int64(1.25 * 512 << 20); mem != want {
 		t.Errorf("Memory = %d, want %d", mem, want)
 	}
-	if want := fmt.Sprintf("IDEM_CPUS=%d\n", int(grant)); !strings.Contains(readLog(t, o.LogDir, "unit"), want) {
+	if want := fmt.Sprintf("IDEM_CPUS=%d\n", cpus); !strings.Contains(readLog(t, o.LogDir, "unit"), want) {
 		t.Errorf("log lacks %q:\n%s", want, readLog(t, o.LogDir, "unit"))
 	}
-	if !strings.Contains(out.String(), "started with") || !strings.Contains(out.String(), " cores") {
-		t.Errorf("no reduced-start line:\n%s", out)
+	if strings.Contains(out.String(), "started with") {
+		t.Errorf("a reduced-start line:\n%s", out)
 	}
 	lines, _ := metrics.Read(dir+"/metrics", time.Now().Add(-time.Hour))
 	found := false
 	for _, l := range lines {
 		if l.Kind == metrics.KindJob && l.Job == "unit" {
 			found = true
-			if !(l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU) {
-				t.Errorf("metrics grant %v weight %v", l.GrantCPU, l.WeightCPU)
+			if l.Lane != "heavy" || l.GrantCPU != quota || l.IdemCPUs != cpus {
+				t.Errorf("metrics lane %q grant %v IDEM_CPUS %d, want heavy %v %d", l.Lane, l.GrantCPU, l.IdemCPUs, quota, cpus)
 			}
 		}
 	}
@@ -474,13 +481,12 @@ func TestReducedGrantRunsTheContainerAtItsGrant(t *testing.T) {
 	}
 }
 
-// Other load that leaves less than the floor keeps the job waiting until limits.queue, then the run is refused and
-// the job never started: no container exists for it (design §4.8.3).
-func TestBelowTheFloorIsMachineBusy(t *testing.T) {
+// Other memory that leaves less than the job's ask keeps the job waiting until limits.queue, then the run is
+// refused and the job never started: no container exists for it (design §4.8.3).
+func TestNoRoomForTheMemoryIsMachineBusy(t *testing.T) {
 	n := dockerCPUs(t)
-	ask := 0.85 * float64(n)
-	o, out := setup(t, fmt.Sprintf("  unit:\n    weight: {cpu: %g, mem: 512m}\n    steps: [{run: 'true'}]\n", ask))
-	mon, _ := otherLoadMon(t, n, ask-1, 2*time.Second)
+	o, out := setup(t, "  unit:\n    weight: {mem: 4g}\n    steps: [{run: 'true'}]\n")
+	mon, _ := otherLoadMon(t, n, sched.Pool{Mem: 12 << 30}, 2*time.Second) // 13.6 GiB under the ceiling, 12 used
 	o.Monitor, o.Keep = mon, true
 	t.Cleanup(func() { removeKept(t, o.RunID) })
 	res, err := Run(context.Background(), o)
@@ -508,13 +514,12 @@ func TestBelowTheFloorIsMachineBusy(t *testing.T) {
 	}
 }
 
-// A learned CPU ask is a raw float: docker stats says 150.87%, the ask is 150.87/100 = 1.5087000000000002, and a
-// grant equal to the ask is not rounded for admission (design §4.8.3). The container still starts, with --cpus
-// rounded down to 1.5 (design §4.8.4), and the job passes.
-func TestLearnedFractionalAskStartsTheContainer(t *testing.T) {
+// A learned CPU ask limits nothing since 0.4: a light job with a history of 1.5087 cores (a raw float from docker
+// stats' 150.87%) runs under no --cpus and Docker's default CPU weight, and gets IDEM_CPUS (design §4.8.4).
+func TestLearnedCPUAskLimitsNothing(t *testing.T) {
 	n := dockerCPUs(t)
 	o, out := setup(t, "  unit:\n    steps: [{run: 'echo IDEM_CPUS=$IDEM_CPUS'}]\n")
-	mon, _ := otherLoadMon(t, n, 0, 20*time.Second)
+	mon, _ := otherLoadMon(t, n, sched.Pool{}, 20*time.Second)
 	percent := 150.87
 	ask := percent / 100
 	if got := strconv.FormatFloat(ask, 'f', -1, 64); got != "1.5087000000000002" {
@@ -535,22 +540,23 @@ func TestLearnedFractionalAskStartsTheContainer(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("%v %+v\n%s\n%s", err, res, out, readLog(t, o.LogDir, "unit"))
 	}
-	if a, _ := mon.Admission("unit"); a.Ask.CPU != ask || a.Grant.CPU != ask || !a.Limited {
-		t.Fatalf("fixture: admitted %+v, want ask and grant %v", a, ask)
+	if a, _ := mon.Admission("unit"); a.Ask.CPU != ask || a.Lane != sched.Light || a.Quota != 0 {
+		t.Fatalf("fixture: admitted %+v, want ask %v, light", a, ask)
 	}
 	ids, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=idem-"+o.RunID+"-unit-").Output()
 	if err != nil || len(strings.Fields(string(ids))) == 0 {
 		t.Fatalf("no kept container for unit: %v", err)
 	}
-	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}}", strings.Fields(string(ids))[0]).Output()
+	insp, err := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.CpuShares}}", strings.Fields(string(ids))[0]).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.TrimSpace(string(insp)); got != "1500000000" {
-		t.Errorf("NanoCpus = %s, want 1500000000", got)
+	if got := strings.TrimSpace(string(insp)); got != "0 0" {
+		t.Errorf("NanoCpus CpuShares = %s, want 0 0", got)
 	}
-	if !strings.Contains(readLog(t, o.LogDir, "unit"), "IDEM_CPUS=1\n") {
-		t.Errorf("log:\n%s", readLog(t, o.LogDir, "unit"))
+	want := fmt.Sprintf("IDEM_CPUS=%d\n", sched.IdemCPUs(otherLoadSample(n, sched.Pool{}), nil, 85))
+	if !strings.Contains(readLog(t, o.LogDir, "unit"), want) {
+		t.Errorf("log lacks %q:\n%s", want, readLog(t, o.LogDir, "unit"))
 	}
 }
 

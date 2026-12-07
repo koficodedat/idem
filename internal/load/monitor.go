@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,9 +29,15 @@ var DefaultWeight = sched.Pool{CPU: 1, Mem: 1 << 30}
 // DefaultPoll is how often a running job's use is sampled.
 const DefaultPoll = 5 * time.Second
 
-// LaneLight is the lane every job line records until jobs are put in lanes (design §4.8.4). A job line with a lane
-// reads with the 0.4 rules, also from a development build (the replay test).
-const LaneLight = "light"
+// LaneLight is the lane a light job's line records (design §4.8.4). A job line with a lane reads with the 0.4 rules,
+// also from a development build (the replay test).
+const LaneLight = string(sched.Light)
+
+// What a job line's waitedFor names (design §4.8.9): the last thing the job waited for, or in observe would have.
+const (
+	WaitedMem   = "mem"
+	WaitedHeavy = "heavy"
+)
 
 // Monitor is one run's view of the machine.
 type Monitor struct {
@@ -49,6 +56,8 @@ type Monitor struct {
 	Poll  time.Duration
 	// Queue is the longest a job waits for room in enforce mode (design §4.8.5); 0 means DefaultQueue.
 	Queue time.Duration
+	// HeavyLane is how many heavy jobs may run at once on this machine (design §4.8.8); 0 means 1.
+	HeavyLane int
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
@@ -88,17 +97,27 @@ func (m *Monitor) ceiling() float64 {
 // Enabled reports whether the monitor does anything.
 func (m *Monitor) Enabled() bool { return m != nil && m.Mode != userconfig.Off }
 
+func (m *Monitor) heavyWidth() int { return max(m.HeavyLane, 1) }
+
 // Admitted is what a job asked for, what it got and the state of the machine when it started (design §4.8.9).
 type Admitted struct {
+	// Ask is what the job asks for; only its memory is admitted on (design §4.8.3). Grant is the ask since 0.4.
 	Ask, Grant sched.Pool
-	// Floor is the least CPU the job could start with, and OtherCPU the host's other load in cores. In observe both
-	// are what enforce would have used.
+	// OtherCPU is the host's other load in cores, for the record. Floor is always 0 since 0.4.
 	Floor, OtherCPU float64
 	QueueMs         int64
-	// Native is a native run or `idem lock` (no grant). Guessed is a weight from no declaration and no history.
+	// Native is a native run or `idem lock`. Guessed is a memory ask from no declaration and no history.
 	Native, Guessed bool
-	// Limited says the container ran under a CPU limit equal to Grant: enforce, a container, a known weight.
+	// Limited is a 0.3 reduced grant's mark, never set since 0.4.
+	//
+	// Deprecated: removed in Task 6.
 	Limited bool
+	// Lane is the job's lane (design §4.8.4). Quota is the --cpus a heavy container runs under in enforce: 0 when
+	// that is the whole VM (no --cpus), and for any other job. IdemCPUs is the IDEM_CPUS its steps get: enforce,
+	// container jobs only, else 0.
+	Lane     sched.Lane
+	Quota    float64
+	IdemCPUs int
 }
 
 // Reduced reports whether the job started with less CPU than it asked for: its container ran under a CPU limit
@@ -131,9 +150,12 @@ type Slot struct {
 	h      *sched.Handle
 	start  time.Time
 	ask    sched.Pool // what the job wants
-	grant  sched.Pool // what it was admitted for: the ask in observe, and for a native run
+	grant  sched.Pool // what it was admitted for: the ask since 0.4
+	lane   sched.Lane
 	dec    sched.Decision
 	adm    Admitted // guarded by mu
+	// idemCPUs is the IDEM_CPUS the job's steps get (enforce, a container job), else 0.
+	idemCPUs int
 
 	guessed bool
 	entry   metrics.Line // the machine at admission
@@ -162,26 +184,27 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		return nil, nil
 	}
 	ask, basis := m.weightFor(job)
+	lane := m.laneFor(job)
 	place := sched.InVM
 	if native {
 		place = sched.OnHost
 	}
-	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask}
-	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
+	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask, lane: lane}
+	s.guessed = !basis // a guessed memory ask is admitted for, never enforced as a container limit
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), Native: native, Lane: LaneLight, WeightCPU: ask.CPU, WeightMem: ask.Mem}
-	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis}
+		Mode: string(m.Mode), Native: native, Lane: string(lane), WeightCPU: ask.CPU, WeightMem: ask.Mem}
+	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis, Lane: lane}
 	var h *sched.Handle
 	var err error
 	if m.Enforcing() {
-		var queued time.Duration
-		h, queued, s.vmCap, s.dec, err = m.admit(ctx, job.Name, place, ask, wait)
+		var a admission
+		a, err = m.admit(ctx, job.Name, place, lane, ask, wait)
 		if err != nil {
 			var busy *BusyError
 			if errors.As(err, &busy) {
 				l := s.entry
 				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
-				l.FloorCPU, l.OtherBelowFloor = busy.Floor, busy.OtherBelowFloor
+				l.OtherBelowFloor, l.WaitedFor = busy.OtherBelowMem, a.waitedFor
 				m.judged(job.Name, sched.Judge(FactsFromLine(l))) // not tested: it never ran
 				_ = metrics.Append(m.MetricsDir, l, l.At)
 				return nil, err
@@ -192,18 +215,28 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 			// The scheduler's own files failed (unwritable state dir...): never fail the gate for that. Run uncounted.
 			return nil, nil
 		}
-		s.entry.QueueMs = queued.Milliseconds()
-		s.grant = s.dec.Grant
-		if s.grant == (sched.Pool{}) {
-			s.grant = ask
+		h, s.vmCap, s.dec = a.h, a.vm, a.dec
+		s.entry.QueueMs, s.entry.WaitedFor = a.queued.Milliseconds(), a.waitedFor
+		s.entry.OtherBelowFloor = s.dec.OtherBelowMem
+		s.adm.OtherCPU, s.adm.QueueMs = s.dec.OtherCPU, s.entry.QueueMs
+		if !native {
+			s.idemCPUs = a.idemCPUs
+			s.adm.IdemCPUs, s.entry.IdemCPUs = a.idemCPUs, a.idemCPUs
+			s.adm.Quota = s.cpuLimit()
+			s.entry.GrantCPU = s.adm.Quota
 		}
-		s.adm.Grant, s.adm.Floor, s.adm.OtherCPU, s.adm.QueueMs = s.grant, s.dec.Floor, s.dec.OtherCPU, s.entry.QueueMs
-		s.entry.FloorCPU, s.entry.OtherBelowFloor = s.dec.Floor, s.dec.OtherBelowFloor
-		if !native && !s.guessed {
-			s.adm.Limited, s.entry.GrantCPU = true, s.grant.CPU
+	} else {
+		m.mu.Lock()
+		last, have := m.last, m.haveLast
+		m.mu.Unlock()
+		var capCPU float64 // the cap an older reader sees on a heavy lease; unknown before the first sample
+		if have {
+			capCPU = sched.LaneCap(last, m.ceiling()*100)
 		}
-	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, ask); err != nil {
-		return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
+		who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}
+		if h, err = m.Store.RegisterLane(who, place, lane, ask.Mem, capCPU); err != nil {
+			return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
+		}
 	}
 	s.start = m.now()
 	s.h = h
@@ -257,18 +290,22 @@ func (s *Slot) fill(sm sched.Sample) {
 		s.noteBusy(e.HostCPU, e.HostMem)
 	}
 	e.HostCapCPU, e.HostCapMem, e.VMCapCPU, e.VMCapMem = sm.HostCap.CPU, sm.HostCap.Mem, sm.VMCap.CPU, sm.VMCap.Mem
-	d := sched.GrantAdmission(sm, leases, s.ask, place, s.m.ceiling()*100, s.m.now())
+	d := sched.Admission(sm, leases, s.ask.Mem, s.lane, place, s.m.ceiling()*100, s.m.heavyWidth(), s.m.now())
 	if !d.OK {
 		e.WouldDelay = d.Why
 	}
 	s.mu.Lock()
 	if !s.m.Enforcing() { // in enforce the admission's own decision was recorded at Enter
-		// Observe never limits anything: it records only what enforce would have granted.
-		e.FloorCPU, e.OtherBelowFloor = d.Floor, d.OtherBelowFloor
-		if d.OK {
-			e.WouldGrantCPU = d.Grant.CPU
+		// Observe never limits or delays anything: it records what enforce would have waited for and the IDEM_CPUS it
+		// would have set (design §4.8.8).
+		e.OtherBelowFloor = d.OtherBelowMem
+		if !d.OK {
+			e.WaitedFor = waitedForKind(d.Kind)
 		}
-		s.adm.Floor, s.adm.OtherCPU = d.Floor, d.OtherCPU
+		if !s.native && sm.VMCap.CPU > 0 { // enforce admits no container without a VM reading
+			e.IdemCPUs = sched.IdemCPUs(sm, leases, s.m.ceiling()*100)
+		}
+		s.adm.OtherCPU = d.OtherCPU
 	}
 	s.entry, s.filled = e, true // published together
 	s.mu.Unlock()
@@ -304,6 +341,65 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 		w.Mem = int64(float64(w.Mem) * f)
 	}
 	return w, basis
+}
+
+// laneFor is a job's lane (design §4.8.4): its `heavy:`, else heavy when the median CPU work of its last 10 passed
+// container runs (sched.HeavyByWork) is at least sched.HeavyWork, else light. Only a passed run did all its work: a
+// failed one, or one a clock, a signal or a hang stopped, did only part. A native run or `idem lock` is left out
+// (design §4.8.7: a native run takes the lane of the job's container runs). A line without workCpu (older than 0.3.2)
+// counts its mean CPU times its duration, and is left out with no mean.
+func (m *Monitor) laneFor(job *config.Job) sched.Lane {
+	if job.Heavy != nil {
+		if *job.Heavy {
+			return sched.Heavy
+		}
+		return sched.Light
+	}
+	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
+	var works []float64
+	for _, l := range lines {
+		if l.Kind != metrics.KindJob || l.Repo != m.Repo || l.Job != job.Name || l.Native || !passedWhole(l) {
+			continue
+		}
+		switch {
+		case l.WorkCPU > 0:
+			works = append(works, l.WorkCPU)
+		case l.CPUMean > 0:
+			works = append(works, l.CPUMean*float64(l.DurMs)/1000)
+		}
+	}
+	if sched.HeavyByWork(works) {
+		return sched.Heavy
+	}
+	return sched.Light
+}
+
+// passedWhole reports whether a job line is a run that passed and did all its work: nothing stopped it, it did not
+// hang, and the run did not mark it as never started or cut short.
+func passedWhole(l metrics.Line) bool {
+	return l.Outcome == sched.OutcomePass && l.Stop == "" && !l.Hung && !l.NotStarted && !l.Cancelled && !l.TimedOut
+}
+
+// waitedForKind is what a waiting kind from sched.Admission names in a job line's waitedFor: the heavy slot, else
+// memory (memory, pressure, swap, an oversized ask, or no reading of it).
+func waitedForKind(kind string) string {
+	if kind == sched.KindLane {
+		return WaitedHeavy
+	}
+	return WaitedMem
+}
+
+// waitedForNote is what a waiter's note names in waitedFor: the heavy lane (the slot, or the heavy tickets ahead), or
+// memory (a light head waiting for it, or the light tickets ahead of a job waiting behind that head). The spacing
+// between admissions names nothing: "" keeps what was named before.
+func waitedForNote(why string) string {
+	switch {
+	case strings.HasPrefix(why, sched.HeavyQueuedPrefix):
+		return WaitedHeavy
+	case strings.HasPrefix(why, sched.SpacingPrefix):
+		return ""
+	}
+	return WaitedMem
 }
 
 func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {

@@ -12,6 +12,42 @@ import (
 	"github.com/koficodedat/idem/internal/lock"
 )
 
+// Design §4.8.4: IDEM_CPUS is floor(cap − other host CPU − the measured CPU of idem's other running jobs), at least
+// min(2, floor(cap)) and 1, at most max(1, floor(cap)); cap = ceiling × the VM's CPUs.
+func TestIdemCPUsAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		vm, host  float64 // the VM's CPUs, and what the host uses (native leases included)
+		container float64 // another idem container job's measured CPU, if any
+		native    float64 // another idem native job's measured CPU, if any
+		want      int
+	}{
+		{"cap 10.2, other 3.9, no other idem", 12, 3.9, 0, 0, 6},
+		{"other 9.0: at least 2", 12, 9, 0, 0, 2},
+		{"other 0: the cap, 10", 12, 0, 0, 0, 10},
+		{"VM 2 (cap 1.7)", 2, 0, 0, 0, 1},
+		{"VM 1 (cap 0.85)", 1, 0, 0, 0, 1},
+		{"VM 4 (cap 3.4), other 3: at least 2", 4, 3, 0, 0, 2},
+		{"another idem container at 2.0", 12, 3.9, 2, 0, 4},
+		// The host reads the native job too; other leaves it out, and it counts once, as idem's.
+		{"another idem native job at 1.0", 12, 4.9, 0, 1, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := Sample{HostCap: Pool{CPU: 12, Mem: 32 * gib}, Host: Pool{CPU: tc.host}, VMCap: Pool{CPU: tc.vm, Mem: 16 * gib}}
+			var leases []Lease
+			if tc.container > 0 {
+				leases = append(leases, Lease{Place: InVM, Measured: Pool{CPU: tc.container}})
+			}
+			if tc.native > 0 {
+				leases = append(leases, Lease{Place: OnHost, Measured: Pool{CPU: tc.native}})
+			}
+			if got := IdemCPUs(sm, leases, 85); got != tc.want {
+				t.Errorf("IdemCPUs = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLaneOfLegacy(t *testing.T) {
 	for _, tc := range []struct {
 		name string

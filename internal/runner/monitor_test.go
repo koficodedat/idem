@@ -110,11 +110,15 @@ func TestObserveDoesNotChangeARun(t *testing.T) {
 	}
 }
 
-// roomFor returns a sample where the host has room for exactly n one-core jobs at the 85% ceiling.
+// roomFor returns a sample where the host has room for exactly n jobs of the default 1 GiB memory ask at the 85%
+// ceiling. Admission reads no CPU since 0.4.
 func roomFor(n int) sched.Sample {
-	cap := float64(n)/0.85 + 0.001
-	return sched.Sample{HostCap: sched.Pool{CPU: cap, Mem: 64 << 30}, MemPressure: 2}
+	mem := int64(float64(n)*(1<<30)/0.85) + 1<<20
+	return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: mem}, VMCap: sched.Pool{CPU: 12, Mem: mem}, MemPressure: 2}
 }
+
+// oneJob is a lease's weight in roomFor's units: the default memory ask.
+var oneJob = sched.Pool{CPU: 1, Mem: 1 << 30}
 
 func enforceMon(t *testing.T, take func(context.Context) (sched.Sample, error), queue time.Duration) (*load.Monitor, string) {
 	dir := t.TempDir()
@@ -158,7 +162,7 @@ func TestEnforceRefusesWhenTheMachineStaysBusy(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 300*time.Millisecond)
 	// Another process's job holds the only slot for the whole test.
-	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, sched.Pool{CPU: 1})
+	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, oneJob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +188,7 @@ func TestEnforceRefusesWhenTheMachineStaysBusy(t *testing.T) {
 func TestWaitingForRoomIsNotPartOfTheRunLimit(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
-	h, _ := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
+	h, _ := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
 	released := make(chan struct{})
 	t.Cleanup(func() { <-released })                                                       // the lease's heartbeat writes until Release returns: wait, before TempDir's cleanup
 	go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
@@ -377,6 +381,75 @@ func TestEnforceRefusesWhenAnExclusiveLockStaysHeld(t *testing.T) {
 	}
 }
 
+// waitView sends each wait the view is told of.
+type waitView struct {
+	ui.Plain
+	waits chan string
+}
+
+func (v *waitView) Waiting(_, why string) {
+	select {
+	case v.waits <- why:
+	default:
+	}
+}
+
+// Design §4.8.3, "An exclusive lock and the heavy lane": a job takes its exclusive lock before its ticket. Another
+// holder (an `idem lock e2e --heavy`) holds the lock and then asks for the heavy lane while this run's heavy job waits
+// for the lock: the holder is admitted at once, finishes, and this job then runs. Were the ticket taken first, the job
+// would hold the lane while waiting for the lock, and the holder would wait for the lane: a deadlock.
+func TestLockBeforeTheLaneCannotDeadlock(t *testing.T) {
+	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }
+	mon, dir := enforceMon(t, take, 5*time.Second)
+	other := &load.Monitor{
+		Mode: userconfig.Enforce, Store: sched.Store{Dir: dir + "/sched", Sample: take, Spacing: time.Millisecond, PollMin: 5 * time.Millisecond, PollMax: 20 * time.Millisecond, Heartbeat: 20 * time.Millisecond},
+		MetricsDir: dir + "/metrics", Repo: "gamma", Sha: "def", RunID: "other", Poll: 10 * time.Millisecond, Take: take, Queue: 300 * time.Millisecond,
+		Ceiling: 0.85, Now: time.Now,
+	}
+	cfg, err := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {heavy: true, exclusive: e2e, steps: [{run: 'true'}]}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := t.TempDir()
+	alive := func(lock.Holder) bool { return true }
+	rel, err := lock.Acquire(context.Background(), locks, "e2e", lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, alive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &waitView{Plain: ui.Plain{W: io.Discard}, waits: make(chan string, 1)}
+	type outcome struct {
+		res *Result
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := Run(context.Background(), Options{
+			Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: "abc", Tree: "tree", Mode: plan.Full, Native: true, Parallel: 1,
+			View: v, RunID: "R", LockDir: locks, LogDir: filepath.Join(t.TempDir(), "logs"), Monitor: mon, Alive: alive,
+		})
+		done <- outcome{res, err}
+	}()
+	if why := <-v.waits; !strings.Contains(why, "e2e") {
+		t.Fatalf("the job's first wait is %q, want the e2e lock", why)
+	}
+	// The job now waits for the lock. The holder asks for the heavy lane.
+	slot, err := other.Enter(context.Background(), &config.Job{Name: "e2e", Heavy: &[]bool{true}[0]}, true, func(why string) {
+		t.Errorf("the lock holder waited for the lane: %s", why)
+	})
+	if err != nil || slot == nil {
+		rel()
+		<-done
+		t.Fatalf("the lock holder was not admitted: %v", err)
+	}
+	slot.Done(load.JobEnd{OK: true})
+	rel()
+	out := <-done
+	if out.err != nil || !out.res.OK {
+		t.Fatalf("the run after the holder: %v %+v", out.err, out.res)
+	}
+	mon.Finish(load.RunEnd{OK: true})
+}
+
 // funcExec runs each job's steps through a func of the job's name.
 type funcExec struct{ steps map[string]func() int }
 
@@ -402,7 +475,7 @@ func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
 	ex := &funcExec{steps: map[string]func() int{
 		"a": func() int {
 			// Another repo's job takes the whole machine while a runs, and keeps it past the run limit.
-			h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
+			h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
 			if err != nil {
 				t.Error(err)
 				return 1
@@ -529,25 +602,20 @@ func enterContainer(t *testing.T, mon *load.Monitor, name string, cpu float64) {
 	t.Cleanup(func() { slot.Done(load.JobEnd{OK: true}) })
 }
 
-func TestIdemCPUsIsTheWholeGrant(t *testing.T) {
+// Design §4.8.4: IDEM_CPUS is the cap less the other load, floored, whatever the job's CPU weight says; at least 1.
+func TestIdemCPUsIsTheCapLessTheOtherLoad(t *testing.T) {
 	big, _ := enforceMon(t, grantSample(5.9), 5*time.Second)
 	enterContainer(t, big, "unit", 9)
-	if g := big.Grant("unit").CPU; g < 4.2-1e-9 || g > 4.3 {
-		t.Fatalf("fixture: grant %v, want 4.2 of 9", g)
-	}
 	if got := idemCPUs(big, "unit", false); got != "4" {
-		t.Errorf("granted 4.2 of 9: IDEM_CPUS = %q, want 4 (the grant, not the ask)", got)
+		t.Errorf("cap 10 less 5.9 cores of other load: IDEM_CPUS = %q, want 4", got)
 	}
 
 	small, _ := enforceMon(t, func(context.Context) (sched.Sample, error) {
 		return sched.Sample{HostCap: sched.Pool{CPU: 1, Mem: 32 << 30}, VMCap: sched.Pool{CPU: 1, Mem: 16 << 30}, MemPressure: 2}, nil
 	}, 5*time.Second)
 	enterContainer(t, small, "lint", 1)
-	if g := small.Grant("lint").CPU; g < 0.85-1e-9 || g > 0.85+1e-9 {
-		t.Fatalf("fixture: grant %v, want 0.85", g)
-	}
 	if got := idemCPUs(small, "lint", false); got != "1" {
-		t.Errorf("granted 0.85: IDEM_CPUS = %q, want 1 (at least one)", got)
+		t.Errorf("a cap of 0.85: IDEM_CPUS = %q, want 1 (at least one)", got)
 	}
 }
 
@@ -587,15 +655,15 @@ func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
 		t.Errorf("nil monitor: %q", got)
 	}
 
-	// Review focus 2: the sample that reduces a grant in enforce changes nothing a job sees in observe.
+	// Review focus 2: the sample that sets IDEM_CPUS in enforce changes nothing a job sees in observe.
 	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
 		Poll: 10 * time.Millisecond, Take: grantSample(5.9), Now: time.Now}
 	enterContainer(t, obs, "unit", 9)
 	if got := idemCPUs(obs, "unit", false); got != "" {
 		t.Errorf("observe must not change what a job sees: %q", got)
 	}
-	if cpus, mem := obs.Limits("unit"); cpus != 0 || mem != 0 {
-		t.Errorf("observe limited the container: %v %d", cpus, mem)
+	if cpus, shares, mem := obs.Limits("unit"); cpus != 0 || shares != 0 || mem != 0 {
+		t.Errorf("observe limited the container: %v %d %d", cpus, shares, mem)
 	}
 
 	// And a native step itself, in enforce, gets none.
@@ -618,7 +686,9 @@ func (v *noteView) Note(line string) {
 	v.notes = append(v.notes, line)
 }
 
-func TestReducedGrantSaysSoAtStart(t *testing.T) {
+// Since 0.4 no job starts with less than it asked for (admission grants no CPU), so a job's start says nothing more,
+// even under heavy other load.
+func TestStartSaysNothingOfCPU(t *testing.T) {
 	run := func(mon *load.Monitor) []string {
 		t.Helper()
 		cfg, _ := config.Parse([]byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {unit: {weight: {cpu: 9, mem: 1g}, steps: [{run: x}]}}\n"))
@@ -631,13 +701,8 @@ func TestReducedGrantSaysSoAtStart(t *testing.T) {
 		return v.notes
 	}
 	enf, _ := enforceMon(t, grantSample(3.2), 5*time.Second)
-	want := "unit: started with 7.0 of 9.0 cores (other load 3.2 cores)"
-	if notes := run(enf); len(notes) != 1 || notes[0] != want {
-		t.Errorf("notes %q, want [%q]", notes, want)
-	}
-	whole, _ := enforceMon(t, grantSample(0), 5*time.Second)
-	if notes := run(whole); len(notes) != 0 {
-		t.Errorf("a whole grant says nothing: %q", notes)
+	if notes := run(enf); len(notes) != 0 {
+		t.Errorf("enforce: notes %q, want none", notes)
 	}
 	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
 		Poll: 10 * time.Millisecond, Take: grantSample(3.2), Now: time.Now}
@@ -763,13 +828,8 @@ func (f *roleExec) finish(context.Context, *config.Job, bool) (map[string]string
 // Design §4.8.5: a job already failed when the queue limit ends a wait. The run is an ordinary failed run (exit 1),
 // not machine-busy. The queued job is not started and the job still working is cancelled: neither is failed.
 func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
-	// Room for 6 cores: the first job gets its 4, the second only the 2 left (a reduced grant), so a cancelled job
-	// whose line lost its mark would also turn the run load-affected.
-	take := func(context.Context) (sched.Sample, error) {
-		r := roomFor(6)
-		r.VMCap = r.HostCap // container jobs load the Docker VM pool too
-		return r, nil
-	}
+	// Memory for two jobs.
+	take := func(context.Context) (sched.Sample, error) { return roomFor(2), nil }
 	// Long enough for two admissions that race for the admit lock; the third job's own wait then runs it out.
 	mon, _ := enforceMon(t, take, 2*time.Second)
 	t.Cleanup(mon.Stop)
@@ -778,7 +838,7 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 	o.Monitor = mon
 	ex := &roleExec{start: func() {
 		// Another repo takes the room the first job leaves, and keeps it.
-		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 4})
+		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
 		if err != nil {
 			t.Error(err)
 		} else {
@@ -786,7 +846,7 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 		}
 	}}
 	s := fakeSession(t, o, ex)
-	s.o.Native = false // admitted as container jobs, so the grants can be reduced; the fake executor runs the steps
+	s.o.Native = false // admitted as container jobs; the fake executor runs the steps
 	res, err := s.RunJobs(context.Background(), nil)
 	if !errors.Is(err, ErrQueueAfterFailure) || load.IsRefusal(err) {
 		t.Fatalf("err = %v (refusal %v), want an ordinary failure", err, load.IsRefusal(err))
@@ -816,7 +876,7 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 	if q := jobNamed(res, queued); !q.NotTested || q.Fatal != nil {
 		t.Errorf("%+v: not started, and no fatal refusal", q)
 	}
-	// The job lines say so too, and the cancelled job's reduced grant does not make the run load-affected.
+	// The job lines say so too, and the run is a gate failure, not load-affected.
 	if out := mon.Finish(load.RunEnd{OK: false, Total: 3, NotStarted: 1}); out != sched.OutcomeGate {
 		t.Errorf("run outcome %q, want gate", out)
 	}
@@ -828,9 +888,6 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 		cancelled := l.Job == started[1]
 		if l.Cancelled != cancelled || l.NotStarted {
 			t.Errorf("job %s line: cancelled %v, notStarted %v (cancelled job is %s)", l.Job, l.Cancelled, l.NotStarted, started[1])
-		}
-		if cancelled && !(l.GrantCPU > 0 && l.GrantCPU < l.WeightCPU) {
-			t.Errorf("fixture: the cancelled job's grant %v of %v is not reduced", l.GrantCPU, l.WeightCPU)
 		}
 	}
 }
@@ -1092,7 +1149,7 @@ func TestFailedPollAttemptIsNotAFailedJob(t *testing.T) {
 	if n := s.failures(); n != 0 {
 		t.Errorf("failures() = %d after failed script attempts, want 0", n)
 	}
-	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2})
+	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2, Mem: 2 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}

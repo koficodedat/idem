@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
+	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,8 +48,8 @@ func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 	}
 }
 
-// A declared weight with no cpu (weight: {mem: 4g}, CPU 0) pins the memory ask and takes its CPU ask from history or
-// the default: never a zero ask, a zero --cpus or a "guessed" job.
+// A declared weight with no cpu (weight: {mem: 4g}, CPU 0) pins the memory ask: never a "guessed" job. Its CPU ask is
+// still learned for the record (Task 6 stops recording it); admission reads only the memory.
 func TestMemOnlyWeightKeepsACPUAsk(t *testing.T) {
 	for name, m := range map[string]*Monitor{"enforce": enforcing(t, hostLoad(0)), "observe": newMon(t, nil, nil)} {
 		t.Run(name, func(t *testing.T) {
@@ -63,38 +62,38 @@ func TestMemOnlyWeightKeepsACPUAsk(t *testing.T) {
 				t.Errorf("ask %+v guessed %v, want cpu %v, mem 8 GiB, not guessed", slot.ask, slot.guessed, DefaultWeight.CPU)
 			}
 			if m.Enforcing() {
-				if cpus, mem := m.Limits("a"); cpus <= 0 || mem != 10*gib {
-					t.Errorf("limits %v %d, want a positive CPU limit and 10 GiB", cpus, mem)
+				if cpus, shares, mem := m.Limits("a"); cpus != 0 || shares != 0 || mem != 10*gib {
+					t.Errorf("a light job: limits %v %d %d, want no CPU limit and 10 GiB", cpus, shares, mem)
 				}
 			}
 		})
 	}
 }
 
-func TestLimitsAreTheGrantAndAQuarterMoreMemoryClampedToTheVM(t *testing.T) {
+// Memory is limited at 125% of the ask, clamped to the Docker VM; the heavy quota is 85% of the VM's 12 CPUs.
+func TestLimitsAreAQuarterMoreMemoryClampedToTheVM(t *testing.T) {
 	m := enforcing(t, hostLoad(0))
 	slot, err := m.Enter(context.Background(), &config.Job{Name: "a", Weight: &config.Weight{CPU: 4, Mem: 8 * gib}}, false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
 	}
-	cpus, mem := m.Limits("a")
-	if cpus != 4 || mem != 10*gib {
-		t.Errorf("limits %v %d, want 4 cores and 10 GiB", cpus, mem)
+	if cpus, shares, mem := m.Limits("a"); cpus != 0 || shares != 0 || mem != 10*gib {
+		t.Errorf("limits %v %d %d, want no CPU limit and 10 GiB: a CPU weight is ignored since 0.4", cpus, shares, mem)
 	}
 	slot.Done(JobEnd{OK: true})
-	big, err := m.Enter(context.Background(), &config.Job{Name: "b", Weight: &config.Weight{CPU: 40, Mem: 16 * gib}}, false, nil)
+	big, err := m.Enter(context.Background(), &config.Job{Name: "b", Heavy: &yes, Weight: &config.Weight{CPU: 40, Mem: 16 * gib}}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cpus, mem := m.Limits("b"); cpus != 10.2 || mem != 17*gib {
-		t.Errorf("a 40-core ask is granted the ceiling (10.2 of the VM's 12 cores); memory clamps to the VM's 17 GiB: limits %v %d", cpus, mem)
+	if cpus, shares, mem := m.Limits("b"); cpus != 10.2 || shares != 512 || mem != 17*gib {
+		t.Errorf("a heavy job runs at the cap (10.2 of the VM's 12 cores); memory clamps to the VM's 17 GiB: limits %v %d %d", cpus, shares, mem)
 	}
 	big.Done(JobEnd{OK: true})
-	if cpus, mem := m.Limits("b"); cpus != 0 || mem != 0 {
+	if cpus, shares, mem := m.Limits("b"); cpus != 0 || shares != 0 || mem != 0 {
 		t.Error("limits after the job ended")
 	}
 	obs := newMon(t, nil, nil)
-	if c, mm := obs.Limits("a"); c != 0 || mm != 0 {
+	if c, s, mm := obs.Limits("a"); c != 0 || s != 0 || mm != 0 {
 		t.Error("observe must not limit containers")
 	}
 }
@@ -116,10 +115,10 @@ func TestBoostRaisesMemoryOnly(t *testing.T) {
 }
 
 func TestEnforceWaitsInOrderAndReportsWhy(t *testing.T) {
-	// Room for one job at a time: the second Enter waits until the first is done.
+	// Memory for one job at a time (each asks the default 1 GiB): the second Enter waits until the first is done.
 	take := func(context.Context) (sched.Sample, error) {
 		s := idle()
-		s.HostCap = sched.Pool{CPU: 1/0.85 + 0.001, Mem: 64 * gib}
+		s.HostCap = sched.Pool{CPU: 12, Mem: gib*100/85 + 1<<20}
 		s.Host = sched.Pool{}
 		return s, nil
 	}
@@ -151,7 +150,7 @@ func TestEnforceWaitsInOrderAndReportsWhy(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(why, "cores free, needs 1.0") {
+	if !strings.HasPrefix(why, "host mem: 1.0 GiB in use + 1.0 GiB wanted is over the 85% ceiling") {
 		t.Errorf("waiting reason %q", why)
 	}
 }
@@ -183,8 +182,8 @@ func TestAGuessedWeightIsNeverAContainerCap(t *testing.T) {
 		t.Fatal(s, err)
 	}
 	defer s.Done(JobEnd{OK: true})
-	if c, mem := m.Limits("fresh"); c != 0 || mem != 0 {
-		t.Errorf("no declared weight and no history must not cap the container: %v %d", c, mem)
+	if c, shares, mem := m.Limits("fresh"); c != 0 || shares != 0 || mem != 0 {
+		t.Errorf("no declared weight and no history must not cap the container: %v %d %d", c, shares, mem)
 	}
 }
 
@@ -203,7 +202,7 @@ func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
 	m.Mode = userconfig.Enforce
 	m.Now = nil
 	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
-	slot, err := m.Enter(context.Background(), &config.Job{Name: "b", Weight: &config.Weight{CPU: 40, Mem: 16 * gib}}, false, nil)
+	slot, err := m.Enter(context.Background(), &config.Job{Name: "b", Heavy: &yes, Weight: &config.Weight{Mem: 16 * gib}}, false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
 	}
@@ -211,8 +210,8 @@ func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
 	m.mu.Lock()
 	m.last, m.haveLast = sched.Sample{}, false
 	m.mu.Unlock()
-	if cpus, mem := m.Limits("b"); cpus != 10.2 || mem != 17*gib {
-		t.Errorf("limits %v %d, want 10.2 cores and the VM's 17 GiB", cpus, mem)
+	if cpus, shares, mem := m.Limits("b"); cpus != 10.2 || shares != 512 || mem != 17*gib {
+		t.Errorf("limits %v %d %d, want 10.2 cores and the VM's 17 GiB", cpus, shares, mem)
 	}
 }
 
@@ -304,132 +303,47 @@ func hostLoad(cpu float64) func(context.Context) (sched.Sample, error) {
 
 var e2e = &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 9, Mem: 4 * gib}}
 
-func TestLimitsUseTheGrant(t *testing.T) {
-	m := enforcing(t, hostLoad(3.2)) // ceiling 10.2 cores, so 7.0 are free
-	slot, err := m.Enter(context.Background(), e2e, false, nil)
-	if err != nil || slot == nil {
-		t.Fatal(slot, err)
-	}
-	done := false
-	finish := func() {
-		if !done {
-			done = true
-			slot.Done(JobEnd{OK: true})
-		}
-	}
-	defer finish()
-	if cpus, mem := m.Limits("e2e"); cpus != 7.0 || mem != 5*gib {
-		t.Errorf("limits %v %d, want 7.0 cores and 5 GiB", cpus, mem)
-	}
-	if g := m.Grant("e2e"); g.CPU != 7.0 || g.Mem != 4*gib {
-		t.Errorf("grant %+v", g)
-	}
-	a, ok := m.Admission("e2e")
-	if !ok || !a.Reduced() || a.Ask.CPU != 9 || a.Grant.CPU != 7.0 || a.Floor != 2.25 || !a.Limited {
-		t.Errorf("%+v %v", a, ok)
-	}
-	if ls := m.Store.Leases(); len(ls) != 1 || ls[0].Ask.CPU != 9 || ls[0].Grant.CPU != 7.0 {
-		t.Errorf("lease %+v", ls)
-	}
-	finish()
-	if l := lines(t, m)[0]; l.GrantCPU != 7.0 || l.WeightCPU != 9 || l.FloorCPU != 2.25 || l.WouldGrantCPU != 0 {
-		t.Errorf("enforce records the grant, not a would-be one: %+v", l)
-	}
-}
-
-func TestObserveRecordsTheGrantEnforceWouldGive(t *testing.T) {
+// The job line records the pools' capacities as the job found them (design §4.8.9).
+func TestLineRecordsTheCapacities(t *testing.T) {
 	m := warm(t, newMon(t, hostLoad(3.2), nil))
 	slot, err := m.Enter(context.Background(), e2e, false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
 	}
-	if cpus, mem := m.Limits("e2e"); cpus != 0 || mem != 0 {
-		t.Errorf("observe limited the container: %v %d", cpus, mem)
-	}
-	if a, _ := m.Admission("e2e"); a.Grant != a.Ask || a.Limited {
-		t.Errorf("observe reduced the job: %+v", a)
-	}
-	if ls := m.Store.Leases(); ls[0].Grant.CPU != 9 {
-		t.Errorf("observe counts the lease at its ask: %+v", ls[0])
-	}
 	slot.Done(JobEnd{OK: true})
 	l := lines(t, m)[0]
-	if l.WouldGrantCPU != 7.0 || l.GrantCPU != 0 || l.WeightCPU != 9 || l.FloorCPU != 2.25 {
-		t.Errorf("%+v", l)
+	if l.HostCapCPU != 12 || l.VMCapCPU != 12 || l.VMCapMem != 17*gib || l.WeightCPU != 9 || l.WouldGrantCPU != 0 {
+		t.Errorf("line %+v", l)
 	}
-	if a, ok := m.Admission("e2e"); !ok || a.Ask.CPU != 9 {
+	if a, ok := m.Admission("e2e"); !ok || a.Ask.CPU != 9 || a.Grant != a.Ask {
 		t.Errorf("Admission after Done: %+v %v", a, ok)
 	}
-	if l.HostCapCPU != 12 || l.VMCapCPU != 12 || l.VMCapMem != 17*gib {
-		t.Errorf("capacities: %+v", l)
-	}
 }
 
-func TestNativeAskIsAllOrNothing(t *testing.T) {
-	m := enforcing(t, hostLoad(3.2))
-	m.Queue = 150 * time.Millisecond
-	_, err := m.Enter(context.Background(), &config.Job{Name: "n", Weight: &config.Weight{CPU: 9, Mem: gib}}, true, nil)
-	var busy *BusyError
-	if !errors.As(err, &busy) || !strings.Contains(busy.Why, "needs 9.0") {
-		t.Fatalf("a native job with 7 cores free must wait for its whole ask: %v", err)
-	}
-	obs := warm(t, newMon(t, hostLoad(3.2), nil))
-	s, _ := obs.Enter(context.Background(), &config.Job{Name: "n", Weight: &config.Weight{CPU: 9, Mem: gib}}, true, nil)
-	defer s.Done(JobEnd{OK: true})
-	if a, _ := obs.Admission("n"); a.Grant != a.Ask || !a.Native {
-		t.Errorf("%+v", a)
-	}
-}
-
-func TestSmallVMGrantNeverExceedsTheVM(t *testing.T) {
+// A heavy job on a small VM runs at 85% of it: 3.4 of 4 cores (design §4.8.4).
+func TestSmallVMQuotaIsTheCeilingOfTheVM(t *testing.T) {
 	m := enforcing(t, func(context.Context) (sched.Sample, error) {
 		s := idle()
 		s.VMCap.CPU, s.Host.CPU = 4, 0
 		return s, nil
 	})
-	slot, err := m.Enter(context.Background(), e2e, false, nil)
-	if err != nil || slot == nil {
-		t.Fatal(slot, err)
+	enter(t, m, heavyJob("e2e"), false)
+	if cpus, _, _ := m.Limits("e2e"); cpus != 3.4 {
+		t.Errorf("limits cpus %v, want 3.4 (85%% of the VM's 4)", cpus)
 	}
-	defer slot.Done(JobEnd{OK: true})
-	if cpus, _ := m.Limits("e2e"); cpus <= 0 || cpus > 3.4+1e-9 {
-		t.Errorf("limits cpus %v, want at most 3.4 (85%% of the VM's 4)", cpus)
-	}
-}
-
-func TestMemoryRetryIsGrantedCPUAfresh(t *testing.T) {
-	var cpu atomic.Uint64 // the host's other load in milli-cores
-	cpu.Store(3200)
-	m := enforcing(t, func(context.Context) (sched.Sample, error) {
-		s := idle()
-		s.Host.CPU = float64(cpu.Load()) / 1000
-		return s, nil
-	})
-	first, err := m.Enter(context.Background(), e2e, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c1, m1 := m.Limits("e2e")
-	first.Done(JobEnd{Resource: true})
-	cpu.Store(1000)
-	m.Boost("e2e", 1.5)
-	second, err := m.Enter(context.Background(), e2e, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Done(JobEnd{OK: true})
-	c2, m2 := m.Limits("e2e")
-	if c1 != 7.0 || c2 != 9 || m1 != 5*gib || m2 != int64(7.5*gib) {
-		t.Errorf("first %v cores %d, retry %v cores %d", c1, m1, c2, m2)
+	if n := m.IdemCPUs("e2e"); n != 3 {
+		t.Errorf("IDEM_CPUS %d, want 3 (floor of 3.4, nothing else running)", n)
 	}
 }
 
-func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
+// A job behind another in its lane says whom it waits behind, and its ticket says the same for `idem status`. It
+// names no CPU figure since 0.4.
+func TestQueuedNoteNamesWhoIsAhead(t *testing.T) {
 	m := enforcing(t, hostLoad(8))
 	m.Queue = 10 * time.Second
 	m.Store.Alive = func(lock.Holder) bool { return true }
-	// A waiter ahead of this job, so its note is the queue note.
-	ahead, _ := m.Store.Ticket(context.Background(), lock.Holder{PID: 1, RunID: "ahead", Repo: "gamma", Job: "unit", Since: time.Now()})
+	// A waiter ahead of this job in its lane, so its note is the queue note.
+	ahead, _ := m.Store.TicketFor(context.Background(), lock.Holder{PID: 1, RunID: "ahead", Repo: "gamma", Job: "unit", Since: time.Now()}, sched.InVM, sched.Light, gib)
 	defer ahead.Cancel()
 	got := make(chan string, 1)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -445,136 +359,30 @@ func TestQueuedNoteSaysWhatIsFree(t *testing.T) {
 	}()
 	why := <-got
 	var inFile string
-	for i := 0; i < 200 && !strings.Contains(inFile, "; 2.2 cores free"); i++ {
-		for _, w := range m.Store.Waiting() {
-			if w.RunID == "R1" {
-				inFile = w.Why
-			}
+	for _, w := range m.Store.Waiting() {
+		if w.RunID == "R1" {
+			inFile = w.Why
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
 	<-finished
-	if !strings.Contains(inFile, "; 2.2 cores free, needs at least 2.3") {
-		t.Errorf("idem status reads the ticket, which must carry the free figure: %q", inFile)
-	}
-	if !strings.HasPrefix(why, "queued behind gamma unit") || !strings.Contains(why, "; 2.2 cores free, needs at least 2.3") {
+	if !strings.HasPrefix(why, "queued behind gamma unit") || strings.Contains(why, "cores") {
 		t.Errorf("%q", why)
 	}
-}
-
-// A waiter behind another on a small VM (2 cores, ceiling 1.7) has no decision of its own, yet the floor its ticket
-// carries, which `idem status --json` reads, is capped by the smaller pool as `idem load` caps it (design §4.8.3).
-func TestQueuedTicketFloorIsCappedByTheSmallerPool(t *testing.T) {
-	small := func(context.Context) (sched.Sample, error) { s := idle(); s.VMCap.CPU = 2; return s, nil }
-	m := enforcing(t, small)
-	m.Queue = 10 * time.Second
-	m.Store.Alive = func(lock.Holder) bool { return true }
-	ahead, _ := m.Store.Ticket(context.Background(), lock.Holder{PID: 1, RunID: "ahead", Repo: "gamma", Job: "unit", Since: time.Now()})
-	defer ahead.Cancel()
-	ctx, cancel := context.WithCancel(context.Background())
-	finished := make(chan struct{})
-	go func() { defer close(finished); _, _ = m.Enter(ctx, e2e, false, nil) }()
-	var mine sched.Waiter
-	for i := 0; i < 200 && mine.Why == ""; i++ {
-		for _, w := range m.Store.Waiting() {
-			if w.RunID == "R1" {
-				mine = w
-			}
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	cancel()
-	<-finished
-	if !strings.HasPrefix(mine.Why, "queued behind gamma unit") {
-		t.Fatalf("the job is not behind the other waiter: %+v", mine)
-	}
-	if math.Abs(mine.Floor-1.7) > 1e-9 {
-		t.Errorf("ticket floor %v, want 1.7, the small VM's ceiling", mine.Floor)
-	}
-	sm, _ := small(context.Background())
-	if f := cappedFloor(mine, sm, 85); math.Abs(f-mine.Floor) > 1e-9 {
-		t.Errorf("idem load shows %v, idem status %v", f, mine.Floor)
-	}
-}
-
-// Design §4.8.5: the refusal names the other load in each pool, the job's floor and its ask.
-func TestBusyErrorNamesOtherLoadFloorAndAsk(t *testing.T) {
-	m := enforcing(t, hostLoad(9)) // ceiling 10.2 cores: other load alone leaves 1.2, under e2e's floor of 2.25
-	m.Queue = 100 * time.Millisecond
-	_, err := m.Enter(context.Background(), e2e, false, nil)
-	var busy *BusyError
-	if !errors.As(err, &busy) {
-		t.Fatalf("err = %v", err)
-	}
-	if busy.Ask.CPU != 9 || busy.Floor != 2.25 || busy.OtherHost.CPU != 9 || busy.OtherHost.Mem != 10*gib || !busy.OtherBelowFloor {
-		t.Errorf("%+v", busy)
-	}
-	for _, want := range []string{
-		"other load: host 9.0 cores 10.0 GiB, vm 0.0 cores 0.0 GiB",
-		"this job needs at least 2.3 cores (asks 9.0)",
-		"other load alone leaves less than that",
-	} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("%q\nlacks %q", err.Error(), want)
-		}
-	}
-	// The job's metrics line says so too, for the report (design §4.8.9).
-	var l metrics.Line
-	for _, x := range lines(t, m) {
-		if x.Job == "e2e" {
-			l = x
-		}
-	}
-	if l.Outcome != sched.OutcomeBusy || l.FloorCPU != 2.25 || !l.OtherBelowFloor {
-		t.Errorf("line %+v", l)
-	}
-
-	// Without the figures (a lock wait) the message is as before.
-	plain := (&BusyError{Waited: time.Second}).Error()
-	if strings.Contains(plain, "other load") || strings.Contains(plain, "needs at least") {
-		t.Errorf("%q", plain)
-	}
-}
-
-// Design §4.8.6: a job that fails with a reduced grant is load-affected whatever the host load; one that passes is
-// a pass. The run's line says so too, and counts the jobs that never started.
-func TestReducedGrantFailureIsLoadAffected(t *testing.T) {
-	m := enforcing(t, hostLoad(3.2)) // ceiling 10.2 cores: e2e asks 9 and gets 7.0
-	slot, err := m.Enter(context.Background(), e2e, false, nil)
-	if err != nil || slot == nil {
-		t.Fatal(slot, err)
-	}
-	if a, _ := m.Admission("e2e"); !a.Reduced() {
-		t.Fatalf("fixture: %+v is not reduced", a)
-	}
-	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
-	m.Finish(RunEnd{OK: false, Total: 2, NotStarted: 1})
-	var job, run metrics.Line
-	for _, l := range lines(t, m) {
-		if l.Kind == metrics.KindRun {
-			run = l
-		} else if l.Job == "e2e" {
-			job = l
-		}
-	}
-	if job.Outcome != sched.OutcomeLoadAffected || run.Outcome != sched.OutcomeLoadAffected || run.JobsNotStarted != 1 {
-		t.Errorf("job %q, run %q with %d not started", job.Outcome, run.Outcome, run.JobsNotStarted)
+	if inFile != why {
+		t.Errorf("idem status reads the ticket, which must say what the waiter says: %q, %q", inFile, why)
 	}
 }
 
 // A job the run stopped (never started, or cancelled by a queue limit) writes a marked line and does not make the
-// run load-affected, even with a reduced grant: beside another job's plain failure the run is a gate failure. Since
-// 0.4 the stopped job's own line is not tested (sched.Judge).
+// run load-affected: beside another job's plain failure the run is a gate failure. Since 0.4 the stopped job's own
+// line is not tested (sched.Judge).
 func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
 	for _, end := range []JobEnd{{NotStarted: true}, {Cancelled: true}} {
 		m := enforcing(t, hostLoad(3.2))
 		slot, err := m.Enter(context.Background(), e2e, false, nil)
 		if err != nil || slot == nil {
 			t.Fatal(slot, err)
-		}
-		if a, _ := m.Admission("e2e"); !a.Reduced() {
-			t.Fatalf("fixture: %+v is not reduced", a)
 		}
 		slot.Done(end)
 		unit := &config.Job{Name: "unit", Weight: &config.Weight{CPU: 1, Mem: gib}}
@@ -600,25 +408,16 @@ func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
 	}
 }
 
-// Design §4.8.3, §4.8.6: a guessed weight's container stays uncapped, so a grant below its ask limited nothing. Its
-// failure is a plain gate failure, and it never started "with less than it asked for".
-func TestUncappedGuessIsNotAReducedGrant(t *testing.T) {
-	m := enforcing(t, func(context.Context) (sched.Sample, error) {
-		s := idle()
-		s.VMCap.CPU = 1 // ceiling 0.85: the 1-core guess is granted 0.85
-		return s, nil
-	})
-	guess := &config.Job{Name: "lint"}
-	slot, err := m.Enter(context.Background(), guess, false, nil)
+// Since 0.4 nothing is reduced: a job's failure is load-affected only when the host was over the ceiling (design
+// §4.8.6), and a quiet failure, with or without a heavy quota, is a plain gate failure.
+func TestQuotaFailureIsAGateFailure(t *testing.T) {
+	m := enforcing(t, hostLoad(3.2))
+	slot, err := m.Enter(context.Background(), heavyJob("e2e"), false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
 	}
-	a, _ := m.Admission("lint")
-	if !a.Guessed || a.Limited || a.Grant.CPU >= a.Ask.CPU {
+	if a, _ := m.Admission("e2e"); a.Reduced() || a.Quota != 10.2 {
 		t.Fatalf("fixture: %+v", a)
-	}
-	if a.Reduced() {
-		t.Errorf("%+v: an uncapped container is not reduced", a)
 	}
 	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
 	if got := m.Finish(RunEnd{OK: false, Total: 1}); got != sched.OutcomeGate {
@@ -626,52 +425,299 @@ func TestUncappedGuessIsNotAReducedGrant(t *testing.T) {
 	}
 }
 
-// Design §4.8.6: a reduced-grant attempt killed for memory is retried; when the retry passes, the job is no reduced
-// failure. Another job's plain failure then leaves the run a gate failure, not load-affected.
-func TestRecoveredReducedAttemptIsNotAReducedFailure(t *testing.T) {
-	m := enforcing(t, hostLoad(3.2)) // ceiling 10.2 cores: e2e asks 9 and gets 7.0
-	for _, end := range []JobEnd{{OK: false, Resource: true}, {OK: true}} {
-		slot, err := m.Enter(context.Background(), e2e, false, nil)
-		if err != nil || slot == nil {
-			t.Fatal(slot, err)
-		}
-		if a, _ := m.Admission("e2e"); !a.Reduced() {
-			t.Fatalf("fixture: %+v is not reduced", a)
-		}
-		slot.Done(end)
+// A refusal names only what admission knew: a refusal with a memory ask names it with the lane, and one without (a
+// lock wait) names none.
+func TestBusyMessageNamesWhatItKnows(t *testing.T) {
+	known := (&BusyError{Waited: time.Minute, Ask: sched.Pool{Mem: 4 * gib}, Lane: sched.Heavy}).Error()
+	if strings.Contains(known, "less than that") || !strings.Contains(known, "this heavy job needs 4.0 GiB") || strings.Contains(known, "cores") {
+		t.Errorf("%q", known)
 	}
-	unit := &config.Job{Name: "unit", Weight: &config.Weight{CPU: 1, Mem: gib}}
-	slot, err := m.Enter(context.Background(), unit, false, nil)
-	if err != nil || slot == nil {
-		t.Fatal(slot, err)
-	}
-	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
-	if got := m.Finish(RunEnd{OK: false, Total: 2}); got != sched.OutcomeGate {
-		t.Errorf("run outcome %q, want gate", got)
+	if noLane := (&BusyError{Waited: time.Minute, Ask: sched.Pool{Mem: gib}}).Error(); !strings.Contains(noLane, "this light job needs 1.0 GiB") {
+		t.Errorf("%q", noLane)
 	}
 }
 
-// A refusal names only what admission knew: with no floor (a critical memory pressure refused the job before one was
-// worked out) it gives the ask alone, and a shortfall of memory is named as memory, not as the CPU floor.
-func TestBusyMessageNamesWhatItKnows(t *testing.T) {
-	noFloor := (&BusyError{Waited: time.Minute, Ask: sched.Pool{CPU: 9, Mem: 4 * gib}}).Error()
-	if strings.Contains(noFloor, "at least") || !strings.Contains(noFloor, "this job asks 9.0 cores") {
-		t.Errorf("%q", noFloor)
+// heavySample is the machine of the design's examples: a 12-CPU Docker VM, so a cap of 10.2 cores at 85%, and 3.9
+// cores of other load on the host.
+func heavySample(context.Context) (sched.Sample, error) {
+	s := idle()
+	s.Host.CPU = 3.9
+	return s, nil
+}
+
+var yes, no = true, false
+
+// heavyJob declares its lane and its memory: 4 GiB, so a 5 GiB container limit.
+func heavyJob(name string) *config.Job {
+	return &config.Job{Name: name, Heavy: &yes, Weight: &config.Weight{Mem: 4 * gib}}
+}
+
+// enter admits job or fails the test, and ends its slot with the test.
+func enter(t *testing.T, m *Monitor, job *config.Job, native bool) *Slot {
+	t.Helper()
+	slot, err := m.Enter(context.Background(), job, native, func(why string) { t.Errorf("%s waited: %s", job.Name, why) })
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
 	}
+	t.Cleanup(func() { slot.Done(JobEnd{OK: true}) })
+	return slot
+}
+
+// Design §4.8.4: in enforce a heavy container runs under --cpus at the cap (10.2 on a 12-CPU VM at 85%), left out when
+// that is the whole VM, and --cpu-shares 512; a light one under neither. Both get 125% of a known memory ask; a guessed
+// ask sets no --memory.
+func TestHeavyLimits(t *testing.T) {
+	m := enforcing(t, heavySample)
+	enter(t, m, heavyJob("e2e"), false)
+	if cpus, shares, mem := m.Limits("e2e"); cpus != 10.2 || shares != 512 || mem != 5*gib {
+		t.Errorf("heavy: limits %v %d %d, want 10.2 512 5 GiB", cpus, shares, mem)
+	}
+	if a, _ := m.Admission("e2e"); a.Lane != sched.Heavy || a.Quota != 10.2 || a.IdemCPUs != 6 || a.Limited || a.Reduced() {
+		t.Errorf("heavy: admitted %+v", a)
+	}
+	if ls := m.Store.Leases(); len(ls) != 1 || ls[0].Lane != sched.Heavy || ls[0].Quota != 10.2 || ls[0].Weight.CPU != 10.2 {
+		t.Errorf("heavy lease %+v", ls)
+	}
+
+	light := &config.Job{Name: "unit", Heavy: &no, Weight: &config.Weight{Mem: 4 * gib}}
+	enter(t, m, light, false)
+	if cpus, shares, mem := m.Limits("unit"); cpus != 0 || shares != 0 || mem != 5*gib {
+		t.Errorf("light: limits %v %d %d, want 0 0 5 GiB", cpus, shares, mem)
+	}
+
+	guessing := enforcing(t, heavySample)
+	enter(t, guessing, &config.Job{Name: "build", Heavy: &yes}, false) // no weight and no history: the 1 GiB ask is a guess
+	if cpus, shares, mem := guessing.Limits("build"); cpus != 10.2 || shares != 512 || mem != 0 {
+		t.Errorf("guessed memory: limits %v %d %d, want 10.2 512 and no memory limit", cpus, shares, mem)
+	}
+
+	whole := enforcing(t, heavySample)
+	whole.Ceiling = 1.0
+	enter(t, whole, heavyJob("e2e"), false)
+	if cpus, shares, mem := whole.Limits("e2e"); cpus != 0 || shares != 512 || mem != 5*gib {
+		t.Errorf("ceiling 100: limits %v %d %d, want no --cpus, 512, 5 GiB", cpus, shares, mem)
+	}
+	if cpus, shares, mem := m.Limits("nothing"); cpus != 0 || shares != 0 || mem != 0 {
+		t.Errorf("a job with no slot: %v %d %d", cpus, shares, mem)
+	}
+}
+
+// The job line records what the container ran under (design §4.8.9): its lane, its quota as grantCpu, and the
+// IDEM_CPUS it got.
+func TestHeavyLineRecordsTheQuota(t *testing.T) {
+	m := enforcing(t, heavySample)
+	slot, err := m.Enter(context.Background(), heavyJob("e2e"), false, nil)
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	slot.Done(JobEnd{OK: true})
+	l := lines(t, m)[0]
+	if l.Lane != "heavy" || l.GrantCPU != 10.2 || l.IdemCPUs != 6 || l.WaitedFor != "" || l.WouldGrantCPU != 0 || l.FloorCPU != 0 {
+		t.Errorf("line %+v", l)
+	}
+}
+
+// Design §4.8.4: IDEM_CPUS is advice for every container job in enforce, light ones too; a native job and observe get
+// none.
+func TestIdemCPUsAdvice(t *testing.T) {
+	m := enforcing(t, heavySample)
+	enter(t, m, &config.Job{Name: "unit", Weight: &config.Weight{Mem: gib}}, false)
+	if n := m.IdemCPUs("unit"); n != 6 {
+		t.Errorf("light container: IdemCPUs %d, want 6", n)
+	}
+	enter(t, m, &config.Job{Name: "n", Weight: &config.Weight{Mem: gib}}, true)
+	if n := m.IdemCPUs("n"); n != 0 {
+		t.Errorf("native: IdemCPUs %d, want none", n)
+	}
+	if n := m.IdemCPUs("nothing"); n != 0 {
+		t.Errorf("no slot: %d", n)
+	}
+	var none *Monitor
+	if none.IdemCPUs("unit") != 0 {
+		t.Error("nil monitor")
+	}
+	obs := warm(t, newMon(t, heavySample, nil))
+	enter(t, obs, &config.Job{Name: "unit", Weight: &config.Weight{Mem: gib}}, false)
+	if n := obs.IdemCPUs("unit"); n != 0 {
+		t.Errorf("observe: IdemCPUs %d, want none", n)
+	}
+}
+
+// Review focus 5: the sample and job of TestHeavyLimits, with another run holding the heavy slot, in observe: no
+// limits, no IDEM_CPUS, no wait; the line records the lane, the would-be IDEM_CPUS and what enforce would have waited for.
+func TestObserveIsInvisible(t *testing.T) {
+	m := warm(t, newMon(t, heavySample, nil))
+	held, err := m.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "beta", Job: "e2e", Sha: "3f1c2abdeadbeef"}, sched.InVM, sched.Heavy, gib, 10.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	slot, err := m.Enter(context.Background(), heavyJob("e2e"), false, func(why string) { t.Errorf("observe waited: %s", why) })
+	if err != nil || slot == nil {
+		t.Fatal(slot, err)
+	}
+	if cpus, shares, mem := m.Limits("e2e"); cpus != 0 || shares != 0 || mem != 0 {
+		t.Errorf("observe limited the container: %v %d %d", cpus, shares, mem)
+	}
+	if n := m.IdemCPUs("e2e"); n != 0 {
+		t.Errorf("observe set IDEM_CPUS: %d", n)
+	}
+	if a, _ := m.Admission("e2e"); a.Lane != sched.Heavy || a.Quota != 0 || a.IdemCPUs != 0 || a.QueueMs != 0 {
+		t.Errorf("admitted %+v", a)
+	}
+	var mine sched.Lease
+	for _, l := range m.Store.Leases() {
+		if l.ID == slot.h.Lease().ID {
+			mine = l
+		}
+	}
+	if mine.Lane != sched.Heavy || mine.Quota != 0 || mine.Weight.CPU != 10.2 {
+		t.Errorf("observe's lease %+v: want the heavy lane, no quota, the cap as its weight", mine)
+	}
+	slot.Done(JobEnd{OK: true})
+	l := lines(t, m)[0]
+	if l.Lane != "heavy" || l.IdemCPUs != 6 || l.WaitedFor != "heavy" || !strings.HasPrefix(l.WouldDelay, sched.HeavyQueuedPrefix+"beta e2e @ 3f1c2ab") ||
+		l.GrantCPU != 0 || l.QueueMs != 0 {
+		t.Errorf("line %+v", l)
+	}
+}
+
+// Design §4.8.3: a heavy job waits for the heavy slot; a light one never does. A heavy job still waiting at
+// limits.queue is refused, and the refusal names the lane and the job's memory, not CPU.
+func TestEnforceHeavyWaitsForTheLane(t *testing.T) {
+	m := enforcing(t, heavySample)
+	m.Queue = 200 * time.Millisecond
+	held, err := m.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "beta", Job: "e2e", Sha: "3f1c2abdeadbeef"}, sched.InVM, sched.Heavy, gib, 10.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	enter(t, m, &config.Job{Name: "unit", Heavy: &no, Weight: &config.Weight{Mem: gib}}, false)
+
+	_, err = m.Enter(context.Background(), heavyJob("e2e"), false, nil)
+	var busy *BusyError
+	if !errors.As(err, &busy) {
+		t.Fatalf("err = %v, want a refusal", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"(queued for the heavy lane behind beta e2e @ 3f1c2ab", "this heavy job needs 4.0 GiB"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("%q\nlacks %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "cores") {
+		t.Errorf("the refusal names CPU: %q", msg)
+	}
+	var l metrics.Line
+	for _, x := range lines(t, m) {
+		if x.Job == "e2e" {
+			l = x
+		}
+	}
+	if l.Outcome != sched.OutcomeBusy || l.Lane != "heavy" || l.WaitedFor != "heavy" {
+		t.Errorf("line %+v", l)
+	}
+}
+
+// Carried from the Task 4 review: only memory makes a job oversized. A native job asking for more CPU than the host has
+// is admitted beside another lease (0.3 marked it oversized and made it wait for the machine to empty); a memory ask
+// over the ceiling still waits for the machine to empty.
+func TestOnlyMemorySetsOversized(t *testing.T) {
+	m := enforcing(t, heavySample)
+	m.Queue = 200 * time.Millisecond
+	held, err := m.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "beta", Job: "lint"}, sched.OnHost, sched.Light, gib, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	enter(t, m, &config.Job{Name: "n", Weight: &config.Weight{CPU: config.MaxWeightCPU, Mem: gib}}, true)
+
+	var kinds []string
+	_, err = m.Enter(context.Background(), &config.Job{Name: "big", Weight: &config.Weight{Mem: 40 * gib}}, true, func(why string) { kinds = append(kinds, why) })
+	var busy *BusyError
+	if !errors.As(err, &busy) || !strings.Contains(busy.Why, "host mem: 40.0 GiB wanted is over the 85% ceiling") {
+		t.Fatalf("err = %v (notes %q), want an oversized memory wait", err, kinds)
+	}
+}
+
+// Design §4.8.3: a retry after a memory kill asks for 1.5 times the memory and keeps its lane.
+func TestMemoryRetryKeepsItsLane(t *testing.T) {
+	m := enforcing(t, heavySample)
+	first, err := m.Enter(context.Background(), heavyJob("e2e"), false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Done(JobEnd{Resource: true})
+	m.Boost("e2e", 1.5)
+	enter(t, m, heavyJob("e2e"), false)
+	if cpus, shares, mem := m.Limits("e2e"); cpus != 10.2 || shares != 512 || mem != int64(7.5*gib) {
+		t.Errorf("retry: limits %v %d %d, want 10.2 512 7.5 GiB", cpus, shares, mem)
+	}
+}
+
+// Design §4.8.7: a native run takes its job's lane (declared, or learned from its container runs), with no quota, no
+// weight and no IDEM_CPUS; its lease shows older readers the cap.
+func TestNativeTakesItsJobsLane(t *testing.T) {
+	m := enforcing(t, heavySample)
+	for i := range 10 {
+		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "learned", Outcome: sched.OutcomePass,
+			WorkCPU: 900, At: time.Now().Add(-time.Duration(i+1) * time.Minute)}, time.Now())
+	}
+	for _, job := range []*config.Job{heavyJob("e2e"), {Name: "learned", Weight: &config.Weight{Mem: gib}}} {
+		slot, err := m.Enter(context.Background(), job, true, nil)
+		if err != nil || slot == nil {
+			t.Fatal(slot, err)
+		}
+		l := slot.h.Lease()
+		if l.Lane != sched.Heavy || l.Place != sched.OnHost || l.Quota != 0 || l.Weight.CPU != 10.2 {
+			t.Errorf("%s: lease %+v", job.Name, l)
+		}
+		if cpus, shares, mem := m.Limits(job.Name); cpus != 0 || shares != 0 || mem != 0 {
+			t.Errorf("%s: limits %v %d %d", job.Name, cpus, shares, mem)
+		}
+		if m.IdemCPUs(job.Name) != 0 {
+			t.Errorf("%s: IDEM_CPUS for a native job", job.Name)
+		}
+		slot.Done(JobEnd{OK: true})
+	}
+}
+
+// Design §4.8.5: a refusal names the other memory in each pool and the job's memory ask; when other memory alone leaves
+// too little, it says no idem job ending lets it in. It names no CPU.
+func TestBusyErrorNamesMemoryAndTheLane(t *testing.T) {
 	m := enforcing(t, func(context.Context) (sched.Sample, error) {
 		s := idle()
 		s.VM.Mem = 14 * gib // other containers leave less than 8 GiB under the VM's 14.45 GiB ceiling
 		return s, nil
 	})
 	m.Queue = 100 * time.Millisecond
-	big := &config.Job{Name: "big", Weight: &config.Weight{CPU: 1, Mem: 8 * gib}}
-	_, err := m.Enter(context.Background(), big, false, nil)
+	_, err := m.Enter(context.Background(), &config.Job{Name: "big", Weight: &config.Weight{Mem: 8 * gib}}, false, nil)
 	var busy *BusyError
-	if !errors.As(err, &busy) || !busy.OtherBelowFloor {
-		t.Fatalf("fixture: %v", err)
+	if !errors.As(err, &busy) || !busy.OtherBelowMem || busy.Lane != sched.Light {
+		t.Fatalf("err = %v (%+v)", err, busy)
 	}
-	msg := err.Error()
-	if strings.Contains(msg, "less than that") || !strings.Contains(msg, "other load alone leaves less than its 8.0 GiB of memory") {
-		t.Errorf("%q", msg)
+	for _, want := range []string{
+		"other memory: host 10.0 GiB, vm 14.0 GiB",
+		"this light job needs 8.0 GiB, and other memory alone leaves less than that, so no idem job ending lets it in",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q\nlacks %q", err.Error(), want)
+		}
+	}
+	if strings.Contains(err.Error(), "cores") {
+		t.Errorf("the refusal names CPU: %q", err.Error())
+	}
+	var l metrics.Line
+	for _, x := range lines(t, m) {
+		if x.Job == "big" {
+			l = x
+		}
+	}
+	if l.Outcome != sched.OutcomeBusy || !l.OtherBelowFloor || l.WaitedFor != "mem" || l.FloorCPU != 0 {
+		t.Errorf("line %+v", l)
+	}
+	// Without the figures (a lock wait) the message is as before.
+	if plain := (&BusyError{Waited: time.Second}).Error(); strings.Contains(plain, "other memory") || strings.Contains(plain, "needs") {
+		t.Errorf("%q", plain)
 	}
 }

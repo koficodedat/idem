@@ -32,6 +32,34 @@ func TestQueuedRunsFiltersByRepoButKeepsTheGlobalPosition(t *testing.T) {
 	}
 }
 
+// The monitor takes the heavy lane's width from the user config, and a waiter reaps a gone holder's containers by its
+// run (design §4.8.3, "A holder that is gone").
+func TestMonitorTakesTheLaneWidthAndReapsByRun(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	if err := os.MkdirAll(filepath.Join(cfg, "idem"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg, "idem", "config.yml"), []byte("scheduler: enforce\nheavy-lane: 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var reaped []string
+	m := NewMonitor(MonitorSpec{StateDir: t.TempDir(), RunID: "R1", ReapRun: func(_ context.Context, run string) { reaped = append(reaped, run) }})
+	if m.HeavyLane != 3 {
+		t.Errorf("heavy lane %d, want 3", m.HeavyLane)
+	}
+	if m.Store.Reap == nil {
+		t.Fatal("no reap hook")
+	}
+	m.Store.Reap(context.Background(), sched.Orphan{Holder: lock.Holder{RunID: "gone"}})
+	if len(reaped) != 1 || reaped[0] != "gone" {
+		t.Errorf("reaped %q, want the gone holder's run", reaped)
+	}
+	if NewMonitor(MonitorSpec{StateDir: t.TempDir()}).Store.Reap != nil {
+		t.Error("a reap hook with nothing to reap with")
+	}
+}
+
 func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
 	state := t.TempDir()
 	a := &App{Repo: &git.Repo{Dir: "/work/gamma"}, StateDir: state, Docker: &docker.CLI{Bin: "/nonexistent/docker"}}
@@ -73,15 +101,20 @@ func TestWithSchedRecordsAskGrantAndQueue(t *testing.T) {
 	dir := t.TempDir()
 	m := &load.Monitor{Mode: userconfig.Enforce, Store: sched.Store{Dir: dir + "/sched", Sample: take, Spacing: time.Millisecond, PollMin: 5 * time.Millisecond, PollMax: 10 * time.Millisecond},
 		MetricsDir: dir + "/metrics", Repo: "gamma", RunID: "R1", Take: take}
-	job := &config.Job{Name: "e2e", Weight: &config.Weight{CPU: 9, Mem: 4 << 30}}
-	slot, err := m.Enter(context.Background(), job, false, nil)
-	if err != nil || slot == nil {
-		t.Fatal(slot, err)
+	heavy := true
+	for _, job := range []*config.Job{{Name: "e2e", Heavy: &heavy, Weight: &config.Weight{CPU: 9, Mem: 4 << 30}}, {Name: "unit", Weight: &config.Weight{CPU: 9, Mem: 4 << 30}}} {
+		slot, err := m.Enter(context.Background(), job, false, nil)
+		if err != nil || slot == nil {
+			t.Fatal(slot, err)
+		}
+		slot.Done(load.JobEnd{OK: true})
 	}
-	slot.Done(load.JobEnd{OK: true})
-	j := withSched(record.JobRec{Name: "e2e", OK: true}, m)
-	if j.AskCPU != 9 || j.GrantCPU != 7 || j.OtherCPU != 3.2 {
-		t.Errorf("%+v", j)
+	// The record's grantCpu is the --cpus the container ran under: the heavy quota, 85% of the VM's 12 cores.
+	if j := withSched(record.JobRec{Name: "e2e", OK: true}, m); j.AskCPU != 9 || j.GrantCPU != 10.2 || j.OtherCPU != 3.2 {
+		t.Errorf("heavy: %+v", j)
+	}
+	if j := withSched(record.JobRec{Name: "unit", OK: true}, m); j.AskCPU != 9 || j.GrantCPU != 0 || j.OtherCPU != 3.2 {
+		t.Errorf("light: %+v", j)
 	}
 	if got := withSched(record.JobRec{Name: "never"}, m); got.AskCPU != 0 || got.GrantCPU != 0 {
 		t.Errorf("a job with no slot: %+v", got)

@@ -69,6 +69,30 @@ func HeavyQuota(vmCPUs, ceiling float64) float64 {
 	return math.Floor(vmCPUs*ceiling+1e-6) / 100
 }
 
+// HeavyShares is a heavy container's CPU weight (`--cpu-shares`; cgroup v2 weight 59 with runc 1.5.1). A light one gets
+// Docker's default. Proposed (design §4.8.4).
+const HeavyShares = 512
+
+// LaneCap is the cap a heavy job's lease shows older readers (Decision.LegacyCPU): HeavyQuota of the VM's CPUs, or of
+// the host's with no VM reading. 0 with neither.
+func LaneCap(s Sample, ceiling float64) float64 { return HeavyQuota(laneCPUs(s), ceiling) }
+
+// IdemCPUs is the IDEM_CPUS a container job's steps get when it starts (design §4.8.4): the whole cores free under the
+// heavy quota, floor(cap − other host CPU − the measured CPU of idem's other running jobs), at least min(2, floor(cap))
+// and at least 1, at most max(1, floor(cap)), where cap is ceiling percent of the VM's CPUs. It is advice and decides
+// nothing; others are the leases held when the job starts, its own not among them.
+func IdemCPUs(s Sample, others []Lease, ceiling float64) int {
+	limit := math.Floor(s.VMCap.CPU*ceiling/100 + 1e-9)
+	hostOther, _ := Other(s, others)
+	free := limit - hostOther.CPU
+	for _, l := range others {
+		free -= l.Measured.CPU
+	}
+	n := math.Floor(free + 1e-9)
+	lo, hi := math.Max(1, math.Min(2, limit)), math.Max(1, limit)
+	return int(math.Min(math.Max(n, lo), hi))
+}
+
 // leaseWeight is the Weight a 0.4 lease writes for older readers (design §4.8.1): the cap for a heavy job
 // (Decision.LegacyCPU), else 1 core, and its memory ask. Ask and Grant stay zero, so an idem 0.3 reads this weight.
 func leaseWeight(cpu float64, memAsk int64) Pool {

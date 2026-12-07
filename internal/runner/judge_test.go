@@ -164,7 +164,7 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 				one := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 				mon, _ = enforceMon(t, one, 100*time.Millisecond)
 				// Another process's job holds the only slot for the whole case.
-				h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 1})
+				h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
 				if err != nil {
 					t.Fatal(err)
 				}

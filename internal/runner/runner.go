@@ -547,7 +547,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
 		stopped, timedOut := false, false
 		r.Stop, r.StoppedBy, r.Exit, r.Hung = "", "", nil, false
-		limitCPU, limitMem := o.Monitor.Limits(job.Name)
+		_, _, limitMem := o.Monitor.Limits(job.Name)
 		ran := time.Now()
 		jctx, cancel := context.WithTimeout(ctx, timeout)
 		for i, step := range job.Steps {
@@ -652,7 +652,6 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		p := o.Monitor.Peak(job.Name)
 		r.Fatal = &load.ResourceError{Job: job.Name, PeakMem: p.Mem, PeakCPU: p.CPU, LimitMem: limitMem, Attempts: attempt + 1, Exhausted: "memory"}
-		_ = limitCPU
 		if o.abort != nil {
 			o.abort(r.Fatal)
 		}
@@ -864,22 +863,17 @@ func (e *oomError) Error() string {
 	return "killed: out of memory"
 }
 
-// idemCPUs is the whole number of cores in a container job's grant, at least 1, exposed to its steps as IDEM_CPUS
-// so a test runner's worker count follows the grant (design §4.8.4). Empty unless the scheduler enforces (observe
-// changes nothing a job can see), and always empty for a native job, which has no grant (design §4.8.7).
+// idemCPUs is the IDEM_CPUS a container job's steps get: advice on how many workers to start, set at admission from
+// the cap less the other load (design §4.8.4), never a limit. Empty unless the scheduler enforces (observe changes
+// nothing a job can see), and always empty for a native job (design §4.8.7).
 func idemCPUs(m *load.Monitor, job string, native bool) string {
-	if native || !m.Enforcing() {
+	if native {
 		return ""
 	}
-	w := m.Grant(job).CPU
-	if w <= 0 {
-		return ""
+	if n := m.IdemCPUs(job); n > 0 {
+		return strconv.Itoa(n)
 	}
-	n := int(w)
-	if n < 1 {
-		n = 1
-	}
-	return strconv.Itoa(n)
+	return ""
 }
 
 // ---- native mode -------------------------------------------------------------------------------------------
@@ -1089,7 +1083,7 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 		spec.Env["NODE_EXTRA_CA_CERTS"] = "/etc/idem/ca.pem"
 		spec.Env["SSL_CERT_FILE"] = "/etc/idem/ca.pem"
 	}
-	spec.CPUs, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
+	spec.CPUs, spec.CPUShares, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
 	if n := idemCPUs(c.o.Monitor, job.Name, false); n != "" {
 		spec.Env["IDEM_CPUS"] = n
 	}
