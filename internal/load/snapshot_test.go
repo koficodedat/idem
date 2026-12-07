@@ -104,3 +104,68 @@ func TestQueueFloorIsCappedByTheSmallerPool(t *testing.T) {
 		}
 	}
 }
+
+// The view names each lease's lane and a heavy one's quota, who holds the heavy slot, and each lane's queue with the
+// plain note of what it waits for (design §4.8.5, §4.8.9).
+func TestSnapshotShowsLanesQuotaAndTheHeavySlot(t *testing.T) {
+	sm := idle()
+	sm.VMCap = sched.Pool{CPU: 12, Mem: 17 * gib}
+	leases := []sched.Lease{
+		{ID: "a", Repo: "alpha", Sha: "3f1c2abdeadbeef", Job: "e2e", Place: sched.InVM, Lane: sched.Heavy, Quota: 10.2, Admitted: t0.Add(-130 * time.Second),
+			Ask: sched.Pool{Mem: 6 * gib}, Grant: sched.Pool{Mem: 6 * gib}, Weight: sched.Pool{CPU: 10.2, Mem: 6 * gib}},
+		{ID: "b", Repo: "beta", Job: "unit", Place: sched.InVM, Lane: sched.Light, Admitted: t0.Add(-time.Minute),
+			Ask: sched.Pool{CPU: 2, Mem: gib}, Grant: sched.Pool{CPU: 2, Mem: gib}},
+		{ID: "c", Repo: "gamma", Job: "old", Place: sched.InVM, Admitted: t0.Add(-time.Minute), // a 0.3 lease: no lane
+			Ask: sched.Pool{CPU: 2, Mem: gib}, Grant: sched.Pool{CPU: 2, Mem: gib}},
+	}
+	waiting := []sched.Waiter{
+		{Seq: 1, Repo: "delta", Job: "lint", Lane: sched.Light, Since: t0.Add(-time.Minute), Why: "queued behind beta unit @ 1111111, position 1"},
+		{Seq: 2, Repo: "alpha", Sha: "9a8b7c6dead", Job: "e2e", Place: sched.InVM, Lane: sched.Heavy, Since: t0.Add(-2 * time.Minute),
+			Why: sched.HeavyQueuedPrefix + "alpha e2e @ 3f1c2ab (2m10s)"},
+		{Seq: 3, Repo: "beta", Job: "e2e", Place: sched.InVM, Lane: sched.Heavy, Since: t0.Add(-time.Minute),
+			Why: sched.HeavyQueuedPrefix + "alpha e2e @ 9a8b7c6, position 2"},
+	}
+	s := NewSnapshot("enforce", 85, sm, leases, waiting, nil, t0)
+	if l := s.Leases[0]; l.Lane != "heavy" || l.QuotaCPU != 10.2 {
+		t.Errorf("%+v", l)
+	}
+	if l := s.Leases[1]; l.Lane != "light" || l.QuotaCPU != 0 {
+		t.Errorf("%+v", l)
+	}
+	if l := s.Leases[2]; l.Lane != "light" {
+		t.Errorf("a lease with no lane and a small ask is light: %+v", l)
+	}
+	if w := s.Queue[1]; w.Lane != "heavy" || w.LanePosition != 1 || w.Position != 2 || w.QuotaCPU != 10.2 {
+		t.Errorf("%+v", w)
+	}
+	if w := s.Queue[2]; w.LanePosition != 2 || w.Position != 3 {
+		t.Errorf("%+v", w)
+	}
+	if w := s.Queue[0]; w.Lane != "light" || w.LanePosition != 1 || w.QuotaCPU != 0 {
+		t.Errorf("%+v", w)
+	}
+	txt := s.Text()
+	for _, want := range []string{"heavy  alpha", "10.2 cpu quota", "light  beta", "heavy slot held by alpha e2e @ 3f1c2ab (2m10s)",
+		"heavy lane: 2 waiting", "light lane: 1 waiting", "1. alpha e2e @ 9a8b7c6", "2. beta e2e",
+		"queued for the heavy lane behind alpha e2e @ 9a8b7c6, position 2"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("text lacks %q:\n%s", want, txt)
+		}
+	}
+	b, _ := json.Marshal(s)
+	for _, want := range []string{`"lane":"heavy"`, `"quotaCpu":10.2`, `"lanePosition":2`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("json lacks %s: %s", want, b)
+		}
+	}
+}
+
+// With no heavy lease or waiter the view says nothing about the heavy lane, and the old queue text still holds.
+func TestSnapshotWithOnlyLightJobsSaysNothingOfTheHeavyLane(t *testing.T) {
+	leases := []sched.Lease{{ID: "a", Repo: "gamma", Job: "unit", Place: sched.InVM, Admitted: t0, Ask: sched.Pool{CPU: 2}, Grant: sched.Pool{CPU: 2}}}
+	s := NewSnapshot("enforce", 85, idle(), leases, []sched.Waiter{{Seq: 1, Repo: "beta", Since: t0}}, nil, t0)
+	txt := s.Text()
+	if strings.Contains(txt, "heavy") || !strings.Contains(txt, "1. beta") {
+		t.Errorf("%s", txt)
+	}
+}
