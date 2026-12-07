@@ -901,7 +901,13 @@ func (s Store) tryWith(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	}
 	// Each lane spaces its own admissions (design §4.8.3): an admission in the other lane holds back nothing here.
 	spacing := s.spacing(t.lane)
-	if since := time.Since(s.lastAdmit(t.lane)); since < spacing {
+	since := time.Since(s.lastAdmit(t.lane))
+	if since < 0 {
+		// A stamp in the future: the wall clock stepped back since. Waiting for it to catch up would hold the lane
+		// for the whole step; the spacing counts as passed instead.
+		since = spacing
+	}
+	if since < spacing {
 		why := SpacingPrefix + spacing.String() + " apart"
 		// An oversized head keeps its mark while it waits only on the spacing: cleared, it would let the other lane
 		// start a job each time the machine empties within the spacing, and the oversized job might never run.

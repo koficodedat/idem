@@ -477,7 +477,8 @@ leave both the same, and the ceiling's margin and the memory limits cover them. 
 light admissions low, at most six on one reading (a reading serves for 5 s, both ends included). The heavy lane keeps 3 s: heavy jobs are the large ones, and with
 `heavy-lane: 1` the slot, not the spacing, is what a heavy job waits for. Each lane counts from its own last
 admission, so a stream of light jobs a second apart cannot keep a heavy head from ever seeing its 3 s, and a heavy
-admission holds no light job back. Every admission still stamps `last-admit`, from which an idem 0.3 on the machine
+admission holds no light job back. A lane's stamp dated in the future (the wall clock stepped back) counts as a
+spacing ago, so the step never holds a lane. Every admission still stamps `last-admit`, from which an idem 0.3 on the machine
 spaces its own.
 
 **The reading behind a decision.** A decision reads one machine reading: a sample, and what each lease had measured

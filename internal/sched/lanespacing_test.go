@@ -96,6 +96,36 @@ func TestLightSpacingIsNeverWiderThanHeavy(t *testing.T) {
 	}
 }
 
+// A lane stamp dated in the future (the wall clock stepped back after an admission) holds the lane back no longer than
+// one spacing: the waiter treats the spacing as passed, and the next admission stamps the lane anew.
+func TestALaneStampInTheFutureHoldsNothingBack(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Spacing, s.LightSpacing = 0, 0 // the defaults
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(s.laneAdmitPath(Light), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(s.laneAdmitPath(Light), later, later); err != nil {
+		t.Fatal(err)
+	}
+	tk, _ := s.TicketFor(context.Background(), holder("r1", "alpha", "unit"), InVM, Light, gib)
+	h, w, err := s.try(context.Background(), tk, InVM, Pool{Mem: gib}, func(Sample, []Lease) Decision { return Decision{OK: true} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h == nil {
+		tk.Cancel()
+		t.Fatalf("the light head waits %s (%q) behind a stamp an hour ahead", w.pace, w.why)
+	}
+	h.Release()
+	if st, err := os.Stat(s.laneAdmitPath(Light)); err != nil || st.ModTime().After(time.Now().Add(time.Minute)) {
+		t.Errorf("the admission did not stamp the lane anew: %v %v", st.ModTime(), err)
+	}
+}
+
 // Every admission, in either lane, still stamps last-admit: an idem 0.3 on the machine spaces its own admissions from
 // it (design §4.8.1, mixed versions).
 func TestEveryAdmissionStampsLastAdmitForOlderIdem(t *testing.T) {
