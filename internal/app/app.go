@@ -315,22 +315,23 @@ func jobRec(j runner.JobResult) record.JobRec {
 	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop, Hung: j.Hung}
 }
 
-// Stopped names the jobs that are neither passed nor failed, for the last line: "not tested: e2e; not started: b;
-// cancelled: c; not tested: build (idem failed)", or "". A job a clock stopped is not tested (design §4.8.5): its
-// timeout or limits.run says how fast the machine was, and the message above it says which.
+// Stopped names the jobs that are neither passed nor failed, for the last line: "not tested: e2e, build (idem
+// failed); not started: b; cancelled: c", or "". A job a clock stopped is not tested (design §4.8.5): its timeout or
+// limits.run says how fast the machine was, and the message above it says which.
 func Stopped(res *runner.Result, order []string) string {
-	var parts []string
-	if s := res.Slow(order); len(s) > 0 {
-		parts = append(parts, "not tested: "+strings.Join(s, ", "))
+	var parts, untested []string
+	untested = append(untested, res.Slow(order)...)
+	for _, f := range res.IdemFailed(order) {
+		untested = append(untested, f+" (idem failed)")
+	}
+	if len(untested) > 0 {
+		parts = append(parts, "not tested: "+strings.Join(untested, ", "))
 	}
 	if ns := res.NotStarted(order); len(ns) > 0 {
 		parts = append(parts, "not started: "+strings.Join(ns, ", "))
 	}
 	if c := res.Cancelled(order); len(c) > 0 {
 		parts = append(parts, "cancelled: "+strings.Join(c, ", "))
-	}
-	if f := res.IdemFailed(order); len(f) > 0 {
-		parts = append(parts, "not tested: "+strings.Join(f, ", ")+" (idem failed)")
 	}
 	return strings.Join(parts, "; ")
 }

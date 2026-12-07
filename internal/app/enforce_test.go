@@ -165,7 +165,7 @@ func TestStoppedNamesNotStartedAndCancelledJobs(t *testing.T) {
 		{Name: "f", Reason: "exit code 1", Exit: &one, NotTested: true},
 	}}
 	order := []string{"a", "b", "c", "d", "e", "f", "g"}
-	if got := Stopped(res, order); got != "not tested: g; not started: b; cancelled: c; not tested: e (idem failed)" {
+	if got := Stopped(res, order); got != "not tested: g, e (idem failed); not started: b; cancelled: c" {
 		t.Errorf("%q", got)
 	}
 	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a", "f"}) {

@@ -379,6 +379,65 @@ func TestEnforceClockCountsWaits(t *testing.T) {
 	}
 }
 
+// inProcess sets e's environment (the fake GitHub, its token, git's config, the fake docker's PATH) in this process,
+// and opens an App on it whose machine reading has room in both pools, so enforce admits container jobs.
+func (e *env) inProcess(t *testing.T, dockerDir string, out *strings.Builder) *App {
+	t.Helper()
+	for _, v := range e.vars {
+		if k, val, ok := strings.Cut(v, "="); ok {
+			t.Setenv(k, val)
+		}
+	}
+	a := e.openIn(t, dockerDir, out)
+	a.sample = func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: 1, Mem: 4 << 30},
+			VMCap: sched.Pool{CPU: 12, Mem: 16 << 30}, MemPressure: 2}, nil
+	}
+	return a
+}
+
+// When the run deadline ends a run in which a job failed by itself, the pre-push hook's last line says FAILED (an
+// agent reading it must not take a failure for a time problem), with the deadline after it, and the failure posted
+// names only the failed job: the one still waiting for its lock never started.
+func TestFailureBesideAWaitAtTheDeadlineSaysFailed(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e, dir := slowEnv(t, gh, "scheduler: enforce\n", "  a: {steps: [{run: 'true'}]}\n")
+	sha := e.useRunLimit("  bad: {steps: [{run: 'true'}]}\n  locked: {exclusive: shared, steps: [{run: 'true'}]}\n")
+	rel, err := lock.Acquire(context.Background(), filepath.Join(e.stateDir(), "locks"), "shared",
+		lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, func(lock.Holder) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	var out strings.Builder
+	a := e.inProcess(t, dir, &out)
+	code := a.PrePush(context.Background(), "origin",
+		strings.NewReader("refs/heads/main "+sha+" refs/heads/other "+strings.Repeat("0", 40)+"\n"))
+	text := out.String()
+	if code != 1 || !regexp.MustCompile(`idem: FAILED in [0-9.]+m?s \(run exceeded 1s\); not started: locked; the push is cancelled`).MatchString(text) {
+		t.Fatalf("pre-push exited %d, want 1 and FAILED in its last line:\n%s", code, text)
+	}
+	if gh.count() != 1 || gh.posts[0]["state"] != "failure" || !strings.HasSuffix(gh.posts[0]["description"], "failed: bad") {
+		t.Errorf("posts %v, want one failure naming only bad", gh.posts)
+	}
+}
+
+// When limits.run falls while idem copies the artifacts of a job whose steps passed, and the copy succeeds, every job
+// passed: in observe the run passes and posts success; with the scheduler off it fails as before. enforce, on the
+// same wall clock since 0.4, passes too (run in this process, where the machine reading can be given).
+func TestRunDeadlineDuringAnArtifactCopyInEnforce(t *testing.T) {
+	e, dir := slowEnv(t, nil, "scheduler: enforce\n", "  a: {steps: [{run: 'true'}]}\n")
+	sha := e.useRunLimit("  copy: {artifacts: [out/], steps: [{run: 'true'}]}\n")
+	var out strings.Builder
+	a := e.inProcess(t, dir, &out)
+	if _, err := a.Run(context.Background(), RunOptions{Sha: sha, Parallel: 1}); err != nil {
+		t.Fatalf("enforce: %v\n%s", err, out.String())
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 1 || !runs[0].OK {
+		t.Errorf("run records %+v", runs)
+	}
+}
+
 // When limits.run falls while idem copies the artifacts of a job whose steps passed, and the copy succeeds, every job
 // passed: in observe the run passes and posts success; with the scheduler off it fails as before.
 func TestRunDeadlineDuringAnArtifactCopy(t *testing.T) {

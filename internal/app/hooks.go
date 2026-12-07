@@ -101,9 +101,11 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 				a.View.Note("idem: could not post the failure status: " + perr.Error())
 			}
 		}
+		// FAILED first, whatever else ended the run (the run deadline, a queue limit after the failure): a reader, often
+		// an agent, must not take a failed gate for a time problem.
 		msg := "idem: FAILED in " + res.Duration.Round(100*time.Millisecond).String()
 		if err != nil {
-			msg = "idem: " + err.Error()
+			msg += " (" + err.Error() + ")"
 		}
 		if s := Stopped(res, out.Config.JobOrder); s != "" {
 			msg += "; " + s
