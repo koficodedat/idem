@@ -76,6 +76,22 @@ func TestLockCountsTheCommandOnTheMachine(t *testing.T) {
 	}
 }
 
+// The command's line records its facts (design §4.8.9): its own exit code, the network, and a lane. A failing
+// command is a failure.
+func TestLockLineRecordsTheCommandsExit(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"lock", "e2e", "--", "sh", "-c", "exit 7"}, &out, &errOut); code != 7 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	ls, _ := metrics.Read(filepath.Join(state, "idem", "metrics"), time.Now().Add(-time.Hour))
+	if len(ls) != 1 || ls[0].Exit == nil || *ls[0].Exit != 7 || !ls[0].Net || ls[0].Lane == "" || !ls[0].Native || ls[0].Outcome != "gate" {
+		t.Errorf("metrics: %+v", ls)
+	}
+}
+
 func TestLockOffTouchesNothingExtra(t *testing.T) {
 	state := t.TempDir()
 	cfg := t.TempDir()

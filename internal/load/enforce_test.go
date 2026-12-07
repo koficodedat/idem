@@ -526,7 +526,7 @@ func TestReducedGrantFailureIsLoadAffected(t *testing.T) {
 	if a, _ := m.Admission("e2e"); !a.Reduced() {
 		t.Fatalf("fixture: %+v is not reduced", a)
 	}
-	slot.Done(JobEnd{OK: false})
+	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
 	m.Finish(RunEnd{OK: false, Total: 2, NotStarted: 1})
 	var job, run metrics.Line
 	for _, l := range lines(t, m) {
@@ -542,7 +542,8 @@ func TestReducedGrantFailureIsLoadAffected(t *testing.T) {
 }
 
 // A job the run stopped (never started, or cancelled by a queue limit) writes a marked line and does not make the
-// run load-affected, even with a reduced grant.
+// run load-affected, even with a reduced grant: beside another job's plain failure the run is a gate failure. Since
+// 0.4 the stopped job's own line is not tested (sched.Judge).
 func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
 	for _, end := range []JobEnd{{NotStarted: true}, {Cancelled: true}} {
 		m := enforcing(t, hostLoad(3.2))
@@ -554,14 +555,22 @@ func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
 			t.Fatalf("fixture: %+v is not reduced", a)
 		}
 		slot.Done(end)
-		if got := m.Finish(RunEnd{OK: false, Total: 1}); got != sched.OutcomeGate {
+		unit := &config.Job{Name: "unit", Weight: &config.Weight{CPU: 1, Mem: gib}}
+		if slot, err = m.Enter(context.Background(), unit, false, nil); err != nil || slot == nil {
+			t.Fatal(slot, err)
+		}
+		slot.Done(JobEnd{Exit: intp(1)})
+		if got := m.Finish(RunEnd{OK: false, Total: 2}); got != sched.OutcomeGate {
 			t.Errorf("%+v: run outcome %q, want gate", end, got)
 		}
 		var job metrics.Line
 		for _, l := range lines(t, m) {
-			if l.Kind == metrics.KindJob {
+			if l.Kind == metrics.KindJob && l.Job == "e2e" {
 				job = l
 			}
+		}
+		if job.Outcome != sched.OutcomeNotTested {
+			t.Errorf("%+v: line outcome %q, want not-tested", end, job.Outcome)
 		}
 		if job.NotStarted != end.NotStarted || job.Cancelled != end.Cancelled {
 			t.Errorf("%+v: line %+v", end, job)
@@ -589,7 +598,7 @@ func TestUncappedGuessIsNotAReducedGrant(t *testing.T) {
 	if a.Reduced() {
 		t.Errorf("%+v: an uncapped container is not reduced", a)
 	}
-	slot.Done(JobEnd{OK: false})
+	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
 	if got := m.Finish(RunEnd{OK: false, Total: 1}); got != sched.OutcomeGate {
 		t.Errorf("run outcome %q, want gate", got)
 	}
@@ -614,7 +623,7 @@ func TestRecoveredReducedAttemptIsNotAReducedFailure(t *testing.T) {
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
 	}
-	slot.Done(JobEnd{OK: false})
+	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
 	if got := m.Finish(RunEnd{OK: false, Total: 2}); got != sched.OutcomeGate {
 		t.Errorf("run outcome %q, want gate", got)
 	}

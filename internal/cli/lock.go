@@ -20,6 +20,7 @@ import (
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/runner"
 	"github.com/koficodedat/idem/internal/version"
 )
 
@@ -128,11 +129,13 @@ func newLock() *cobra.Command {
 				}
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			cmdOK := false
-			defer func() { slot.Done(load.JobEnd{OK: cmdOK}) }()
+			// The facts its metrics line records (design §4.8.9). A native command can reach the network.
+			end := load.JobEnd{NotStarted: true, Net: true}
+			defer func() { slot.Done(end) }()
 			if err := child.Start(); err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
+			end.NotStarted = false
 			if err := lock.SetPGID(LockDir(), name, child.Process.Pid); err != nil {
 				fmt.Fprintln(cmd.ErrOrStderr(), "idem: could not record the command's process group:", err)
 			}
@@ -143,6 +146,7 @@ func newLock() *cobra.Command {
 			case werr = <-done:
 			case <-ctx.Done():
 				stop() // a second Ctrl-C now kills idem itself
+				end.Stop = runner.StopInterrupt
 				_ = syscall.Kill(-child.Process.Pid, syscall.SIGTERM)
 				select {
 				case werr = <-done:
@@ -154,8 +158,16 @@ func newLock() *cobra.Command {
 			// The leader has exited; descendants it left (a server, a browser) may still run. The lock is
 			// released (deferred) only once the whole group is gone.
 			lock.ReapGroup(child.Process.Pid, 10*time.Second)
-			cmdOK = werr == nil
 			var ee *exec.ExitError
+			switch {
+			case end.Stop != "":
+				// idem stopped it: how it then exited says nothing of the command (one that traps SIGTERM exits 0).
+			case werr == nil:
+				end.OK, end.Exit = true, new(int)
+			case errors.As(werr, &ee) && ee.ExitCode() >= 0:
+				code := ee.ExitCode()
+				end.Exit = &code
+			}
 			if errors.As(werr, &ee) {
 				return &ExitError{Code: ee.ExitCode()}
 			}

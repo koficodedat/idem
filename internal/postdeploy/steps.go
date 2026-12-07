@@ -344,17 +344,16 @@ func failedTests(res *runner.Result, names []string) []string {
 // while it worked, or that its timeout stopped, did not.
 func failed(j runner.JobResult) bool { return j.Failure() }
 
-// couldNotRun names the failed jobs when idem could run none of them, and nil when any failed by itself. A job that
-// never started (the run ended while it waited) or that a queue limit after a failure cancelled is neither: it is
-// left out.
+// couldNotRun names the jobs idem could not run (no log file, Docker or idem failing: runner.JobResult.IdemFailed),
+// and nil when any job failed by itself. A job that never started (the run ended while it waited) or that a queue
+// limit after a failure cancelled is neither: it is left out.
 func couldNotRun(res *runner.Result) []string {
 	var out []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
 		switch {
-		case !failed(j):
-		case !j.NotTested:
+		case failed(j) && !j.NotTested:
 			return nil
-		default:
+		case failed(j), j.IdemFailed():
 			out = append(out, j.Name)
 		}
 	}
@@ -365,7 +364,7 @@ func couldNotRun(res *runner.Result) []string {
 // no reason for the failure.
 func firstReason(res *runner.Result) string {
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
-		if failed(j) && j.NotTested {
+		if (failed(j) && j.NotTested) || j.IdemFailed() {
 			return reasonOr(j.Reason)
 		}
 	}

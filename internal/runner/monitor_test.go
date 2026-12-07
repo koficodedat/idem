@@ -855,25 +855,30 @@ func TestBusyWhileAnotherJobStillWorksIsMachineBusy(t *testing.T) {
 	}
 	order := o.Config.JobOrder
 	// Nothing is recorded for a refused run; the stopped job is not "cancelled", which is only for the queue limit
-	// after a failure.
+	// after a failure. Since 0.4 it is not failed either: idem stopped it, so it has no exit of its own and is not
+	// tested (sched.Judge).
 	f, ns := res.Failed(order), res.NotStarted(order)
-	if len(f) != 1 || len(ns) != 1 || len(res.Cancelled(order)) != 0 {
+	if len(f) != 0 || len(ns) != 1 || len(res.Cancelled(order)) != 0 {
 		t.Fatalf("failed %v, not started %v, cancelled %v", f, ns, res.Cancelled(order))
 	}
+	stoppedJob := map[string]string{"a": "b", "b": "a"}[ns[0]]
+	if j := jobNamed(res, stoppedJob); j.OK || j.Exit != nil || j.Verdict() != sched.VerdictNotTested {
+		t.Errorf("stopped job %+v: want no exit, not tested", j)
+	}
 	// The stopped job's metrics line is marked, so it is not a short run of the job (it is no gate or load-affected
-	// run either). The result still lists it as failed.
+	// run either).
 	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
 	n := 0
 	for _, l := range ls {
-		if l.Kind == metrics.KindJob && l.Job == f[0] {
+		if l.Kind == metrics.KindJob && l.Job == stoppedJob {
 			n++
-			if !l.Cancelled || l.NotStarted {
-				t.Errorf("job %s line: cancelled %v, notStarted %v, want a cancelled mark", l.Job, l.Cancelled, l.NotStarted)
+			if !l.Cancelled || l.NotStarted || l.Outcome != sched.OutcomeNotTested {
+				t.Errorf("job %s line: cancelled %v, notStarted %v, outcome %s, want a cancelled mark, not tested", l.Job, l.Cancelled, l.NotStarted, l.Outcome)
 			}
 		}
 	}
 	if n != 1 {
-		t.Errorf("%d lines for the stopped job %s: %+v", n, f[0], ls)
+		t.Errorf("%d lines for the stopped job %s: %+v", n, stoppedJob, ls)
 	}
 }
 
@@ -1124,10 +1129,10 @@ func (f finishFailExec) finish(context.Context, *config.Job, bool) (map[string]s
 	return nil, errors.New("hashing outputs failed")
 }
 
-// Design §4.8.5: a job whose steps passed but whose outputs could not be hashed failed, and counts for a queue limit
-// from then, as a failed step does. A job the run's end stopped while idem finished with it does not count: after the
-// queue limit ended a run in which a job had failed it is cancelled; a refusal marks its line; the run deadline stops
-// it, as it does a working job: not tested, not failed (design §7.1).
+// A job whose steps passed but whose outputs could not be hashed is not tested since 0.4: idem failed, not the
+// command (sched.Judge, design §7.1). It does not count for a queue limit (design §4.8.5). A job the run's end stopped
+// while idem finished with it does not count either: after the queue limit ended a run in which a job had failed it
+// is cancelled; a refusal marks its line; the run deadline stops it, as it does a working job.
 func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 	cases := []struct {
 		name                         string
@@ -1135,10 +1140,10 @@ func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 		wantMarked, wantCancelled    bool
 		wantLineCancelled, wantError bool
 	}{
-		{name: "run goes on", wantMarked: true, wantError: true},
+		{name: "run goes on"},
 		{name: "queue limit after a failure", cause: &queueAfterFailure{failed: 1, job: "b", busy: &load.BusyError{}},
 			wantCancelled: true, wantLineCancelled: true},
-		{name: "machine busy", cause: &load.BusyError{}, wantLineCancelled: true, wantError: true},
+		{name: "machine busy", cause: &load.BusyError{}, wantLineCancelled: true},
 		{name: "run deadline", cause: runDeadline{time.Minute}},
 	}
 	for _, c := range cases {

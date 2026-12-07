@@ -152,8 +152,9 @@ func TestQueueLimitAfterAFailedJobRecordsAFailure(t *testing.T) {
 
 // The last line names the jobs the run's end stopped, apart from the failed ones (design §4.8.5).
 func TestStoppedNamesNotStartedAndCancelledJobs(t *testing.T) {
+	one := 1
 	res := &runner.Result{Jobs: []runner.JobResult{
-		{Name: "a", Reason: "exit code 1"},
+		{Name: "a", Reason: "exit code 1", Exit: &one}, // its own exit: a failure (sched.Judge)
 		{Name: "c", Cancelled: true},
 		{Name: "b", NotStarted: true, NotTested: true},
 		{Name: "d", OK: true},

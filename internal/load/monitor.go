@@ -28,6 +28,10 @@ var DefaultWeight = sched.Pool{CPU: 1, Mem: 1 << 30}
 // DefaultPoll is how often a running job's use is sampled.
 const DefaultPoll = 5 * time.Second
 
+// LaneLight is the lane every job line records until jobs are put in lanes (design §4.8.4). A job line with a lane
+// reads with the 0.4 rules, also from a development build (the replay test).
+const LaneLight = "light"
+
 // Monitor is one run's view of the machine.
 type Monitor struct {
 	Mode       userconfig.Mode
@@ -55,7 +59,9 @@ type Monitor struct {
 	busy     bool                  // the host was over the ceiling at some sample during this run
 	// reduced says, per job, whether its last attempt ran with a reduced grant and failed. A later attempt replaces
 	// an earlier one's: a memory-kill retry that passes leaves no reduced failure.
-	reduced  map[string]bool
+	reduced map[string]bool
+	// verdicts is each job's verdict, as its line records it. A later attempt replaces an earlier one's.
+	verdicts map[string]sched.Verdict
 	last     sched.Sample
 	haveLast bool
 	pollCtx  context.Context
@@ -163,7 +169,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask}
 	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), Native: native, WeightCPU: ask.CPU, WeightMem: ask.Mem}
+		Mode: string(m.Mode), Native: native, Lane: LaneLight, WeightCPU: ask.CPU, WeightMem: ask.Mem}
 	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis}
 	var h *sched.Handle
 	var err error
@@ -176,6 +182,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 				l := s.entry
 				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
 				l.FloorCPU, l.OtherBelowFloor = busy.Floor, busy.OtherBelowFloor
+				m.judged(job.Name, sched.Judge(FactsFromLine(l))) // not tested: it never ran
 				_ = metrics.Append(m.MetricsDir, l, l.At)
 				return nil, err
 			}
@@ -438,19 +445,29 @@ func (s *Slot) measured(use sched.Pool) {
 	}
 }
 
-// JobEnd is how a job finished.
+// JobEnd is how a job finished: the facts its verdict is judged from (sched.Judge, design §4.8.9). Done writes each
+// to the job's line and the line's outcome from Judge, so the line can be judged again (the replay test).
 type JobEnd struct {
+	// OK: the job passed. With Exit nil it stands for exit 0: `idem lock` gives only that.
 	OK bool
-	// Resource is an OOM kill or an out-of-space error.
+	// Exit is the step's own exit code when the job's last step exited by itself; nil when something else ended it
+	// (a stop, a memory kill, idem or Docker).
+	Exit *int
+	// Resource: a container was killed for memory (the line's oom).
 	Resource bool
 	// NotStarted and Cancelled mark a job the run stopped (design §4.8.5). The line carries the mark and the job
 	// does not turn the run load-affected.
 	NotStarted, Cancelled bool
 	// TimedOut: the job's timeout or the run deadline stopped it while it worked (design §4.8.10).
 	TimedOut bool
-	// Stop is what stopped the job before it could give a verdict: "timeout" or "run-deadline" (design §7.1). The
-	// line is then not tested, whatever else is true. Empty for a job that ended by itself.
+	// Stop is what stopped the job before it could give a verdict: "timeout", "run-deadline", "interrupt" or
+	// "no-progress". Empty for a job that ended by itself.
 	Stop string
+	// Net: the job can reach the network. Hung: the hang rule stopped it (design §4.8.6). IdemErr: idem or Docker
+	// failed, not the command. CouldNotStart: Docker could not start a container (design §7.1). Attempt is 1 for the
+	// retry after a memory kill.
+	Net, Hung, IdemErr, CouldNotStart bool
+	Attempt                           int
 }
 
 // Usage is the CPU a finished job used, from the samples taken while it ran. Samples is 0 when none was taken, and
@@ -515,9 +532,18 @@ func (s *Slot) Done(e JobEnd) {
 	if len(cpus) > 0 {
 		l.WorkCPU = l.CPUMean * float64(l.DurMs) / 1000
 	}
-	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6). One
-	// a clock stopped did not fail: it is not tested.
 	l.NotStarted, l.Cancelled, l.TimedOut, l.Stop = e.NotStarted, e.Cancelled, e.TimedOut, e.Stop
+	l.Exit = e.Exit
+	if l.Exit == nil && e.OK {
+		l.Exit = new(int)
+	} else if l.Exit != nil {
+		code := *l.Exit
+		l.Exit = &code
+	}
+	l.Net, l.Hung, l.OOM, l.IdemErr, l.CouldNotStart, l.Attempt = e.Net, e.Hung, e.Resource, e.IdemErr, e.CouldNotStart, e.Attempt
+	// The verdict is Judge of the facts the line records, so the line can be judged again and say the same.
+	v := sched.Judge(FactsFromLine(l))
+	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
 	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
 	cores := l.VMCapCPU
 	if s.native || cores == 0 {
@@ -527,14 +553,49 @@ func (s *Slot) Done(e JobEnd) {
 	if s.m.reduced == nil {
 		s.m.reduced = map[string]bool{}
 	}
-	s.m.reduced[s.job] = reduced && !e.OK && e.Stop == ""
+	s.m.reduced[s.job] = reduced && v == sched.VerdictFailure
 	if s.m.used == nil {
 		s.m.used = map[string]Usage{}
 	}
 	s.m.used[s.job] = Usage{CPU: l.CPUMean, Work: l.WorkCPU, Cores: cores, Samples: len(cpus)}
 	s.m.mu.Unlock()
-	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, NotTested: e.Stop != "", ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
+	s.m.judged(s.job, v)
+	l.Outcome = outcome(v, sched.Facts{HostBusy: busy, Reduced: reduced})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
+}
+
+// judged records job's verdict for the run's fold. A later attempt replaces an earlier one's.
+func (m *Monitor) judged(job string, v sched.Verdict) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.verdicts == nil {
+		m.verdicts = map[string]sched.Verdict{}
+	}
+	m.verdicts[job] = v
+}
+
+// outcome is the metrics log's class for a verdict (design §4.8.9). Only labels are added: a failure is
+// cancelled-deadline when limits.run ended its run, else load-affected when the host was over the ceiling or the job
+// ran with a reduced grant, else gate; a run not tested because the machine stayed busy is machine-busy.
+func outcome(v sched.Verdict, f sched.Facts) string {
+	switch v {
+	case sched.VerdictPass:
+		return sched.OutcomePass
+	case sched.VerdictResource:
+		return sched.OutcomeResource
+	case sched.VerdictFailure:
+		switch {
+		case f.DeadlineHit:
+			return sched.OutcomeCancelledDead
+		case f.HostBusy, f.Reduced:
+			return sched.OutcomeLoadAffected
+		}
+		return sched.OutcomeGate
+	}
+	if f.Busy {
+		return sched.OutcomeBusy
+	}
+	return sched.OutcomeNotTested
 }
 
 // FactsFromLine reads the facts a 0.4 job line records, so its verdict can be judged again (design §4.8.9, the
@@ -605,13 +666,38 @@ func (m *Monitor) Finish(e RunEnd) string {
 	m.Stop()
 	m.mu.Lock()
 	busy, reduced := m.busy, slices.Contains(slices.Collect(maps.Values(m.reduced)), true)
+	v := fold(e, slices.Collect(maps.Values(m.verdicts)))
 	m.mu.Unlock()
-	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, NotTested: e.NotTested, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
+	out := outcome(v, sched.Facts{Busy: e.Busy, DeadlineHit: e.DeadlineHit, HostBusy: busy, Reduced: reduced})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
 		Outcome: out, Stop: e.Stop, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)
 	return out
 }
+
+// fold is a run's verdict from its jobs' verdicts (the last attempt of each), as the replay test folds a run line:
+//   - a signal makes the run not tested, whatever its jobs said (design §7.1);
+//   - else any failure fails it, and else a memory kill makes it a resource run;
+//   - else a job not tested, a job that never started or has no verdict, a stop, or a run the caller did not pass
+//     makes it not tested: a run with a job that never ran is never a pass (design §4.8.5);
+//   - else it passed. A run with nothing left to run (a reuse) passes.
+func fold(e RunEnd, jobs []sched.Verdict) sched.Verdict {
+	if e.Stop == stopInterrupt {
+		return sched.VerdictNotTested
+	}
+	switch {
+	case slices.Contains(jobs, sched.VerdictFailure):
+		return sched.VerdictFailure
+	case slices.Contains(jobs, sched.VerdictResource):
+		return sched.VerdictResource
+	case slices.Contains(jobs, sched.VerdictNotTested), e.NotStarted > 0, e.Total > len(jobs), e.Stop != "", !e.OK:
+		return sched.VerdictNotTested
+	}
+	return sched.VerdictPass
+}
+
+// stopInterrupt is a run's stop when a signal ended it (runner.StopInterrupt).
+const stopInterrupt = "interrupt"
 
 // Describe is a one-line summary for logs.
 func (m *Monitor) Describe() string {

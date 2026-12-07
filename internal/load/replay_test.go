@@ -3,6 +3,7 @@ package load
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/sched"
@@ -185,6 +187,98 @@ func TestFactsFromLine(t *testing.T) {
 	}
 }
 
+// Review Focus 1: what the monitor writes is what Judge makes of what it writes. Each run drives the monitor through
+// one shape of job end. Every job line's outcome must be Judge of its own facts, and every run line's the fold of its
+// jobs. Every job line must record its lane, so that a development build's lines read with the 0.4 rules.
+func TestMonitorLinesReplay(t *testing.T) {
+	exit := func(n int) *int { return &n }
+	type end struct {
+		job string
+		JobEnd
+	}
+	runs := []struct {
+		name string
+		jobs []end
+		run  RunEnd
+		want string // the run line's outcome
+	}{
+		{"pass", []end{{"unit", JobEnd{OK: true, Exit: exit(0)}}}, RunEnd{OK: true, Total: 1}, sched.OutcomePass},
+		{"OK alone reads as exit 0 (idem lock)", []end{{"unit", JobEnd{OK: true}}}, RunEnd{OK: true, Total: 1}, sched.OutcomePass},
+		{"own failure beside a pass", []end{{"unit", JobEnd{Exit: exit(1)}}, {"lint", JobEnd{OK: true, Exit: exit(0)}}},
+			RunEnd{Total: 2, Passed: 1}, sched.OutcomeGate},
+		{"failure at the deadline", []end{{"unit", JobEnd{Exit: exit(2)}}, {"e2e", JobEnd{TimedOut: true, Stop: "run-deadline"}}},
+			RunEnd{Total: 2, DeadlineHit: true}, sched.OutcomeCancelledDead},
+		{"memory kill in observe", []end{{"e2e", JobEnd{Resource: true}}, {"unit", JobEnd{OK: true, Exit: exit(0)}}},
+			RunEnd{Total: 2, Passed: 1, Resource: true}, sched.OutcomeResource},
+		{"memory kill, then the retry passes", []end{{"e2e", JobEnd{Resource: true}}, {"e2e", JobEnd{OK: true, Exit: exit(0), Attempt: 1}}},
+			RunEnd{OK: true, Total: 1, Passed: 1, Resource: true}, sched.OutcomePass},
+		{"clock stop", []end{{"e2e", JobEnd{TimedOut: true, Stop: "timeout"}}}, RunEnd{NotTested: true, Stop: "timeout", Total: 1},
+			sched.OutcomeNotTested},
+		{"cancelled beside a failure", []end{{"unit", JobEnd{Exit: exit(1)}}, {"e2e", JobEnd{Cancelled: true}}},
+			RunEnd{Total: 2}, sched.OutcomeGate},
+		{"not started at the deadline", []end{{"unit", JobEnd{OK: true, Exit: exit(0)}}, {"e2e", JobEnd{NotStarted: true}}},
+			RunEnd{NotTested: true, Stop: "run-deadline", Total: 2, Passed: 1, NotStarted: 1}, sched.OutcomeNotTested},
+		{"interrupt beside a failure", []end{{"unit", JobEnd{Exit: exit(1)}}, {"e2e", JobEnd{Stop: "interrupt"}}},
+			RunEnd{NotTested: true, Stop: "interrupt", Total: 2}, sched.OutcomeNotTested},
+		{"idem failed after exit 0", []end{{"build", JobEnd{Exit: exit(0), IdemErr: true}}}, RunEnd{NotTested: true, Total: 1},
+			sched.OutcomeNotTested},
+		{"idem failed after exit 1", []end{{"build", JobEnd{Exit: exit(1), IdemErr: true}}}, RunEnd{Total: 1}, sched.OutcomeGate},
+		{"could not start", []end{{"e2e", JobEnd{NotStarted: true, CouldNotStart: true}}}, RunEnd{NotTested: true, Total: 1},
+			sched.OutcomeNotTested},
+		{"a job with no line", []end{{"unit", JobEnd{OK: true, Exit: exit(0)}}}, RunEnd{Total: 2, Passed: 1}, sched.OutcomeNotTested},
+		{"nothing left to run (a reuse)", nil, RunEnd{OK: true}, sched.OutcomePass},
+	}
+	dir := t.TempDir()
+	for i, c := range runs {
+		m := newMon(t, nil, nil)
+		m.MetricsDir, m.RunID, m.Idem = dir, fmt.Sprintf("r%d", i), "0.0.0-dev"
+		for _, j := range c.jobs {
+			s, err := m.Enter(context.Background(), job(j.job), false, nil)
+			if err != nil || s == nil {
+				t.Fatal(s, err)
+			}
+			s.Done(j.JobEnd)
+		}
+		if got := m.Finish(c.run); got != c.want {
+			t.Errorf("%s: run outcome %q, want %q", c.name, got, c.want)
+		}
+	}
+	ls, err := metrics.Read(dir, t0.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newReplayLog(ls)
+	jobs, want := 0, 0
+	for _, c := range runs {
+		want += len(c.jobs)
+	}
+	for _, l := range ls {
+		n, _ := strconv.Atoi(strings.TrimPrefix(l.Run, "r"))
+		name := runs[n].name
+		rec, ok := recordedVerdict(l.Outcome)
+		if !ok {
+			t.Errorf("%s: %s line outcome %q names no verdict", name, l.Kind, l.Outcome)
+			continue
+		}
+		if l.Kind == metrics.KindRun {
+			if got := r.fold(l); got != rec {
+				t.Errorf("%s: run recorded %s (%s), fold %s", name, rec, l.Outcome, got)
+			}
+			continue
+		}
+		jobs++
+		if l.Lane == "" || !is04(l) {
+			t.Errorf("%s: %s line records no lane: read with the old rules", name, l.Job)
+		}
+		if got := sched.Judge(FactsFromLine(l)); got != rec {
+			t.Errorf("%s: %s recorded %s (%s), judged %s", name, l.Job, rec, l.Outcome, got)
+		}
+	}
+	if jobs != want {
+		t.Errorf("%d job lines, want %d", jobs, want)
+	}
+}
+
 // TestReplayRealLog replays a real metrics file: IDEM_REPLAY_LOG=~/.local/state/idem/metrics/2026-12.jsonl. It
 // checks P1 and P2 on every job line, and for a 0.4 line that its recorded outcome is its verdict, and prints what 0.4
 // makes of each recorded outcome. Never commit a real log.
@@ -333,10 +427,14 @@ func recordedVerdict(outcome string) (sched.Verdict, bool) {
 	return "", false
 }
 
-// fold is a run's verdict from its jobs' lines, the last attempt of each job counting: any failure makes a failed
-// run; else a memory kill makes a resource run; else a job not tested or not started makes it not tested; else it
-// passed. A run with a job that has no line, or no job at all, is not tested: it is never a pass (design §4.8.5).
+// fold is a run's verdict from its jobs' lines, the last attempt of each job counting: a signal makes it not tested
+// (design §7.1); else any failure makes a failed run; else a memory kill makes a resource run; else a job not tested
+// or not started, or a stop, makes it not tested; else it passed. A run with a job that has no line is not tested: it
+// is never a pass (design §4.8.5). A run with no job to run (a reuse with no live jobs) passed.
 func (r replayLog) fold(run metrics.Line) sched.Verdict {
+	if run.Stop == "interrupt" {
+		return sched.VerdictNotTested
+	}
 	last := map[string]metrics.Line{}
 	for _, j := range r.lines {
 		if j.Kind != metrics.KindJob || j.Repo != run.Repo || j.Run != run.Run {
@@ -355,7 +453,7 @@ func (r replayLog) fold(run metrics.Line) sched.Verdict {
 		return sched.VerdictFailure
 	case seen[sched.VerdictResource]:
 		return sched.VerdictResource
-	case seen[sched.VerdictNotTested], len(last) == 0, run.JobsNotStarted > 0, run.JobsTotal > len(last):
+	case seen[sched.VerdictNotTested], run.JobsNotStarted > 0, run.JobsTotal > len(last), run.Stop != "":
 		return sched.VerdictNotTested
 	}
 	return sched.VerdictPass

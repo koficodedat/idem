@@ -22,9 +22,10 @@ func TestJobEnvLayersAndIdemVars(t *testing.T) {
 }
 
 func TestFailedInConfigOrder(t *testing.T) {
+	one := 1 // a failure is the job's own exit (sched.Judge)
 	r := &Result{
-		Jobs: []JobResult{{Name: "unit", OK: true}, {Name: "e2e"}, {Name: "build", Skipped: true}},
-		Live: []JobResult{{Name: "audit"}},
+		Jobs: []JobResult{{Name: "unit", OK: true}, {Name: "e2e", Exit: &one}, {Name: "build", Skipped: true}},
+		Live: []JobResult{{Name: "audit", Exit: &one}},
 	}
 	if got := r.Failed([]string{"audit", "unit", "build", "e2e"}); !reflect.DeepEqual(got, []string{"audit", "e2e"}) {
 		t.Errorf("Failed = %v", got)

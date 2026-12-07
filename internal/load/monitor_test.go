@@ -146,7 +146,7 @@ func TestWeightIsLearnedFromHistoryAndDeclaredWins(t *testing.T) {
 func TestFailureOnABusyHostIsLoadAffected(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return busyHost(), nil }, nil))
 	a, _ := m.Enter(context.Background(), job("a"), false, nil)
-	a.Done(JobEnd{OK: false})
+	a.Done(JobEnd{Exit: intp(1)}) // its own failure
 	b, _ := m.Enter(context.Background(), job("b"), false, nil)
 	b.Done(JobEnd{OK: true})
 	byJob := map[string]string{}
@@ -176,7 +176,7 @@ func TestFailureOnABusyHostIsLoadAffected(t *testing.T) {
 func TestQuietFailureIsAGateFailure(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return idle(), nil }, nil))
 	a, _ := m.Enter(context.Background(), job("a"), false, nil)
-	a.Done(JobEnd{OK: false})
+	a.Done(JobEnd{Exit: intp(1)}) // its own failure
 	if l := lines(t, m)[0]; l.Outcome != sched.OutcomeGate {
 		t.Errorf("%s", l.Outcome)
 	}

@@ -40,15 +40,18 @@ func (f *fakeJobs) RunJobs(_ context.Context, names []string) (*runner.Result, e
 	}
 	res := &runner.Result{OK: true}
 	for _, n := range names {
-		r := runner.JobResult{Name: n, OK: !f.failing[n]}
+		r := runner.JobResult{Name: n, OK: !f.failing[n], Exit: exitCode(0)}
 		if !r.OK {
-			r.Reason = "exit 1"
+			r.Reason, r.Exit = "exit 1", exitCode(1)
 			res.OK = false
 		}
 		res.Jobs = append(res.Jobs, r)
 	}
 	return res, nil
 }
+
+// exitCode is a job's own exit code. A job fails by itself only with a non-zero one (sched.Judge).
+func exitCode(n int) *int { return &n }
 
 func (f *fakeJobs) RunScript(_ context.Context, name, _ string) runner.JobResult {
 	f.mu.Lock()
@@ -414,7 +417,7 @@ func TestRunPulledInJobAfterGateIsError(t *testing.T) {
 			return &runner.Result{OK: true}, nil
 		}
 		return &runner.Result{Jobs: []runner.JobResult{
-			{Name: "build", Reason: "exit 1"},
+			{Name: "build", Reason: "exit 1", Exit: exitCode(1)},
 			{Name: "e2e-hosted", Skipped: true, Reason: "needs build"},
 		}}, nil
 	}
@@ -452,7 +455,7 @@ func TestRunJobThatCouldNotRunIsNotTested(t *testing.T) {
 				if !slices.Contains(names, "e2e-hosted") {
 					return &runner.Result{OK: true}, nil
 				}
-				return &runner.Result{Jobs: []runner.JobResult{notRun, {Name: "smoke", Reason: "exit 1"}}}, nil
+				return &runner.Result{Jobs: []runner.JobResult{notRun, {Name: "smoke", Reason: "exit 1", Exit: exitCode(1)}}}, nil
 			}
 		}, 1, "failure", []string{"smoke"}},
 		{"run step", func(r *rig) {
@@ -484,8 +487,8 @@ func TestRunFailureListsOnlyNamedJobs(t *testing.T) {
 			return &runner.Result{OK: true}, nil
 		}
 		return &runner.Result{Jobs: []runner.JobResult{
-			{Name: "build", Reason: "exit 1"},
-			{Name: "e2e-hosted", Reason: "exit 1"},
+			{Name: "build", Reason: "exit 1", Exit: exitCode(1)},
+			{Name: "e2e-hosted", Reason: "exit 1", Exit: exitCode(1)},
 		}}, nil
 	}
 	o := Run(context.Background(), r.in)
@@ -509,7 +512,7 @@ func TestRunRunStepFailures(t *testing.T) {
 			tg.Steps = slices.Insert(tg.Steps, c.at, config.TargetStep{Kind: config.KindRun, Run: "./smoke.sh"})
 			r := newRig(tg)
 			r.jobs.script = func(name string, _ int) runner.JobResult {
-				return runner.JobResult{Name: name + "-2", Reason: "exit 1"}
+				return runner.JobResult{Name: name + "-2", Reason: "exit 1", Exit: exitCode(1)}
 			}
 			o := Run(context.Background(), r.in)
 			if o.Exit != c.exit || o.State != c.state {
@@ -609,7 +612,7 @@ func TestRunMatchRunRetries(t *testing.T) {
 	tg.Steps[2].Match = &config.Match{Run: "./check.sh"}
 	r := newRig(tg)
 	r.jobs.script = func(name string, n int) runner.JobResult {
-		return runner.JobResult{Name: name, OK: n >= 3, Reason: "exit 1"}
+		return runner.JobResult{Name: name, OK: n >= 3, Reason: "exit 1", Exit: exitCode(1)}
 	}
 	o := Run(context.Background(), r.in)
 	if o.Exit != 0 {
@@ -686,7 +689,7 @@ func TestRunPolledScriptsShowOnlyTheLastAttempt(t *testing.T) {
 			}
 			r := newRig(tg)
 			r.jobs.script = func(name string, n int) runner.JobResult {
-				return runner.JobResult{Name: name, OK: n >= 5, Reason: "exit 1"}
+				return runner.JobResult{Name: name, OK: n >= 5, Reason: "exit 1", Exit: exitCode(1)}
 			}
 			if o := Run(context.Background(), r.in); o.Exit != 0 {
 				t.Fatalf("outcome %+v", o)
@@ -704,7 +707,7 @@ func TestRunPolledScriptShowsTheFailureThatEndsTheStep(t *testing.T) {
 	r := newRig(tg)
 	r.realSleeps(50 * time.Millisecond)
 	r.jobs.script = func(name string, n int) runner.JobResult {
-		return runner.JobResult{Name: name, Reason: "exit 1"}
+		return runner.JobResult{Name: name, Reason: "exit 1", Exit: exitCode(1)}
 	}
 	if o := Run(context.Background(), r.in); o.Exit != 2 {
 		t.Fatalf("outcome %+v", o)
@@ -724,7 +727,7 @@ func TestRunMatchEndsAtEntryWithoutStaleRunAttempt(t *testing.T) {
 			// The first poll's run fails, and then the hosted page stops naming this commit's entry asset.
 			r.site.pages["https://example.dev/"] = `<script src="/assets/index-zz99.js"></script>`
 		}
-		return runner.JobResult{Name: name, Reason: "exit 1"}
+		return runner.JobResult{Name: name, Reason: "exit 1", Exit: exitCode(1)}
 	}
 	if o := Run(context.Background(), r.in); o.Exit != 2 {
 		t.Fatalf("outcome %+v", o)
@@ -815,7 +818,7 @@ func TestRunQueueLimitAfterAFailedJobIsAFailure(t *testing.T) {
 			return &runner.Result{OK: true, Jobs: []runner.JobResult{{Name: names[0], OK: true}}}, nil
 		}
 		return &runner.Result{Jobs: []runner.JobResult{
-			{Name: "e2e-hosted", Reason: "exit code 1"},
+			{Name: "e2e-hosted", Reason: "exit code 1", Exit: exitCode(1)},
 			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "machine busy"},
 		}}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
 	}
@@ -1088,7 +1091,7 @@ func TestRunOnlyNotStartedJobsDidNotStart(t *testing.T) {
 			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: 1 job(s) failed; smoke never started: machine busy"},
 		}, "smoke did not start"},
 		{"a failed job too", []runner.JobResult{
-			{Name: "build", Reason: "exit code 1"},
+			{Name: "build", Reason: "exit code 1", Exit: exitCode(1)},
 			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: 1 job(s) failed; smoke never started: machine busy"},
 		}, "build failed"},
 	}
@@ -1125,7 +1128,7 @@ func TestCouldNotRunLeavesOutStoppedJobs(t *testing.T) {
 		t.Errorf("firstReason = %q", got)
 	}
 	// A job that failed by itself still means nil: the step failed, it was not that idem could not run it.
-	res.Jobs = append(res.Jobs, runner.JobResult{Name: "unit", Reason: "exit code 1"})
+	res.Jobs = append(res.Jobs, runner.JobResult{Name: "unit", Reason: "exit code 1", Exit: exitCode(1)})
 	if got := couldNotRun(res); got != nil {
 		t.Errorf("couldNotRun = %v, want nil", got)
 	}
@@ -1165,7 +1168,7 @@ func TestRunTimeoutStopIsNotTested(t *testing.T) {
 				if !slices.Contains(names, "e2e-hosted") {
 					return &runner.Result{OK: true}, nil
 				}
-				return &runner.Result{Jobs: []runner.JobResult{slow, {Name: "smoke", Reason: "exit code 1"}}}, nil
+				return &runner.Result{Jobs: []runner.JobResult{slow, {Name: "smoke", Reason: "exit code 1", Exit: exitCode(1)}}}, nil
 			}
 		}, 1, "failure", []string{"smoke"}},
 		{"run step after the gate", func(r *rig) {
