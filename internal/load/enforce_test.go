@@ -173,10 +173,7 @@ func TestCancelledRunIsNotBusy(t *testing.T) {
 
 func TestAGuessedWeightIsNeverAContainerCap(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return idle(), nil }
-	m := warm(t, newMon(t, take, nil))
-	m.Mode = userconfig.Enforce
-	m.Now = nil
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
+	m := enforcing(t, take)
 	s, err := m.Enter(context.Background(), job("fresh"), false, nil)
 	if err != nil || s == nil {
 		t.Fatal(s, err)
@@ -344,9 +341,12 @@ func TestSmallVMQuotaIsTheCeilingOfTheVM(t *testing.T) {
 // A job behind another in its lane says whom it waits behind, and its ticket says the same for `idem status`. It
 // names no CPU figure since 0.4.
 func TestQueuedNoteNamesWhoIsAhead(t *testing.T) {
-	m := enforcing(t, hostLoad(8))
-	m.Queue = 10 * time.Second
+	// Set before warm starts the poller, which reads the store.
+	m := newMon(t, hostLoad(8), nil)
+	m.Mode, m.Now, m.Queue = userconfig.Enforce, nil, 10*time.Second
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = hostLoad(8), time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
 	m.Store.Alive = func(lock.Holder) bool { return true }
+	warm(t, m)
 	// A waiter ahead of this job in its lane, so its note is the queue note.
 	ahead, _ := m.Store.TicketFor(context.Background(), lock.Holder{PID: 1, RunID: "ahead", Repo: "gamma", Job: "unit", Since: time.Now()}, sched.InVM, sched.Light, gib)
 	defer ahead.Cancel()
