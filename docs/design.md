@@ -381,8 +381,8 @@ lane too. The holder rewrites heartbeat and measurements every 5 s. A lease is s
 **Mixed versions during an upgrade.** A 0.4 lease also writes the older `weight` field, which is all an idem before
 0.4 reads: the quota for a heavy lease (10.2 cores on a 12-CPU VM at 85%), 1 core for a light one, and the memory
 ask. An older idem then counts a heavy job as large and waits, the safe direction. A lease written before 0.4 has no
-lane: 0.4 reads it as heavy when its grant (or, older still, its weight) is at least half the Docker VM's CPUs, and
-as light otherwise. A ticket with no lane is light. One machine runs one installed idem, so mixed versions last only
+lane: 0.4 reads it as heavy when its CPU ask or grant (or, older still, its weight) is at least half the Docker VM's
+CPUs, and as light otherwise. The ask counts too, so a 0.3 job running on a reduced grant still holds the heavy slot. A ticket with no lane is light. One machine runs one installed idem, so mixed versions last only
 as long as the runs in flight.
 
 #### 4.8.2 Pools and "other" load
@@ -521,7 +521,8 @@ What follows from it:
 
 **`IDEM_CPUS`.** In `enforce`, a container job's steps get `IDEM_CPUS`: the whole cores free under the heavy quota
 when the job starts, `floor(ceiling × VM CPUs − other host CPU − the measured CPU of idem's other running jobs)`,
-at least `min(2, floor(ceiling × VM CPUs))` and at least 1, at most `floor(ceiling × VM CPUs)` (10 on a 12-CPU VM).
+at least `min(2, floor(ceiling × VM CPUs))` and at least 1, at most `max(1, floor(ceiling × VM CPUs))` (10 on a
+12-CPU VM, 1 on a 1-CPU VM).
 It is advice, not a limit. `init`'s e2e step passes it to `--workers "${IDEM_CPUS:-2}"`, so a test runner starts
 about as many workers as there is room for. Each worker then stays near one core, and tests with wall-clock timeouts
 inside them are less likely to time out on a busy machine; the container may still use cores that free up later.
@@ -623,6 +624,10 @@ What a hang means depends on whether the job can reach the network (§4.4):
 - A job that is busy with no output (a spin loop) is **not hung**: it runs on to its timeout and is not tested. A busy
   loop and a slow job look the same from outside, and failing on silence alone would fail slow jobs.
 - With the scheduler `off` there is no hang detection.
+- Known limit: a stall idem cannot see, such as a disk that stops answering inside the VM, also shows no output and
+  no CPU. The memory and sample-gap conditions catch the common machine stalls (swap, sleep, a stalled Docker); the
+  rest is accepted for 0.4. Every hang is listed in the report with its log (4.8.9), and the first `enforce` weeks
+  review each one before the numbers are kept (4.8.10).
 
 Other classes:
 
@@ -667,7 +672,8 @@ mark (4.8.9).
 | `enforce` | Lanes, memory admission, the heavy quota and weights, `IDEM_CPUS`, `limits.queue`, the memory-kill retry and the failure classes, as above. |
 
 Other keys there: `ceiling: 85` (percent), `queue: 15m` (a repo's `limits.queue` overrides it) and `heavy-lane: 1`
-(heavy jobs at a time; a machine with more cores, or one that runs nothing else, may set 2).
+(heavy jobs at a time). A workstation stays at 1 (owner, 2026-12-06). A larger value is for a machine that runs
+nothing else, such as a dedicated gate, and needs the owner's say-so before any machine of the owner's uses it.
 
 #### 4.8.9 Measurement
 
@@ -684,8 +690,9 @@ signal), host load (1 minute) at start and end, other load, pool capacities, the
 outcome class (pass, gate failure, load-affected, resource failure, machine-busy, not tested (§7.1), cancelled at
 the deadline with N of M jobs passed and K not started; `cancelled-deadline` is a class of a run in which a job also
 failed by itself, §4.8.5), the names of tests that failed in load-affected runs, and a `native` mark on the line of
-a native run or `idem lock`. No source, logs or paths. The facts `exit`, `net`, `hung`, `stop`, the not-started
-mark and the could-not-start mark are enough to recompute the line's verdict (§10, the replay test).
+a native run or `idem lock`. No source, logs or paths. The facts `exit`, `net`, `hung`, `stop`, `oom` (the
+container was killed for memory) with `attempt` (0, or 1 for the retry), the not-started mark and the
+could-not-start mark are enough to recompute the line's verdict (§10, the replay test).
 
 Older lines still read. Their CPU ask, grant, floor, would-be grant and throttle share (0.3) are no longer written,
 and the report shows them nowhere. A line without `workCpu` uses its mean times its duration. A line without `native`
@@ -749,7 +756,9 @@ default branch stay synchronous. One heavy job at a time on a workstation.
 What 0.4 does so that 0.5 fits without a second redesign:
 
 - The heavy lane lives in the lease store, so a detached run is one more heavy ticket, with the same FIFO.
-- A job's lane is known before the run (`heavy:` or its history), so the hook can split light from heavy.
+- A job's lane is known before the run (`heavy:` or its history), so the hook can split light from heavy. 0.5
+  decides how `needs` edges that cross the split run; the simplest rule is that a light job that needs a heavy one
+  runs in the detached run after it.
 - One pure verdict function decides every job from recorded facts (4.8.9), so a detached run posts from the same
   facts a push run would.
 - "Not tested" keeps its reason (`stop`), which is what decides a requeue. A requeue is not a retry of a verdict.
@@ -1239,7 +1248,8 @@ before implementation.
 - **Scheduler (§4.8):** pure and table-driven: the admission decision (both pools, memory ceiling, ramp, lanes and
   the heavy-lane width), FIFO per lane across repos, lease and ticket staleness, mixed-version lease reading, the lane
   rule, the hang rule, the verdict function, outcome classification, report aggregation. Property tests: no CPU
-  reading changes admission; a light job never waits for a heavy one; the memory sum stays under the ceiling; a job
+  reading changes admission; a light job never waits for a heavy one; the memory sum stays under the ceiling, except
+  while one job whose memory ask alone is over it runs alone; a job
   is a failure only when its own command failed or it hung with the network off, and passes only when every step
   exited 0. **Replay:** the verdict function recomputes every job line of a metrics log fixture (neutral names, one
   line per known incident shape) and must agree with the outcome 0.4 recorded and never turn a stopped, not-started

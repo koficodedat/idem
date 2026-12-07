@@ -46,13 +46,14 @@ records a pass and posts nothing, so the first `ci` run can say `no idem status 
 
 Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
 the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default it only **observes**: it records
-what `enforce` would have done and never delays or limits a run.
+what `enforce` would have done and never delays a run or limits its CPU or memory. Its verdict rules are
+`enforce`'s, so in `observe` too a job a clock stops is not tested, and a hung job is stopped (below).
 
 `scheduler: enforce` shares the machine like this from idem 0.4 (in development; 0.3.x also waits for CPU room and
 may start a job with fewer cores than it asked for). The hang rule below is new in 0.4 too.
 
-- **Heavy jobs run one at a time.** A job is heavy when `.idem.yml` says `heavy: true`, or when its runs usually take
-  at least 600 core-seconds of CPU (an e2e suite). Heavy jobs from every repo and worktree wait in one FIFO. A heavy
+- **Heavy jobs run one at a time.** A job is heavy when `.idem.yml` says `heavy: true`. With `heavy` unset, it is
+  heavy when its runs usually take at least 600 core-seconds of CPU (an e2e suite); `heavy: false` keeps it light. Heavy jobs from every repo and worktree wait in one FIFO. A heavy
   container gets a CPU quota at the ceiling (10.2 cores on a 12-CPU Docker VM at 85%) and a lower CPU weight.
 - **Light jobs never wait for CPU** (install, lint, typecheck, most unit suites). They start as soon as their memory
   fits, and under contention they get more CPU than the heavy job.
