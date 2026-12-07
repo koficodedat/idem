@@ -1183,27 +1183,7 @@ func (f *killOnceExec) finish(context.Context, *config.Job, bool) (map[string]st
 // In enforce a memory-killed job whose retry waits for memory until limits.run falls is not tested, not failed: one
 // kill is never the verdict (design §4.8.6). The run exits 3, and the reason keeps the kill.
 func TestRetryKeptFromStartingByTheDeadlineIsNotTested(t *testing.T) {
-	ex := &killOnceExec{}
-	take := func(context.Context) (sched.Sample, error) {
-		s := roomFor(4)
-		if ex.killed.Load() {
-			s.MemPressure = sched.CriticalPressure // the retry waits for memory
-		}
-		return s, nil
-	}
-	mon, _ := enforceMon(t, take, 20*time.Second)
-	defer mon.Finish(load.RunEnd{})
-	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n")
-	o.Monitor = mon
-	var s *Session
-	var once sync.Once
-	o.View = &onWaitView{Plain: ui.Plain{W: io.Discard}, on: func(string) {
-		if ex.killed.Load() {
-			once.Do(func() { s.cancelRun(runDeadline{9 * time.Minute}) })
-		}
-	}}
-	s = fakeSession(t, o, ex)
-	res, err := s.RunJobs(context.Background(), nil)
+	res, err := retryKeptFromStarting(t, runDeadline{9 * time.Minute})
 	if !errors.Is(err, ErrRunDeadline) {
 		t.Fatalf("err = %v, want the run deadline", err)
 	}
@@ -1214,6 +1194,44 @@ func TestRetryKeptFromStartingByTheDeadlineIsNotTested(t *testing.T) {
 	if j.Resource || j.NotStarted || j.Verdict() != sched.VerdictNotTested || j.StoppedBy != StopRunDeadline ||
 		!strings.Contains(j.Reason, "out of memory") || !strings.Contains(j.Reason, "the retry never started") {
 		t.Errorf("%+v: verdict %s, want not tested with the kill in its reason", j, j.Verdict())
+	}
+}
+
+// retryKeptFromStarting runs job a in enforce: it is killed for memory once, its retry waits for memory, and the
+// run ends with cause while it waits.
+func retryKeptFromStarting(t *testing.T, cause error) (*Result, error) {
+	t.Helper()
+	ex := &killOnceExec{}
+	take := func(context.Context) (sched.Sample, error) {
+		s := roomFor(4)
+		if ex.killed.Load() {
+			s.MemPressure = sched.CriticalPressure // the retry waits for memory
+		}
+		return s, nil
+	}
+	mon, _ := enforceMon(t, take, 20*time.Second)
+	t.Cleanup(func() { mon.Finish(load.RunEnd{}) })
+	o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {a: {steps: [{run: x}]}}\n")
+	o.Monitor = mon
+	var s *Session
+	var once sync.Once
+	o.View = &onWaitView{Plain: ui.Plain{W: io.Discard}, on: func(string) {
+		if ex.killed.Load() {
+			once.Do(func() { s.cancelRun(cause) })
+		}
+	}}
+	s = fakeSession(t, o, ex)
+	return s.RunJobs(context.Background(), nil)
+}
+
+// When a queue limit reached after another job's failure ends the run while a memory-killed job's retry waits, that
+// job is cancelled (design §4.8.5): it is listed as such, never as failed or in no list at all.
+func TestRetryKeptFromStartingByAQueueLimitIsCancelled(t *testing.T) {
+	res, _ := retryKeptFromStarting(t, &queueAfterFailure{failed: 1, job: "b", busy: &load.BusyError{}})
+	j := jobNamed(res, "a")
+	order := []string{"a"}
+	if c, f := res.Cancelled(order), res.Failed(order); len(c) != 1 || len(f) != 0 || j.Verdict() != sched.VerdictNotTested {
+		t.Errorf("cancelled %v, failed %v, verdict %s: %+v", c, f, j.Verdict(), j)
 	}
 }
 

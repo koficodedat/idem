@@ -597,6 +597,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 					if r.StoppedBy == StopRunDeadline {
 						r.Stop = StopRunDeadline
 					}
+					// A queue limit reached after another job's failure cancels it (design §4.8.5), as it would a
+					// working job: it is listed, never failed.
+					r.Cancelled, _ = o.stoppedBy(ctx)
 					r.Reason += "; the retry never started: run stopped: " + context.Cause(ctx).Error()
 				}
 			case errors.As(err, &busy):
