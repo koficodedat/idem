@@ -31,9 +31,9 @@ func (l Lane) orLight() Lane {
 }
 
 // LaneOfLegacy is the lane of a lease written before 0.4, which records none (design §4.8.1): heavy when its CPU ask
-// or grant is at least half the Docker VM's CPUs, and light otherwise. The ask counts, so a 0.3 job running on a
-// reduced grant still holds the heavy slot. A lease older still has only a weight, which stands for both. With no
-// VM reading (vmCPUs 0) the lease is light.
+// or grant is at least half of vmCPUs, and light otherwise. The ask counts, so a 0.3 job running on a reduced grant
+// still holds the heavy slot. A lease older still has only a weight, which stands for both. Admission passes the
+// Docker VM's CPUs, or the host's when there is no VM reading (a native job); vmCPUs 0 reads every lease as light.
 func LaneOfLegacy(l Lease, vmCPUs float64) Lane {
 	cpu := math.Max(l.Ask.CPU, l.Grant.CPU)
 	if l.Ask == (Pool{}) && l.Grant == (Pool{}) {
@@ -69,11 +69,11 @@ func HeavyQuota(vmCPUs, ceiling float64) float64 {
 	return math.Floor(vmCPUs*ceiling+1e-6) / 100
 }
 
-// leaseWeight is the Weight a 0.4 lease writes for older readers (design §4.8.1): its quota, or 1 core without one,
-// and its memory ask. Ask and Grant stay zero, so an idem 0.3 reads this weight.
-func leaseWeight(quota float64, memAsk int64) Pool {
-	if quota > 0 {
-		return Pool{CPU: quota, Mem: memAsk}
+// leaseWeight is the Weight a 0.4 lease writes for older readers (design §4.8.1): the cap for a heavy job
+// (Decision.LegacyCPU), else 1 core, and its memory ask. Ask and Grant stay zero, so an idem 0.3 reads this weight.
+func leaseWeight(cpu float64, memAsk int64) Pool {
+	if cpu > 0 {
+		return Pool{CPU: cpu, Mem: memAsk}
 	}
 	return Pool{CPU: 1, Mem: memAsk}
 }

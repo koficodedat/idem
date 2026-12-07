@@ -118,30 +118,35 @@ func TestOldTicketIsLight(t *testing.T) {
 	}
 }
 
-// Mixed versions (design §4.8.1): a 0.4 lease leaves Ask and Grant zero, so 0.3 reads its weight, and the weight of a
-// heavy container lease is its quota, 10.2 cores on a 12-CPU VM at 85%.
+// Mixed versions (design §4.8.1): a 0.4 lease leaves Ask and Grant zero, so 0.3 reads its weight. The weight of any
+// heavy lease is the cap, 10.2 cores on a 12-CPU VM at 85%, so 0.3 counts it so during its ramp; only a heavy
+// container lease records a quota (its `--cpus`).
 func TestNewHeavyLeaseWeightIsTheCap(t *testing.T) {
 	for _, tc := range []struct {
+		name   string
 		lane   Lane
+		place  Place
 		golden string
 	}{
-		{Heavy, `{"Ask":{"CPU":0,"Mem":0},"Grant":{"CPU":0,"Mem":0},"Job":"e2e","Lane":"heavy","Measured":{"CPU":0,"Mem":0},` +
+		{"heavy container", Heavy, InVM, `{"Ask":{"CPU":0,"Mem":0},"Grant":{"CPU":0,"Mem":0},"Job":"e2e","Lane":"heavy","Measured":{"CPU":0,"Mem":0},` +
 			`"Place":0,"Quota":10.2,"Repo":"alpha","Sha":"3f1c2abdeadbeef","Weight":{"CPU":10.2,"Mem":4294967296}}`},
-		{Light, `{"Ask":{"CPU":0,"Mem":0},"Grant":{"CPU":0,"Mem":0},"Job":"e2e","Lane":"light","Measured":{"CPU":0,"Mem":0},` +
+		{"heavy native", Heavy, OnHost, `{"Ask":{"CPU":0,"Mem":0},"Grant":{"CPU":0,"Mem":0},"Job":"e2e","Lane":"heavy","Measured":{"CPU":0,"Mem":0},` +
+			`"Place":1,"Repo":"alpha","Sha":"3f1c2abdeadbeef","Weight":{"CPU":10.2,"Mem":4294967296}}`},
+		{"light container", Light, InVM, `{"Ask":{"CPU":0,"Mem":0},"Grant":{"CPU":0,"Mem":0},"Job":"e2e","Lane":"light","Measured":{"CPU":0,"Mem":0},` +
 			`"Place":0,"Repo":"alpha","Sha":"3f1c2abdeadbeef","Weight":{"CPU":1,"Mem":4294967296}}`},
 	} {
-		t.Run(string(tc.lane), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			s := fastStore(t.TempDir())
 			s.Sample = func(context.Context) (Sample, error) { return base(), nil }
 			who := lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "alpha", Sha: "3f1c2abdeadbeef", Job: "e2e"}
-			tk, err := s.TicketFor(context.Background(), who, InVM, tc.lane, 4*gib)
+			tk, err := s.TicketFor(context.Background(), who, tc.place, tc.lane, 4*gib)
 			if err != nil {
 				t.Fatal(err)
 			}
 			decide := func(sm Sample, ls []Lease) Decision {
-				return Admission(sm, ls, 4*gib, tc.lane, InVM, 85, 1, time.Now())
+				return Admission(sm, ls, 4*gib, tc.lane, tc.place, 85, 1, time.Now())
 			}
-			h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{Mem: 4 * gib}, decide, nil)
+			h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, tc.place, Pool{Mem: 4 * gib}, decide, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -176,8 +181,10 @@ func TestNewHeavyLeaseWeightIsTheCap(t *testing.T) {
 	}
 }
 
-// Review Focus 7: a job takes its exclusive lock before its ticket. A holds lock e2e and waits for the heavy lane; B
-// holds the lane and needs no lock. B can finish, and A is admitted.
+// Review Focus 7, the store's part: a heavy waiter that holds an exclusive lock is admitted once the lane's holder,
+// which needs no lock, releases. The order that rules out the deadlock (a job takes its lock before its ticket,
+// design §4.8.3) is the runner's; this test only shows the store adds no wait of its own to it. Task 5a tests the
+// runner's order.
 func TestLockThenLaneCannotDeadlock(t *testing.T) {
 	s := fastStore(t.TempDir())
 	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
@@ -195,6 +202,7 @@ func TestLockThenLaneCannotDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer hb.Release() // safe twice
 
 	relA, err := lock.Acquire(ctxT(t, 5*time.Second), locks, "e2e", a, alive, nil)
 	if err != nil {
@@ -220,8 +228,16 @@ func TestLockThenLaneCannotDeadlock(t *testing.T) {
 		})
 		done <- result{h, err}
 	}()
-	if m := <-noted; !strings.HasPrefix(m, HeavyQueuedPrefix+"beta e2e @ 9a8b7c6") {
-		t.Errorf("A waits for %q, want the heavy lane behind B", m)
+	select {
+	case m := <-noted:
+		if !strings.HasPrefix(m, HeavyQueuedPrefix+"beta e2e @ 9a8b7c6") {
+			t.Errorf("A waits for %q, want the heavy lane behind B", m)
+		}
+	case r := <-done:
+		if r.h != nil {
+			r.h.Release()
+		}
+		t.Fatalf("A admitted while B held the heavy lane (err %v)", r.err)
 	}
 	hb.Release() // B needs no lock, so nothing A holds keeps it from ending
 	res := <-done

@@ -203,7 +203,10 @@ func TestAdmitWaitsUntilDecideAllows(t *testing.T) {
 	var mu sync.Mutex
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.Admit(ctxT(t, 5*time.Second), second, Pool{}, atMost(1), func(m string) { mu.Lock(); notes = append(notes, m); mu.Unlock() })
+		h, err := s.Admit(ctxT(t, 5*time.Second), second, Pool{}, atMost(1), func(m string) { mu.Lock(); notes = append(notes, m); mu.Unlock() })
+		if h != nil {
+			h.Release() // its heartbeat must not write into the store after the test
+		}
 		done <- err
 	}()
 	select {
@@ -320,10 +323,11 @@ func TestDecideSeesSampleAndLeases(t *testing.T) {
 	s.Sample = func(context.Context) (Sample, error) { return Sample{MemPressure: 4}, nil }
 	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"})
 	var saw Sample
-	_, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{}, func(sm Sample, _ []Lease) Decision { saw = sm; return Decision{OK: true} }, nil)
+	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{}, func(sm Sample, _ []Lease) Decision { saw = sm; return Decision{OK: true} }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h.Release()
 	if saw.MemPressure != 4 {
 		t.Errorf("sample not passed: %+v", saw)
 	}
@@ -415,7 +419,10 @@ func TestKilledHeadWaiterDoesNotBlockTheQueue(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.Admit(ctxT(t, 10*time.Second), tk, Pool{}, atMost(9), nil)
+		h, err := s.Admit(ctxT(t, 10*time.Second), tk, Pool{}, atMost(9), nil)
+		if h != nil {
+			h.Release() // its heartbeat must not write into the store after the test
+		}
 		done <- err
 	}()
 	select {
@@ -872,6 +879,15 @@ func TestEachLaneHasItsOwnHead(t *testing.T) {
 	_ = first
 }
 
+// forgetLastAdmit dates the last admission to 1970, so the next poll is never held back by the spacing, whatever the
+// clock does.
+func forgetLastAdmit(t *testing.T, s Store) {
+	t.Helper()
+	if err := os.Chtimes(s.lastAdmitPath(), time.Unix(0, 0), time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // simJob is one job in the lane simulation.
 type simJob struct {
 	tk   *Ticket
@@ -896,7 +912,6 @@ func TestLightNeverWaitsForHeavy(t *testing.T) {
 func simulateLanes(t *testing.T, seed uint64) {
 	r := rand.New(rand.NewPCG(seed, 6))
 	s := fastStore(t.TempDir())
-	s.Spacing = time.Nanosecond // spacing is not what this test is about
 	s.Heartbeat = time.Hour
 	hostCap, vmCap := Pool{CPU: 12, Mem: 32 << 30}, Pool{CPU: 12, Mem: 16 << 30}
 	otherHost, otherVM := int64(8<<30), int64(2<<30)
@@ -993,6 +1008,7 @@ func simulateLanes(t *testing.T, seed uint64) {
 			if h == nil {
 				continue
 			}
+			forgetLastAdmit(t, s) // spacing is not what this test is about
 			h.SetMeasured(Pool{Mem: j.mem})
 			j.h, j.end = h, now+j.hold
 			running = append(running, j)
@@ -1049,4 +1065,152 @@ func TestOrphanedLeaseIsFound(t *testing.T) {
 	if again := s.Orphans(); len(again) != 1 {
 		t.Errorf("Orphans must not remove the orphan: %+v", again)
 	}
+}
+
+// admitBy decides as enforce will: memory and the heavy lane, width 1, ceiling 85.
+func admitBy(mem int64, lane Lane, place Place) func(Sample, []Lease) Decision {
+	return func(sm Sample, ls []Lease) Decision { return Admission(sm, ls, mem, lane, place, 85, 1, time.Now()) }
+}
+
+// admitNow admits tk in one pass of the store, or fails the test, and dates the admission back so the spacing holds
+// nothing up after it.
+func admitNow(t *testing.T, s Store, tk *Ticket, mem int64, lane Lane) *Handle {
+	t.Helper()
+	h, w, err := s.try(context.Background(), tk, InVM, Pool{Mem: mem}, admitBy(mem, lane, InVM))
+	if err != nil || h == nil {
+		t.Fatalf("not admitted: %q %v", w.why, err)
+	}
+	forgetLastAdmit(t, s)
+	t.Cleanup(h.Release)
+	return h
+}
+
+// pollOnce is one pass of the store for tk that must not admit it.
+func pollOnce(t *testing.T, s Store, tk *Ticket, mem int64, lane Lane) waiting {
+	t.Helper()
+	h, w, err := s.try(context.Background(), tk, InVM, Pool{Mem: mem}, admitBy(mem, lane, InVM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h != nil {
+		h.Release()
+		t.Fatalf("%s ticket %d admitted", lane, tk.Seq)
+	}
+	return w
+}
+
+func holder(run, repo, job string) lock.Holder {
+	return lock.Holder{PID: os.Getpid(), RunID: run, Repo: repo, Job: job, Sha: "3f1c2abdeadbeef"}
+}
+
+// Design §4.8.5: a waiter's note repeats only when its kind or the holders change. A heavy job waiting for the slot
+// waits on the heavy leases only: a light job starting or ending changes nothing it waits for.
+func TestLaneNoteIgnoresLightLeases(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	ctx := context.Background()
+	first, _ := s.TicketFor(ctx, holder("r0", "alpha", "e2e"), InVM, Heavy, gib)
+	admitNow(t, s, first, gib, Heavy)
+	waiter, _ := s.TicketFor(ctx, holder("r1", "beta", "e2e"), InVM, Heavy, gib)
+	before := pollOnce(t, s, waiter, gib, Heavy)
+	if !strings.HasPrefix(before.key, KindLane+"|") {
+		t.Fatalf("key %q (%s), want a lane wait", before.key, before.why)
+	}
+	light, err := s.Register(holder("r2", "gamma", "unit"), InVM, Pool{Mem: gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	during := pollOnce(t, s, waiter, gib, Heavy)
+	light.Release()
+	after := pollOnce(t, s, waiter, gib, Heavy)
+	if during.key != before.key || after.key != before.key {
+		t.Errorf("keys %q, %q, %q: a light lease changed the heavy waiter's holders", before.key, during.key, after.key)
+	}
+}
+
+// What a waiter in the other lane prints while an oversized head waits to run alone.
+const drainWhy = "waiting for alpha e2e @ 3f1c2ab to run alone: its memory ask is over the ceiling"
+
+// Design §4.8.3 point 3: a job whose memory ask alone is over the ceiling is admitted only when no other lease is
+// held. With a head per lane, the other lane would keep starting jobs and that moment might never come. So while
+// either lane's head waits as oversized, the other lane starts nothing new; it clears once the oversized job has run.
+func TestOversizedHeadHoldsBackTheOtherLane(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		big, few Lane
+	}{
+		{"heavy head, light job", Heavy, Light},
+		{"light head, heavy job", Light, Heavy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fastStore(t.TempDir())
+			s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+			ctx := context.Background()
+			hold, err := s.Register(holder("r0", "gamma", "lint"), OnHost, Pool{Mem: gib})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Release()
+			big, _ := s.TicketFor(ctx, holder("r1", "alpha", "e2e"), InVM, tc.big, 16*gib)
+			small, _ := s.TicketFor(ctx, holder("r2", "beta", "unit"), InVM, tc.few, gib)
+
+			if w := pollOnce(t, s, big, 16*gib, tc.big); !strings.HasPrefix(w.key, KindOversized+"|") {
+				t.Fatalf("big: %q (%s), want an oversized wait", w.key, w.why)
+			}
+			w := pollOnce(t, s, small, gib, tc.few)
+			if w.why != drainWhy || w.key != KindDrain+"|"+big.ID {
+				t.Errorf("small: %q (%q), want %q", w.why, w.key, drainWhy)
+			}
+			if ws := s.Waiting(); len(ws) != 2 || ws[1].Why != drainWhy {
+				t.Errorf("idem status must see the same note: %+v", ws)
+			}
+			// A 0.3 idem reads the oversized ticket as it reads any: the kind is a field it does not know.
+			raw, err := os.ReadFile(big.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var old struct {
+				Holder lock.Holder
+				Place  Place
+				Ask    Pool
+				Floor  float64
+				Why    string
+			}
+			if err := json.Unmarshal(raw, &old); err != nil || old.Holder.Repo != "alpha" || !strings.Contains(old.Why, "16.0 GiB wanted") ||
+				!strings.Contains(string(raw), `"Kind":"oversized"`) {
+				t.Errorf("ticket %s: %+v %v", raw, old, err)
+			}
+
+			hold.Release() // the machine empties: the oversized job runs alone
+			hb := admitNow(t, s, big, 16*gib, tc.big)
+			if w := pollOnce(t, s, small, gib, tc.few); !strings.HasPrefix(w.key, KindMem+"|") {
+				t.Errorf("small beside the oversized job: %q (%s), want a memory wait", w.key, w.why)
+			}
+			hb.Release()
+			admitNow(t, s, small, gib, tc.few)
+		})
+	}
+}
+
+// An oversized head whose waiter is gone holds back nothing: its ticket is reaped like any other.
+func TestDeadOversizedHeadHoldsNothingBack(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	if err := os.MkdirAll(s.ticketDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ticket := func(pid int) {
+		raw := fmt.Sprintf(`{"Holder":{"pid":%d,"run":"r0","repo":"alpha","sha":"3f1c2abdeadbeef","job":"e2e","since":"%s"},"Lane":"heavy","Ask":{"CPU":0,"Mem":%d},"Kind":"oversized"}`,
+			pid, time.Now().UTC().Format(time.RFC3339), 16*gib)
+		if err := os.WriteFile(s.ticketDir()+"/0000000001-aaaa", []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ticket(os.Getpid())
+	small, _ := s.TicketFor(context.Background(), holder("r1", "beta", "unit"), InVM, Light, gib)
+	if w := pollOnce(t, s, small, gib, Light); w.why != drainWhy {
+		t.Fatalf("live oversized head: %q", w.why)
+	}
+	ticket(1 << 30) // its waiter is gone
+	admitNow(t, s, small, gib, Light)
 }

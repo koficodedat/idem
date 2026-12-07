@@ -129,30 +129,36 @@ func TestMemoryAdmission(t *testing.T) {
 	}
 }
 
-// A heavy container job gets the quota at the ceiling (design §4.8.4); nothing else does.
+// A heavy container job gets the quota at the ceiling (design §4.8.4); nothing else does. Every heavy job's lease
+// shows older readers the cap as its CPU (LegacyCPU), native or not: with no VM reading, the host's CPUs.
 func TestAdmissionQuota(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		lane    Lane
-		place   Place
-		vmCPUs  float64
-		ceiling float64
-		want    float64
+		name         string
+		lane         Lane
+		place        Place
+		vmCPUs       float64
+		ceiling      float64
+		want, legacy float64
 	}{
-		{"heavy container, 12 CPUs at 85%", Heavy, InVM, 12, 85, 10.2},
-		{"heavy container, whole VM at 100%", Heavy, InVM, 12, 100, 12},
-		{"heavy container, 1 CPU at 85%", Heavy, InVM, 1, 85, 0.85},
-		{"heavy container, rounded down to 0.01 core", Heavy, InVM, 7, 85, 5.95},
-		{"heavy container, 3 CPUs at 77%", Heavy, InVM, 3, 77, 2.31},
-		{"heavy native run: no container, no quota", Heavy, OnHost, 12, 85, 0},
-		{"light container: no quota", Light, InVM, 12, 85, 0},
+		{"heavy container, 12 CPUs at 85%", Heavy, InVM, 12, 85, 10.2, 10.2},
+		{"heavy container, whole VM at 100%", Heavy, InVM, 12, 100, 12, 12},
+		{"heavy container, 1 CPU at 85%", Heavy, InVM, 1, 85, 0.85, 0.85},
+		{"heavy container, rounded down to 0.01 core", Heavy, InVM, 7, 85, 5.95, 5.95},
+		{"heavy container, 3 CPUs at 77%", Heavy, InVM, 3, 77, 2.31, 2.31},
+		{"heavy native run: no container, no quota, the cap for older readers", Heavy, OnHost, 12, 85, 0, 10.2},
+		{"heavy native run, no VM reading: the host's cap", Heavy, OnHost, 0, 85, 0, 10.2},
+		{"light container: no quota", Light, InVM, 12, 85, 0, 0},
+		{"light native run: no quota", Light, OnHost, 12, 85, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := base()
 			s.VMCap.CPU = tc.vmCPUs
+			if tc.vmCPUs == 0 {
+				s.VMCap = Pool{}
+			}
 			d := Admission(s, nil, gib, tc.lane, tc.place, tc.ceiling, 1, t0)
-			if !d.OK || d.Quota != tc.want {
-				t.Errorf("OK %v, Quota = %v, want %v (%s)", d.OK, d.Quota, tc.want, d.Why)
+			if !d.OK || d.Quota != tc.want || d.LegacyCPU != tc.legacy {
+				t.Errorf("OK %v, Quota = %v, LegacyCPU = %v, want %v and %v (%s)", d.OK, d.Quota, d.LegacyCPU, tc.want, tc.legacy, d.Why)
 			}
 		})
 	}

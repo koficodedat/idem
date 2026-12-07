@@ -86,14 +86,15 @@ type Ticket struct {
 	Seq  int
 	who  lock.Holder
 	path string
-	// place, lane, ask and floor are what the waiter wants; why is the note last written to the file. legacy marks
-	// a ticket taken by TicketForAsk, whose lease is written as 0.3 wrote one. All are only used by the waiter's own
-	// process.
+	// place, lane, ask and floor are what the waiter wants; why and kind are the note last written to the file.
+	// legacy marks a ticket taken by TicketForAsk, whose lease is written as 0.3 wrote one. All are only used by the
+	// waiter's own process.
 	place  Place
 	lane   Lane
 	ask    Pool
 	floor  float64
 	why    string
+	kind   string
 	legacy bool
 }
 
@@ -102,6 +103,8 @@ func (t *Ticket) Cancel() { _ = os.Remove(t.path) }
 
 // ticketFile is a ticket on disk. Place, Lane, Ask, Floor and Why let `idem status` and `idem load` say what a
 // waiter is waiting for; a ticket from an older idem lacks them and reads as zeros, and with no lane it is light.
+// Kind is the kind of the last note: the other lane reads it to see an oversized head (KindOversized). An older
+// idem ignores it, and a ticket without it is not oversized.
 type ticketFile struct {
 	Holder lock.Holder
 	Place  Place   `json:",omitempty"`
@@ -109,10 +112,11 @@ type ticketFile struct {
 	Ask    Pool    `json:",omitempty"`
 	Floor  float64 `json:",omitempty"`
 	Why    string  `json:",omitempty"`
+	Kind   string  `json:",omitempty"`
 }
 
 func (t *Ticket) file() []byte {
-	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Floor: t.floor, Why: t.why})
+	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Floor: t.floor, Why: t.why, Kind: t.kind})
 	return raw
 }
 
@@ -481,8 +485,8 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 }
 
 // waiting is why a job has no lease yet. key is what makes a new note worth printing: the kind of reason plus who
-// holds the machine, not the numbers in the text.
-type waiting struct{ why, key string }
+// holds the machine, not the numbers in the text. kind is written to the ticket.
+type waiting struct{ why, key, kind string }
 
 // try is one pass under the admit lock: a lease, or the reason there is none yet.
 func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision) (*Handle, waiting, error) {
@@ -493,13 +497,17 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	defer rel()
 	s.reapTickets()
 	var ahead []ticketEntry // the tickets of t's lane ahead of it
+	var other *ticketEntry  // the other lane's head
 	mine := false
 	for _, e := range s.tickets() {
-		if e.id == t.ID {
+		switch {
+		case e.id == t.ID:
 			mine = true
-			break
-		}
-		if e.f.Lane.orLight() == t.lane {
+		case e.f.Lane.orLight() != t.lane:
+			if other == nil {
+				other = &e
+			}
+		case !mine:
 			ahead = append(ahead, e)
 		}
 	}
@@ -523,6 +531,9 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		if w.why != t.why {
 			t.why, changed = w.why, true
 		}
+		if w.kind != t.kind {
+			t.kind, changed = w.kind, true
+		}
 		if changed {
 			_ = writeAtomic(t.path, t.file())
 		}
@@ -536,11 +547,17 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		}
 		why := fmt.Sprintf(prefix+"%s (%s), position %d", holderName(who.Repo, who.Job, who.Sha),
 			time.Since(who.Since).Round(10*time.Second), len(ahead)+1)
-		return note(waiting{why, fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead))}, 0)
+		return note(waiting{why, fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), KindQueued}, 0)
+	}
+	// A memory ask over the ceiling on its own is admitted only when no other lease is held (design §4.8.3). While
+	// the other lane's head waits for that, this lane starts nothing new, or the moment might never come.
+	if other != nil && other.f.Kind == KindOversized {
+		why := fmt.Sprintf("waiting for %s to run alone: its memory ask is over the ceiling", holderName(other.who.Repo, other.who.Job, other.who.Sha))
+		return note(waiting{why, KindDrain + "|" + other.id, KindDrain}, 0)
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
 		why := "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart"
-		return note(waiting{why, "spacing"}, 0)
+		return note(waiting{why, "spacing", ""}, 0)
 	}
 	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
 	// young lease that starts using its cores while the sample is taken so still counts at its grant (design §4.8.3).
@@ -562,12 +579,16 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	}
 	d := decide(sm, leases)
 	if !d.OK {
+		// The holders a waiter waits on: every lease, but for the heavy slot only the heavy ones (design §4.8.5:
+		// the note repeats when its kind or the holders change).
 		ids := make([]string, 0, len(leases))
 		for _, l := range leases {
-			ids = append(ids, l.ID)
+			if d.Kind != KindLane || laneOf(l, laneCPUs(sm)) == Heavy {
+				ids = append(ids, l.ID)
+			}
 		}
 		sort.Strings(ids)
-		return note(waiting{d.Why, d.Kind + "|" + strings.Join(ids, ",")}, d.Floor)
+		return note(waiting{d.Why, d.Kind + "|" + strings.Join(ids, ","), d.Kind}, d.Floor)
 	}
 	h, err := s.start(t.who, t.leaseFor(place, ask, d))
 	if err != nil {
@@ -579,7 +600,8 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 }
 
 // leaseFor is the lease an admitted ticket takes. A TicketFor ticket's is a 0.4 lease (design §4.8.1): its lane and
-// quota, Ask and Grant zero, and Weight {the quota or 1 core, the memory ask} for older readers. A TicketForAsk
+// quota, Ask and Grant zero, and Weight {the cap for a heavy job, else 1 core; the memory ask} for older readers. A
+// TicketForAsk
 // ticket's is a light lease with the ask and the grant, the grant again as its weight, as 0.3 wrote one.
 func (t *Ticket) leaseFor(place Place, ask Pool, d Decision) Lease {
 	if t.legacy {
@@ -593,7 +615,7 @@ func (t *Ticket) leaseFor(place Place, ask Pool, d Decision) Lease {
 	if mem == 0 {
 		mem = t.ask.Mem
 	}
-	return Lease{Place: place, Lane: t.lane, Quota: d.Quota, Weight: leaseWeight(d.Quota, mem)}
+	return Lease{Place: place, Lane: t.lane, Quota: d.Quota, Weight: leaseWeight(d.LegacyCPU, mem)}
 }
 
 // measuredBefore gives each lease in now the use it had measured in before, read ahead of the sample. A lease that

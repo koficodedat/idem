@@ -28,6 +28,9 @@ const (
 	// KindOversized is a memory ask over the ceiling while a lease is held (for GrantAdmission, a native run's CPU
 	// ask too).
 	KindOversized = "oversized"
+	// KindDrain is a lane's head held back while the other lane's head waits as oversized: that job runs only alone,
+	// so nothing new starts until it has. The store gives it; Admission never does.
+	KindDrain = "oversized-drain"
 )
 
 // tolerance absorbs float noise in comparisons: 10.2 − 7.95 is 2.2499999999999991, and that fits a 2.25 floor.
@@ -44,8 +47,12 @@ type Decision struct {
 	// OtherBelowMem says other memory alone leaves less than the job's memory ask under the ceiling in some pool, so
 	// no idem job ending would let it in.
 	OtherBelowMem bool
-	// Quota is set when a heavy container job is admitted: its CPU quota, HeavyQuota of the VM's CPUs.
+	// Quota is set when a heavy container job is admitted: its CPU quota (`--cpus`), HeavyQuota of the VM's CPUs.
 	Quota float64
+	// LegacyCPU is set when any heavy job is admitted: the cap, HeavyQuota of the VM's CPUs (the host's with no VM
+	// reading). Its lease writes it as its weight, so an idem 0.3 counts a heavy job at the cap during its ramp, a
+	// native one too.
+	LegacyCPU float64
 
 	// Grant is set by GrantAdmission when OK: the memory ask, and the CPU ask or less.
 	//
@@ -165,10 +172,14 @@ func Admission(s Sample, leases []Lease, memAsk int64, lane Lane, place Place, c
 	return d.admitted(lane, place, s, ceiling, "")
 }
 
-// admitted admits a job, with the CPU quota a heavy container job runs under.
+// admitted admits a job: a heavy one with the cap for older readers, and a heavy container job with the CPU quota
+// it runs under.
 func (d Decision) admitted(lane Lane, place Place, s Sample, ceiling float64, why string) Decision {
-	if lane == Heavy && place == InVM {
-		d.Quota = HeavyQuota(s.VMCap.CPU, ceiling)
+	if lane == Heavy {
+		d.LegacyCPU = HeavyQuota(laneCPUs(s), ceiling)
+		if place == InVM {
+			d.Quota = HeavyQuota(s.VMCap.CPU, ceiling)
+		}
 	}
 	return d.admit(Pool{}, why)
 }
