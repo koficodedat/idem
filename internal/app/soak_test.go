@@ -696,14 +696,14 @@ func TestSoak(t *testing.T) {
 			if !h.NotStarted && !h.Cancelled && h.Stop == "" {
 				wins = append(wins, win{n, h.At.Add(-time.Duration(h.DurMs) * time.Millisecond), h.At})
 			}
-			// Admissions are spaced machine-wide (design §4.8.3): the first burst is one heavy and three light
-			// admissions, so the last light job may start three turns after the first admission, plus a machine sample
-			// each. The bound allows three turns of spacing plus 5 s each.
+			// Each lane spaces its own admissions (design §4.8.3): the three light jobs come a light spacing apart,
+			// and a decision without a fresh reading takes a machine sample first. The bound allows three turns of the
+			// light spacing plus 5 s each (measured: 4.1, 5.1 and 6.2 s on a 12-CPU Mac).
 			l := repos[i].job("light"+n, since)
 			if l.WaitedFor == load.WaitedHeavy {
 				t.Errorf("light job of %s waited for the heavy lane", n)
 			}
-			if turn := time.Duration(len(names)) * (sched.DefaultSpacing + 5*time.Second); time.Duration(l.QueueMs)*time.Millisecond >= turn {
+			if turn := time.Duration(len(names)) * (sched.DefaultLightSpacing + 5*time.Second); time.Duration(l.QueueMs)*time.Millisecond >= turn {
 				t.Errorf("light job of %s queued %d ms, want under %s", n, l.QueueMs, turn)
 			}
 			t.Logf("%s: exit %d; heavy outcome %s queued %d ms (waited for %q); light queued %d ms", n, code, h.Outcome, h.QueueMs, h.WaitedFor, l.QueueMs)
