@@ -162,7 +162,7 @@ func TestHeavyHolderGoneStopsItsGroup(t *testing.T) {
 
 	heavy := t.TempDir()
 	hg := sleepGroup(t)
-	writeHolder(t, heavy, Holder{PID: 1 << 30, PGID: hg, RunID: "gone", Heavy: true, Since: time.Now()})
+	writeHolder(t, heavy, Holder{PID: 1 << 30, PGID: hg, PGIDAt: time.Now(), RunID: "gone", Heavy: true, Since: time.Now()})
 	var notes []string
 	hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer hcancel()

@@ -30,6 +30,9 @@ type Holder struct {
 	// Heavy marks an `idem lock --heavy` holder: its lock lives only while its idem does, since the command's
 	// timeout dies with idem, and a waiter stops the group it leaves (design §4.8.7). Set on lock files only.
 	Heavy bool `json:"heavy,omitempty"`
+	// PGIDAt is when PGID was recorded, after the group's leader started: a leader that started later is another
+	// process that reuses the number, and its group is never signalled (OwnsGroup).
+	PGIDAt time.Time `json:"pgidAt,omitzero"`
 }
 
 const (
@@ -111,14 +114,20 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 		raw, _ := os.ReadFile(file)
 		holder := parse(raw)
 		if heavyGone(holder) {
-			// The holder's idem is gone and with it the command's timeout: stop what it left, then take the lock.
-			ReapGroup(holder.PGID, groupGrace)
-			if syscall.Kill(-holder.PGID, 0) == nil {
-				sleep(ctx, retryEvery) // a member outlived the reap; try again
-				continue
+			// The holder's idem is gone and with it the command's timeout: the lock is stale whatever its group does.
+			// The group is stopped only while it is still the one the holder recorded; one that is not (gone, another
+			// user's, a reused number, this process's own) is left alone.
+			why := fmt.Sprintf("pid %d has exited", holder.PID)
+			if OwnsGroup(holder.PGID, holder.PGIDAt) {
+				ReapGroupCtx(ctx, holder.PGID, holder.PGIDAt, groupGrace)
+				if OwnsGroup(holder.PGID, holder.PGIDAt) {
+					sleep(ctx, retryEvery) // a member outlived the reap, or ctx ended; try again
+					continue
+				}
+				why += "; its command's process group was stopped"
 			}
 			if removeStale(file, inode(st), raw) {
-				note(fmt.Sprintf("removed a stale %s lock (pid %d has exited; its command's process group was stopped)", name, holder.PID))
+				note(fmt.Sprintf("removed a stale %s lock (%s)", name, why))
 			}
 			continue
 		}
@@ -255,7 +264,8 @@ func short(sha string) string {
 	return sha
 }
 
-// SetPGID records a host command's process group in the lock this process holds (idem lock).
+// SetPGID records a host command's process group in the lock this process holds (idem lock), and when: call it only
+// after the command started, so its leader started before the record (OwnsGroup).
 func SetPGID(dir, name string, pgid int) error {
 	file := Path(dir, name)
 	unlock, err := guard(file)
@@ -271,7 +281,7 @@ func SetPGID(dir, name string, pgid int) error {
 	if h == nil || h.PID != os.Getpid() {
 		return errors.New("lock is not held by this process")
 	}
-	h.PGID = pgid
+	h.PGID, h.PGIDAt = pgid, time.Now().UTC()
 	b, _ := json.Marshal(h)
 	tmp := privateName(file, "pgid")
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
@@ -293,10 +303,77 @@ func heavyGone(h *Holder) bool {
 	return err != nil && !errors.Is(err, syscall.EPERM)
 }
 
-// ReapGroup stops whatever is left of a process group: SIGTERM, SIGKILL after grace, and returns once no member
-// remains (or after grace+5s). A lock protecting the group's work is released only after this returns.
+// killFn sends signals to processes and groups; tests replace it to see what would be sent. startOf reads a process's
+// start time.
+var (
+	killFn  = syscall.Kill
+	startOf = procStart
+)
+
+// leaderMargin allows for the clocks a leader's start time and a record's time are read from.
+const leaderMargin = time.Second
+
+// OwnsGroup reports whether process group pgid is still the group idem recorded at recorded, so that idem may signal
+// it. Never: a pgid of 1 or less (kill(-1) signals every process the user owns), this process's own group or pid, the
+// parent's group (the shell or git running idem), a record with no time, a group with no member (ESRCH), a group
+// only another user's processes are in (EPERM: never ours, and it cannot be stopped), or a group whose leader started
+// after the record (the number was reused). A group whose leader has exited while members remain is the recorded
+// one: a group's number is not reused while the group has a member.
+func OwnsGroup(pgid int, recorded time.Time) bool {
+	if pgid <= 1 || recorded.IsZero() || pgid == syscall.Getpgrp() || pgid == os.Getpid() {
+		return false
+	}
+	if parent, err := syscall.Getpgid(os.Getppid()); err == nil && pgid == parent {
+		return false
+	}
+	if killFn(-pgid, 0) != nil {
+		return false
+	}
+	if start, ok := startOf(pgid); ok && start.After(recorded.Add(leaderMargin)) {
+		return false
+	}
+	return true
+}
+
+// ReapGroupCtx stops a group idem recorded at recorded and that a holder left behind: SIGTERM, then SIGKILL after
+// grace or as soon as ctx ends, and returns once the group is no longer the recorded one (gone), or after grace+5s,
+// or once ctx has ended and SIGKILL was sent. Before each signal it checks OwnsGroup again, so it never signals a
+// group that is not the recorded one.
+func ReapGroupCtx(ctx context.Context, pgid int, recorded time.Time, grace time.Duration) {
+	if !OwnsGroup(pgid, recorded) {
+		return
+	}
+	_ = killFn(-pgid, syscall.SIGTERM)
+	killAt := time.Now().Add(grace)
+	giveUp := killAt.Add(5 * time.Second)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if !OwnsGroup(pgid, recorded) {
+			return
+		}
+		if ended := ctx.Err() != nil; ended || time.Now().After(killAt) {
+			_ = killFn(-pgid, syscall.SIGKILL)
+			if ended {
+				return
+			}
+		}
+		if time.Now().After(giveUp) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick.C:
+		}
+	}
+}
+
+// ReapGroup stops whatever is left of this process's own command's group (idem lock, after the command's leader
+// exited): SIGTERM, SIGKILL after grace, and returns once no member remains (or after grace+5s). A lock protecting
+// the group's work is released only after this returns. A group someone else recorded is stopped with
+// ReapGroupCtx, which checks it is still the recorded one.
 func ReapGroup(pgid int, grace time.Duration) {
-	if pgid <= 0 || syscall.Kill(-pgid, 0) != nil {
+	if pgid <= 1 || pgid == syscall.Getpgrp() || syscall.Kill(-pgid, 0) != nil {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
