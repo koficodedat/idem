@@ -48,7 +48,7 @@ func (s *signals) list() []string {
 	return append([]string(nil), s.sent...)
 }
 
-// I2: OwnsGroup says whether a recorded group is still the one idem recorded, and only then may it be signalled.
+// OwnsGroup says whether a recorded group is still the one idem recorded, and only then may it be signalled.
 func TestOwnsGroup(t *testing.T) {
 	recorded := time.Now()
 	parent, _ := syscall.Getpgid(os.Getppid())
@@ -92,7 +92,7 @@ func TestOwnsGroup(t *testing.T) {
 	}
 }
 
-// I2: ReapGroupCtx sends nothing to a group that is not the recorded one: pgid 1, this process's own group, another
+// ReapGroupCtx sends nothing to a group that is not the recorded one: pgid 1, this process's own group, another
 // user's group. No real signal is sent here: a guard that failed would SIGTERM every process the user owns.
 func TestReapGroupCtxNeverSignalsAGroupItDoesNotOwn(t *testing.T) {
 	for _, tc := range []struct {
@@ -277,7 +277,7 @@ func acquireWithin(t *testing.T, dir string, alive Alive) {
 	release()
 }
 
-// I2 (a): a gone heavy holder whose group number now belongs to an unrelated group (its leader started after the
+// A gone heavy holder whose group number now belongs to an unrelated group (its leader started after the
 // record): the lock is free and that group survives.
 func TestGoneHeavyHolderLeavesAReusedGroupAlone(t *testing.T) {
 	if testing.Short() {
@@ -318,7 +318,7 @@ func rootGroup(t *testing.T) int {
 	return 0
 }
 
-// I2 (d): a gone heavy holder whose group belongs to another user (every member EPERM) is not ours: the lock is
+// A gone heavy holder whose group belongs to another user (every member EPERM) is not ours: the lock is
 // freed, nothing is signalled, and the wait does not last forever.
 func TestGoneHeavyHolderWithAnotherUsersGroupFreesTheLock(t *testing.T) {
 	pg := rootGroup(t)
@@ -334,7 +334,7 @@ func groupAliveForTest(pgid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// I1: a heavy holder whose idem LIVES but has held the lock past PIDReuse is stale (its pid was probably reused), and
+// A heavy holder whose idem LIVES but has held the lock past PIDReuse is stale (its pid was probably reused), and
 // its group is never stopped: a live pid may own it.
 func TestOldHeavyHolderWithALivePidIsDroppedNotStopped(t *testing.T) {
 	if testing.Short() {
@@ -350,7 +350,7 @@ func TestOldHeavyHolderWithALivePidIsDroppedNotStopped(t *testing.T) {
 	}
 }
 
-// M3: a reap whose context ends kills the group at once and returns, instead of waiting out the grace.
+// A reap whose context ends kills the group at once and returns, instead of waiting out the grace.
 func TestReapGroupCtxReturnsWhenTheContextEnds(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts process groups")

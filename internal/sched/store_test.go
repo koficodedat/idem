@@ -1422,7 +1422,7 @@ func heavyWaiter(t *testing.T, s Store) {
 // lockAlive is the holder rule `idem lock` uses: its pid, or a member of its command's process group.
 func lockAlive(h lock.Holder) bool { return pidAlive(h.PID) || (h.PGID > 0 && groupAlive(h.PGID)) }
 
-// I1, M4: a heavy lock lease whose idem LIVES but is older than lock.PIDReuse (6 h) is stale, since its pid was
+// A heavy lock lease whose idem LIVES but is older than lock.PIDReuse (6 h) is stale, since its pid was
 // probably reused; it is dropped, and the group is never stopped: a live pid may own it.
 func TestOldHeavyLockLeaseWithALivePidIsDroppedNotStopped(t *testing.T) {
 	if testing.Short() {
@@ -1443,7 +1443,7 @@ func TestOldHeavyLockLeaseWithALivePidIsDroppedNotStopped(t *testing.T) {
 	}
 }
 
-// I2 (a): a gone heavy lock holder whose group number now belongs to an unrelated group (its leader started after
+// A gone heavy lock holder whose group number now belongs to an unrelated group (its leader started after
 // the holder recorded it) frees the slot, and that group survives.
 func TestGoneHeavyLockLeaseLeavesAReusedGroupAlone(t *testing.T) {
 	if testing.Short() {
@@ -1461,7 +1461,7 @@ func TestGoneHeavyLockLeaseLeavesAReusedGroupAlone(t *testing.T) {
 	}
 }
 
-// I2 (d): a gone heavy lock holder whose group only another user's processes are in (EPERM) is not idem's to stop
+// A gone heavy lock holder whose group only another user's processes are in (EPERM) is not idem's to stop
 // and cannot be stopped: the lease is dropped and the slot frees, instead of the slot being held forever.
 func TestGoneHeavyLockLeaseWithAnotherUsersGroupFreesTheSlot(t *testing.T) {
 	if os.Geteuid() == 0 {
@@ -1503,7 +1503,7 @@ func orphanStore(t *testing.T, running *atomic.Bool) Store {
 	return s
 }
 
-// M2: a reap runs without the admit lock: while one waiter's reap is slow, the lock is free for every other waiter.
+// A reap runs without the admit lock: while one waiter's reap is slow, the lock is free for every other waiter.
 // The orphan's lease still counts until it is gone, so admission stays right.
 func TestReapRunsWithoutTheAdmitLock(t *testing.T) {
 	var running atomic.Bool
@@ -1538,7 +1538,7 @@ func TestReapRunsWithoutTheAdmitLock(t *testing.T) {
 	}
 }
 
-// M2: a reap that leaves the orphan in place is not tried again at once: a waiter tries each lease once a minute.
+// A reap that leaves the orphan in place is not tried again at once: a waiter tries each lease once a minute.
 func TestAFailedReapIsNotRetriedAtOnce(t *testing.T) {
 	var running atomic.Bool
 	s := orphanStore(t, &running)
