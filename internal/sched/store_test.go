@@ -1192,6 +1192,38 @@ func TestOversizedHeadHoldsBackTheOtherLane(t *testing.T) {
 	}
 }
 
+// An oversized head held back only by the spacing keeps its mark. Otherwise, when the machine empties within the
+// spacing of the last admission, the other lane slips a job in, the machine is not empty again, and with short
+// jobs that repeats: the oversized job could wait for ever.
+func TestOversizedHeadKeepsItsMarkWhileSpaced(t *testing.T) {
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	s.Spacing = time.Hour
+	ctx := context.Background()
+	hold, err := s.Register(holder("r0", "gamma", "lint"), OnHost, Pool{Mem: gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	big, _ := s.TicketFor(ctx, holder("r1", "alpha", "e2e"), InVM, Heavy, 16*gib)
+	small, _ := s.TicketFor(ctx, holder("r2", "beta", "unit"), InVM, Light, gib)
+	if w := pollOnce(t, s, big, 16*gib, Heavy); !strings.HasPrefix(w.key, KindOversized+"|") {
+		t.Fatalf("big: %q (%s), want an oversized wait", w.key, w.why)
+	}
+	hold.Release() // the machine empties a moment after the last admission
+	if err := writeAtomic(s.lastAdmitPath(), []byte("r0")); err != nil {
+		t.Fatal(err)
+	}
+	if w := pollOnce(t, s, big, 16*gib, Heavy); w.key != "spacing" {
+		t.Fatalf("big: %q (%s), want the spacing wait", w.key, w.why)
+	}
+	if w := pollOnce(t, s, small, gib, Light); w.why != drainWhy {
+		t.Errorf("small slipped past the oversized head while it waited on the spacing: %q", w.why)
+	}
+	forgetLastAdmit(t, s)
+	admitNow(t, s, big, 16*gib, Heavy)
+}
+
 // An oversized head whose waiter is gone holds back nothing: its ticket is reaped like any other.
 func TestDeadOversizedHeadHoldsNothingBack(t *testing.T) {
 	s := fastStore(t.TempDir())

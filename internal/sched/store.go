@@ -557,7 +557,13 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
 		why := "next in line; admissions are spaced " + or(s.Spacing, DefaultSpacing).String() + " apart"
-		return note(waiting{why, "spacing", ""}, 0)
+		// An oversized head keeps its mark while it waits only on the spacing: cleared, it would let the other lane
+		// start a job each time the machine empties within the spacing, and the oversized job might never run.
+		kind := ""
+		if t.kind == KindOversized {
+			kind = KindOversized
+		}
+		return note(waiting{why, "spacing", kind}, 0)
 	}
 	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
 	// young lease that starts using its cores while the sample is taken so still counts at its grant (design §4.8.3).
@@ -601,8 +607,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 
 // leaseFor is the lease an admitted ticket takes. A TicketFor ticket's is a 0.4 lease (design §4.8.1): its lane and
 // quota, Ask and Grant zero, and Weight {the cap for a heavy job, else 1 core; the memory ask} for older readers. A
-// TicketForAsk
-// ticket's is a light lease with the ask and the grant, the grant again as its weight, as 0.3 wrote one.
+// TicketForAsk ticket's is a light lease with the ask and the grant, the grant again as its weight, as 0.3 wrote one.
 func (t *Ticket) leaseFor(place Place, ask Pool, d Decision) Lease {
 	if t.legacy {
 		grant := d.Grant
