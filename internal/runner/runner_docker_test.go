@@ -540,8 +540,8 @@ func TestLearnedCPUAskLimitsNothing(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("%v %+v\n%s\n%s", err, res, out, readLog(t, o.LogDir, "unit"))
 	}
-	if a, _ := mon.Admission("unit"); a.Ask.CPU != ask || a.Lane != sched.Light || a.Quota != 0 {
-		t.Fatalf("fixture: admitted %+v, want ask %v, light", a, ask)
+	if a, _ := mon.Admission("unit"); a.Ask.CPU != 0 || a.Lane != sched.Light || a.Quota != 0 {
+		t.Fatalf("fixture: admitted %+v, want ask CPU 0 (no CPU ask since 0.4), light", a)
 	}
 	ids, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=idem-"+o.RunID+"-unit-").Output()
 	if err != nil || len(strings.Fields(string(ids))) == 0 {
