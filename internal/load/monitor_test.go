@@ -17,17 +17,22 @@ import (
 
 const gib = 1 << 30
 
-// Design §4.8.5: what a job waited for when the run deadline fell, from its last note. The lane and memory are named;
-// the spacing between admissions names nothing, so the note before it stands.
+// Design §4.8.5: what a job waited for when the run deadline fell, from its last note. The heavy lane, its turn in
+// its lane and memory are named; the holder's age and the position are left out, since the note may be 30 s old. The
+// spacing between admissions is named only when nothing else was: the note before it stands.
 func TestWaitingForNamesTheLaneOrMemory(t *testing.T) {
-	for note, want := range map[string]string{
-		sched.HeavyQueuedPrefix + "gamma e2e @ deadbee (2m10s), position 2":          "the heavy lane behind gamma e2e @ deadbee (2m10s), position 2",
-		"vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)": "memory: vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)",
-		sched.QueuedPrefix + "gamma unit @ deadbee, position 2":                      "memory: queued behind gamma unit @ deadbee, position 2",
-		sched.SpacingPrefix + "3s apart":                                             "",
+	const mem = "vm mem: 9.1 GiB in use + 6.0 GiB wanted is over the 85% ceiling (14.9 GiB)"
+	for _, c := range []struct{ prev, note, want string }{
+		{"", sched.HeavyQueuedPrefix + "gamma e2e @ deadbee (2m10s), position 2", "the heavy lane behind gamma e2e @ deadbee"},
+		{"", sched.HeavyQueuedPrefix + "gamma e2e @ deadbee", "the heavy lane behind gamma e2e @ deadbee"},
+		{"", sched.HeavyQueuedPrefix + "gamma e2e @ deadbee, position 3", "the heavy lane behind gamma e2e @ deadbee"},
+		{"", mem, "memory: " + mem},
+		{"", sched.QueuedPrefix + "gamma unit @ deadbee (40s), position 2", "its turn, queued behind gamma unit @ deadbee"},
+		{"", sched.SpacingPrefix + "3s apart", "admission, spaced 3s apart"},
+		{"memory: " + mem, sched.SpacingPrefix + "3s apart", "memory: " + mem},
 	} {
-		if got := WaitingFor(note); got != want {
-			t.Errorf("%q: %q, want %q", note, got, want)
+		if got := WaitingFor(c.prev, c.note); got != c.want {
+			t.Errorf("%q after %q: %q, want %q", c.note, c.prev, got, c.want)
 		}
 	}
 }

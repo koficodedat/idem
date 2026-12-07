@@ -557,9 +557,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		resume := o.pause()
 		var waiting string // what the job last waited for, should the run end first
 		slot, err := o.Monitor.Enter(ctx, job, o.Native, func(why string) {
-			if w := load.WaitingFor(why); w != "" {
-				waiting = w
-			}
+			waiting = load.WaitingFor(waiting, why)
 			o.View.Waiting(job.Name, why)
 		})
 		resume()

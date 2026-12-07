@@ -387,17 +387,34 @@ func waitedForNote(why string) string {
 	return WaitedMem
 }
 
-// WaitingFor is what a waiter's note says the job waits for, for a message when the run ends first (design §4.8.5):
-// "the heavy lane behind gamma e2e @ 3f1c2ab (2m10s)" or "memory: vm mem: …" (a light job queued behind others in
-// its lane waits for memory too). The spacing between admissions names nothing: "" keeps the note before it.
-func WaitingFor(why string) string {
-	switch w := waitedForNote(why); w {
-	case WaitedHeavy:
-		return "the heavy lane behind " + strings.TrimPrefix(why, sched.HeavyQueuedPrefix)
-	case WaitedMem:
-		return "memory: " + why
+// WaitingFor is what a job waits for after the waiter's note why, given prev, what it waited for before; for a
+// message when the run ends first (design §4.8.5): "the heavy lane behind gamma e2e @ 3f1c2ab", "its turn, queued
+// behind gamma unit @ 3f1c2ab" or "memory: vm mem: …". A holder's age and the queue position are left out: the note
+// may be 30 s old. The spacing between admissions is named only when the job waited for nothing else.
+func WaitingFor(prev, why string) string {
+	switch {
+	case strings.HasPrefix(why, sched.HeavyQueuedPrefix):
+		return "the heavy lane behind " + holderOf(strings.TrimPrefix(why, sched.HeavyQueuedPrefix))
+	case strings.HasPrefix(why, sched.QueuedPrefix):
+		return "its turn, queued behind " + holderOf(strings.TrimPrefix(why, sched.QueuedPrefix))
+	case strings.HasPrefix(why, sched.SpacingPrefix):
+		if prev != "" {
+			return prev
+		}
+		return "admission, spaced " + strings.TrimPrefix(why, sched.SpacingPrefix)
 	}
-	return ""
+	return "memory: " + why
+}
+
+// holderOf is the holder a queue note names, without its age and the position: "gamma e2e @ 3f1c2ab (2m10s),
+// position 2" gives "gamma e2e @ 3f1c2ab".
+func holderOf(s string) string {
+	for _, cut := range []string{" (", ", position"} {
+		if i := strings.Index(s, cut); i >= 0 {
+			s = s[:i]
+		}
+	}
+	return s
 }
 
 // learnedWeight is the memory ask learned from the job's last runs (sched.LearnMem), and whether any measured run
