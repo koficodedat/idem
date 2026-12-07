@@ -45,33 +45,45 @@ records a pass and posts nothing, so the first `ci` run can say `no idem status 
 ### The machine scheduler
 
 Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
-the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default it only **observes**: it records the delay and the grant `enforce` would have applied, and never
-delays or limits a run. `scheduler: enforce` makes jobs wait for room (by default no more than 85% of each pool; a
-job whose memory alone is over the ceiling runs alone, and for native runs and `idem lock` CPU too), limits a
-container to its grant (a job with a guessed weight stays uncapped), refuses a run that waits past `limits.queue`
-with exit 3, and retries a memory kill once. If a job has already failed when `limits.queue` ends the wait, the run
-is an ordinary failure instead (exit 1, failure status posted) and the queued job is recorded as not started.
-A container job whose whole CPU ask does not fit starts with fewer cores once its floor (a quarter of its ask, at
-least 2 cores, never more than the ask) and its memory fit. Inside the container, `--cpus` is the grant and
-`IDEM_CPUS` is the grant in whole cores; `IDEM_CPUS` is set only for container jobs in `enforce`, never for native
-runs or `idem lock`, which wait for their whole ask. In `enforce`, `limits.run` counts only time in which a job is
-working, and a job that never started is never reported as failed (in `observe` and `off` the run clock starts
-with the run, as before).
+the host and keeps a log of it under `~/.local/state/idem/metrics/`. By default it only **observes**: it records
+what `enforce` would have done and never delays a run or limits its CPU or memory. Its verdict rules are
+`enforce`'s, so in `observe` too a job a clock stops is not tested, and a hung job is stopped (below).
+
+`scheduler: enforce` shares the machine like this from idem 0.4 (in development; 0.3.x also waits for CPU room and
+may start a job with fewer cores than it asked for). The hang rule below is new in 0.4 too.
+
+- **Heavy jobs run one at a time.** A job is heavy when `.idem.yml` says `heavy: true`. With `heavy` unset, it is
+  heavy when its runs usually take at least 600 core-seconds of CPU (an e2e suite); `heavy: false` keeps it light. Heavy jobs from every repo and worktree wait in one FIFO. A heavy
+  container gets a CPU quota at the ceiling (10.2 cores on a 12-CPU Docker VM at 85%) and a lower CPU weight.
+- **Light jobs never wait for CPU** (install, lint, typecheck, most unit suites). They do not wait for the heavy
+  lane; they start when their memory fits and the light jobs ahead of them have started. Under contention they have
+  CPU priority: the heavy job runs at a lower CPU weight, so a light job that needs only a few cores gets them. That
+  is a priority, not a share: a heavy job with many threads still uses more cores than a light job with few.
+- **Memory decides admission**, as before: no more than 85% of each pool, other programs' memory counted, a job whose
+  memory alone is over the ceiling runs alone, and a memory kill is retried once with 1.5 times the memory.
+- **CPU load from outside idem never delays a job.** It only sizes `IDEM_CPUS`, the worker count idem suggests to a
+  container job's test runner.
+- **`limits.run` is the push's time budget**, waits included. A job still waiting past `limits.queue` ends the run
+  with exit 3. If a job has already failed by then, the run is an ordinary failure (exit 1, failure posted).
 
 In `observe` and `enforce` a job stopped by its own `timeout` or by `limits.run` is **not tested**, not failed: how
 long a job takes says how busy the machine was, not whether the code works. With no job failing by itself, the push
-is blocked with exit 3 ("not tested: too slow on this machine: e2e ran 8m0s with 5.9 of 12.0 cores"), nothing is
-recorded or posted, and an earlier status stands; push again when the machine is quieter. Until idem can tell a hang
-from a slow job, a hang ends the same way: never a pass. A run interrupted by Ctrl-C, SIGTERM or SIGHUP is not tested
-either (exit 2, nothing recorded or posted). With `scheduler: off` a timeout is a failure, as before.
+is blocked with exit 3 ("not tested: too slow on this machine: e2e reached its 8m0s timeout, ran 8m0s with 5.9 of
+12.0 cores", or "not tested: out of push time: e2e waited 6m10s for the e2e lock"), nothing is recorded or posted,
+and an earlier status stands; push again when the machine is quieter. A job with no output and no CPU use for 3
+minutes (`hang:` per job, or `hang: off`) is **hung**: a failure when the job has no network, not tested when it has
+(it may be waiting on the network). A busy job with no output is not hung. A run interrupted by Ctrl-C, SIGTERM or
+SIGHUP is not tested either (exit 2, nothing recorded or posted). With `scheduler: off` a timeout is a failure, as
+before, and there is no hang detection.
 
 ```sh
-idem load             # capacity, what idem and everything else is using, who is running, the queue
-idem report --since 7d  # per repo and job: durations, peaks, overlap, how often load got in the way
+idem load             # capacity, what idem and everything else is using, who is running, the queues
+idem report --since 7d  # per repo and job: lane, durations, CPU work, not-tested runs and why, hangs
 ```
 
-`~/.config/idem/config.yml` (all optional): `scheduler: off|observe|enforce` (default `observe`), `ceiling: 85`, `queue: 15m`.
-A job can declare its size with `weight: {cpu: 4, mem: 4g}` in `.idem.yml`; `idem lock <name> --cpu 4 --mem 4g -- cmd`
+`~/.config/idem/config.yml` (all optional): `scheduler: off|observe|enforce` (default `observe`), `ceiling: 85`,
+`queue: 15m`, `heavy-lane: 1`. In `.idem.yml` a job may set `heavy: true|false`, `hang: 3m|off` and
+`weight: {mem: 4g}` (the `cpu` part of `weight` is ignored since 0.4). `idem lock <name> --heavy --mem 4g -- cmd`
 does the same for a host command. Design §4.8.
 
 ## Post-deploy targets

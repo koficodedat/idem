@@ -34,11 +34,17 @@ make test-docker # integration tests that need a Docker-API runtime
 ## Fixed decisions
 
 - Design §12 (roadmap after v0) does not change without the owner.
-- Scheduler (design §4.8): daemonless; observe by default and measure before enforcing; load from outside idem
-  counts as "other"; 85% CPU/memory ceiling; a run that cannot get the machine within `limits.queue` blocks the
-  push (exit 3); stay inside the Docker VM allocation. Weights and limits are placeholders until measured.
+- Scheduler (design §4.8): daemonless; observe by default and measure before enforcing; memory, swap and memory
+  pressure from outside idem count as "other" in admission; CPU load from outside idem is recorded and never delays
+  a job; heavy jobs wait in one FIFO across the machine and run one at a time on a workstation (`heavy-lane: 1`;
+  more only on a machine that runs nothing else, with the owner's say-so); 85% ceiling (each pool's memory, and a heavy
+  container's CPU quota); a run that cannot get the machine within `limits.run` or `limits.queue` blocks the push
+  (exit 3); stay inside the Docker VM allocation. Numbers marked Proposed are placeholders until measured.
+  Amended by the owner on 2026-12-06 (0.4): other CPU load used to count in admission too. On a shared workstation
+  that reading never settles, so jobs either waited forever or ran with a quota cut for their whole life, and the
+  clocks turned that into failures (design §4.8, "What changed in 0.4").
 - Config: repo `.idem.yml`; user `~/.config/idem/config.yml` (`scheduler: off|observe|enforce`, `ceiling`,
-  `queue`).
+  `queue`, `heavy-lane`).
 
 ## Keep this repo generic
 
