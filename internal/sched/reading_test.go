@@ -199,3 +199,51 @@ func TestABurstOfLightAdmissionsOnOneReadingStaysUnderTheCeiling(t *testing.T) {
 			admitted, float64(sm.VM.Mem)/float64(gib), lim/float64(gib))
 	}
 }
+
+// Design §4.8.3: the ramp is judged at the time the reading's sample started, not at the decision. A light lease
+// asking 6 GiB that measured nothing yet is 22.5 s old when the kept reading's sample started (8 s ago) and 30.5 s
+// old at the decision: the reading cannot show its memory, so it still counts at its ask, and a second 6 GiB light
+// job does not fit beside it (8.1 + 6 + 6 GiB over the VM's 14.9 GiB ceiling). Judged at the decision it would count
+// at nothing and the job would be admitted. A lease already 40 s old when the sample started counts as measured.
+func TestTheRampIsJudgedAtTheReadingsTime(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		age   time.Duration // the lease's age at the decision
+		admit bool
+	}{
+		{"young at the sample's start", 30500 * time.Millisecond, false},
+		{"past its ramp at the sample's start", 48 * time.Second, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := fastStore(t.TempDir())
+			s.Sample = func(context.Context) (Sample, error) { t.Error("a waiter sampled the machine"); return base(), nil }
+			s.Readings = &Readings{}
+			l, err := s.RegisterLane(holder("r0", "gamma", "unit"), InVM, Light, 6*gib, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Release()
+			now := time.Now()
+			l.mu.Lock()
+			l.rec.Lease.Admitted = now.Add(-c.age).UTC()
+			l.mu.Unlock()
+			l.write()
+			sm := base()
+			sm.At = now.Add(-8 * time.Second) // the sample started 8 s ago and ended 4.5 s ago
+			s.Readings.put(Reading{Sample: sm, Before: []Lease{l.Lease()}, At: now.Add(-4500 * time.Millisecond)})
+			tk, _ := s.TicketFor(context.Background(), holder("r1", "alpha", "unit"), InVM, Light, 6*gib)
+			h, w, err := s.try(context.Background(), tk, InVM, Pool{Mem: 6 * gib}, admitBy(6*gib, Light, InVM))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h != nil {
+				defer h.Release()
+			} else {
+				defer tk.Cancel()
+			}
+			if (h != nil) != c.admit {
+				t.Errorf("admitted %v (%s), want %v", h != nil, w.why, c.admit)
+			}
+		})
+	}
+}

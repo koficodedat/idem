@@ -37,11 +37,17 @@ func Other(s Sample, leases []Lease) (host, vm Pool) {
 // inUse is the memory each pool carries for the admission decision (design §4.8.3): what is measured, plus the part
 // of each lease's memory ask that has not shown up yet, for a lease inside the ramp window and for a heavy lease at
 // any age. Such a lease so counts at max(measured, memory ask); any other at what it measures. No CPU figure enters.
+// The ramp is judged when the sample started (s.At), when that is before now: memory a lease takes after that is
+// not in the sample, so a lease the sample cannot show yet still counts at its ask, however late the decision.
 func inUse(s Sample, leases []Lease, now time.Time) (host, vm int64) {
 	host, vm = s.Host.Mem, s.VM.Mem
 	cpus := laneCPUs(s)
+	at := now
+	if !s.At.IsZero() && s.At.Before(at) {
+		at = s.At
+	}
 	for _, l := range leases {
-		if laneOf(l, cpus) != Heavy && now.Sub(l.Admitted) >= RampWindow {
+		if laneOf(l, cpus) != Heavy && at.Sub(l.Admitted) >= RampWindow {
 			continue
 		}
 		unseen := memAskOf(l) - l.Measured.Mem

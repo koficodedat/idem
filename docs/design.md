@@ -474,7 +474,7 @@ admitted only as far as N × X fits, the same as one job asking N × X. A test d
 reading with no spacing at all and admits exactly as many as fit. What no spacing bounds is memory outside idem that
 grows between decisions, and a job that goes past its ask (a guessed ask sets no container limit, 4.8.4); 1 s and 3 s
 leave both the same, and the ceiling's margin and the memory limits cover them. The light lane's 1 s keeps the rate of
-light admissions low, at most five on one reading. The heavy lane keeps 3 s: heavy jobs are the large ones, and with
+light admissions low, at most six on one reading (a reading serves for 5 s, both ends included). The heavy lane keeps 3 s: heavy jobs are the large ones, and with
 `heavy-lane: 1` the slot, not the spacing, is what a heavy job waits for. Each lane counts from its own last
 admission, so a stream of light jobs a second apart cannot keep a heavy head from ever seeing its 3 s, and a heavy
 admission holds no light job back. Every admission still stamps `last-admit`, from which an idem 0.3 on the machine
@@ -487,9 +487,11 @@ run's waiters; a waiter decides on that reading while it is fresh enough, and ot
 outside the admit lock: before the monitor's first reading, after a partial one (Docker not answering), and after a
 refused decision when no newer reading has come, since each decision reads the machine anew. Within the 5 s:
 
-- **idem's own leases are never stale.** The lease files are read again under the admit lock for every decision. A
-  lease admitted after the reading, by this run or any other, counts at its whole memory ask (point 4), and one
-  released since counts in the reading's memory only, which errs on the safe side.
+- **The lease list is never stale, and the ramp is judged at the reading's time.** The lease files are read again
+  under the admit lock for every decision. A lease admitted after the reading, by this run or any other, counts at
+  its whole memory ask (point 4), and one released since counts in the reading's memory only, which errs on the safe
+  side. The 30 s ramp is judged at the time the reading's sample started, not at the decision: a light lease that was
+  25 s old then and is 31 s old now has memory the sample cannot show, so it still counts at its ask.
 - **Memory that is not idem's can be missed.** What another process took in the reading's age, and during the sample
   itself (host memory is read at its start, and a sample takes about 3.5 s on a Mac), is not in the decision. A
   sample of the waiter's own has the same blind spot for its own length. The ceiling's margin and the container
