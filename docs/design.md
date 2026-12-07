@@ -362,7 +362,7 @@ Pushes from several repos and worktrees run on one machine that also runs everyt
 cancelled at the 9m limit (5 of 7 pushes) and unrelated e2e tests timed out at about 35 s against 3–10 s on a quiet
 machine; one repo's phone e2e failed on timing and also failed on unchanged `origin/main`; two idem runs at once
 both lost. Part of that load was not idem's (agents running Playwright on the host). Before §4.8, `exclusive`
-serialised one named job, `--parallel` applied per run, jobs had no CPU or memory limits, and time spent waiting
+serialized one named job, `--parallel` applied per run, jobs had no CPU or memory limits, and time spent waiting
 for a lock counted against `limits.run`.
 
 **Decisions** (owner, 2026-12-03, amended 2026-12-06): daemonless first, measure before enforcing; the machine is
@@ -747,7 +747,7 @@ mark (4.8.9).
 
 `scheduler:` in `~/.config/idem/config.yml`:
 
-| Value | Behaviour |
+| Value | Behavior |
 |---|---|
 | `off` | As before §4.8: no leases, no limits, no hang detection, and a clock stop is a failure. `idem lock --heavy` still has its timeout and exits 3 at it. |
 | `observe` (the default) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. Records each job's lane, the wait `enforce` would have made, and the `IDEM_CPUS` it would have set. **Never delays a job, and sets no container limits and no `IDEM_CPUS`.** Its verdict rules are `enforce`'s: a clock stop is not tested and hang detection runs (4.8.5, 4.8.6), since they decide what a run says about the code, not how the machine is shared. One exception to "never delays": a post-deploy target's wait for an exclusive lock ends at `limits.queue` with exit 3, as in `enforce`, because the target's clock leaves it out and nothing else would end it (§4.9). |

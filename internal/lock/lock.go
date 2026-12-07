@@ -31,7 +31,7 @@ type Holder struct {
 	// timeout dies with idem, and a waiter stops the group it leaves (design §4.8.7). Set on lock files only.
 	Heavy bool `json:"heavy,omitempty"`
 	// PGIDAt is when PGID was recorded, after the group's leader started: a leader that started later is another
-	// process that reuses the number, and its group is never signalled (OwnsGroup).
+	// process that reuses the number, and its group is never signaled (OwnsGroup).
 	PGIDAt time.Time `json:"pgidAt,omitzero"`
 }
 

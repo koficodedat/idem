@@ -1465,7 +1465,7 @@ func TestGoneHeavyLockLeaseLeavesAReusedGroupAlone(t *testing.T) {
 // and cannot be stopped: the lease is dropped and the slot frees, instead of the slot being held forever.
 func TestGoneHeavyLockLeaseWithAnotherUsersGroupFreesTheSlot(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("running as root: every group can be signalled")
+		t.Skip("running as root: every group can be signaled")
 	}
 	out, err := exec.Command("ps", "-axo", "pid=,pgid=,uid=").Output()
 	if err != nil {
@@ -1573,7 +1573,7 @@ func TestClearStopsNothingOnceTheContextEnded(t *testing.T) {
 	cancel()
 	c := cleanup{groups: []Orphan{{Lease: Lease{ID: "gone"}, Holder: lock.Holder{PID: 1 << 30, PGID: group, PGIDAt: time.Now()}}}}
 	s.clear(ctx, c, &Ticket{tried: map[string]time.Time{}})
-	// A signal is delivered asynchronously: a group that was signalled exits within moments; one that was not, never.
+	// A signal is delivered asynchronously: a group that was signaled exits within moments; one that was not, never.
 	select {
 	case <-exited:
 		t.Error("a group was stopped after the context ended")

@@ -48,7 +48,7 @@ func (s *signals) list() []string {
 	return append([]string(nil), s.sent...)
 }
 
-// OwnsGroup says whether a recorded group is still the one idem recorded, and only then may it be signalled.
+// OwnsGroup says whether a recorded group is still the one idem recorded, and only then may it be signaled.
 func TestOwnsGroup(t *testing.T) {
 	recorded := time.Now()
 	parent, _ := syscall.Getpgid(os.Getppid())
@@ -298,7 +298,7 @@ func TestGoneHeavyHolderLeavesAReusedGroupAlone(t *testing.T) {
 func rootGroup(t *testing.T) int {
 	t.Helper()
 	if os.Geteuid() == 0 {
-		t.Skip("running as root: every group can be signalled")
+		t.Skip("running as root: every group can be signaled")
 	}
 	out, err := exec.Command("ps", "-axo", "pid=,pgid=,uid=").Output()
 	if err != nil {
@@ -319,7 +319,7 @@ func rootGroup(t *testing.T) int {
 }
 
 // A gone heavy holder whose group belongs to another user (every member EPERM) is not ours: the lock is
-// freed, nothing is signalled, and the wait does not last forever.
+// freed, nothing is signaled, and the wait does not last forever.
 func TestGoneHeavyHolderWithAnotherUsersGroupFreesTheLock(t *testing.T) {
 	pg := rootGroup(t)
 	alive := func(h Holder) bool { return pidAlive(h) || (h.PGID > 0 && groupAliveForTest(h.PGID)) }
