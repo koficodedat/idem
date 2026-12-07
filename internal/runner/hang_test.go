@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -196,16 +197,30 @@ type silentExec struct {
 	// ownExit, when set, is what step 0 returns (code, no error) when its context ends: its own exit reached Run
 	// before idem's stop did.
 	ownExit *int
-	mu      sync.Mutex
-	starts  []time.Duration
-	live    []bool // whether each step's context was live when it started
+	// other, when set, names a job whose step closes otherStarted as it starts, and exits 0 by itself once otherExit
+	// closes.
+	other        string
+	otherStarted chan struct{}
+	otherExit    chan struct{}
+	mu           sync.Mutex
+	starts       []time.Duration
+	live         []bool // whether each step's context was live when it started
 }
 
 func (f *silentExec) containerName(job *config.Job, i int) string {
 	return fmt.Sprintf("idem-R-%s-%d", job.Name, i)
 }
 
-func (f *silentExec) step(ctx context.Context, _ *config.Job, i int, _ config.Step, log io.Writer) (int, error) {
+func (f *silentExec) step(ctx context.Context, job *config.Job, i int, _ config.Step, log io.Writer) (int, error) {
+	if f.other != "" && job.Name == f.other {
+		close(f.otherStarted)
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-f.otherExit:
+			return 0, nil
+		}
+	}
 	f.mu.Lock()
 	f.starts = append(f.starts, f.clock.now().Sub(hangT0))
 	f.live = append(f.live, ctx.Err() == nil)
@@ -634,6 +649,45 @@ func TestHangWaitsWhileAnotherJobOfTheRunWorks(t *testing.T) {
 	})
 }
 
+// The production wiring of the rule above: two real jobs of one session (Open, RunJobs), with no counter of the
+// test's own. a's step is silent; b's step works until a's 8th read, then exits by itself. a is hung exactly one
+// window after b's step ended, and never before.
+func TestSessionHangWaitsForTheOtherJob(t *testing.T) {
+	const yaml = "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n" +
+		"  a: {timeout: 1m, steps: [{run: x}]}\n  b: {hang: off, timeout: 1m, steps: [{run: y}]}\n"
+	o := sessionOptions(t, yaml)
+	o.Monitor = hangMon(t, userconfig.Observe)
+	o.Config.Jobs["a"].Hang = hangWindow // under config.MinHang: set past validation
+	var s *Session
+	ex, f := newHangRig(nil)
+	ex.other, ex.otherStarted, ex.otherExit = "b", make(chan struct{}), make(chan struct{})
+	f.answer = func(ctx context.Context, n int, at time.Duration) (sample.CgroupRead, error) {
+		switch n {
+		case 1:
+			<-ex.otherStarted // b is inside its step before a's first read
+		case 8:
+			close(ex.otherExit) // at 400 ms b's step exits by itself
+			for s.o.running.others("a") {
+				runtime.Gosched() // until runJob has counted b's step as ended
+			}
+		}
+		return flat(ctx, n, at)
+	}
+	s = fakeSession(t, o, ex)
+	s.o.Native = false // container jobs: they have a watcher (fakeSession opens a native session)
+	s.o.hang = hangHooks{poll: time.Millisecond, read: f.read, now: f.clock.now}
+	res, err := s.RunJobs(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := jobNamed(res, "a"), jobNamed(res, "b"); !a.Hung || b.Hung || !b.OK {
+		t.Fatalf("a %+v\nb %+v", a, b)
+	}
+	if _, at := f.reads(); at != 400*time.Millisecond+hangWindow {
+		t.Errorf("a hung at %v, want 300ms after b's step ended at 400ms", at)
+	}
+}
+
 // The run counts its jobs' running steps: a job's own steps are not "another job".
 func TestRunningSteps(t *testing.T) {
 	var none *runningSteps
@@ -671,6 +725,7 @@ func TestNoHangDetectionIsLogged(t *testing.T) {
 		{"not running", errors.New("docker: exit status 1: Error response from daemon: container idem-R-a-0 is not running"), 0},
 		{"no such container", errors.New("docker: exit status 1: Error response from daemon: No such container: idem-R-a-0"), 0},
 		{"paused", errors.New("docker: exit status 1: Error response from daemon: container idem-R-a-0 is paused, unpause the container before exec"), 0},
+		{"stopping during the read", errors.New("docker: exit status 126: cannot exec in a stopped container: unknown"), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mon := hangMon(t, userconfig.Observe)

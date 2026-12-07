@@ -370,10 +370,11 @@ func (s *runningSteps) others(job string) bool {
 }
 
 // readFailure reports whether err says the step container could not be read for a reason other than its not running
-// (not yet, no more, or paused), which is a gap of every job: an image without cat, a missing cgroup file.
+// (not yet, no more, stopping as the read began, or paused), which is a gap of every job: an image without cat, a
+// missing cgroup file.
 func readFailure(err error) bool {
 	s := err.Error()
-	for _, normal := range []string{"No such container", "is not running", "is paused"} {
+	for _, normal := range []string{"No such container", "is not running", "is paused", "cannot exec in a stopped container"} {
 		if strings.Contains(s, normal) {
 			return false
 		}
