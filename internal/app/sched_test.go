@@ -79,14 +79,12 @@ func TestQueuedRunsCarriesTheLaneAndThePositionInIt(t *testing.T) {
 	}
 }
 
-func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
+func TestQueuedRunsCarriesWhy(t *testing.T) {
 	state := t.TempDir()
 	a := &App{Repo: &git.Repo{Dir: "/work/gamma"}, StateDir: state, Docker: &docker.CLI{Bin: "/nonexistent/docker"}}
 	st := sched.Store{Dir: filepath.Join(state, "sched"), Sample: func(context.Context) (sched.Sample, error) { return sched.Sample{}, nil },
 		Spacing: time.Millisecond, PollMin: 5 * time.Millisecond, PollMax: 10 * time.Millisecond}
-	hold, _ := st.Register(lock.Holder{PID: os.Getpid(), RunID: "x"}, sched.OnHost, sched.Pool{CPU: 1})
-	defer hold.Release()
-	tk, err := st.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r", Repo: "gamma", Sha: "abcdef0123", Job: "e2e"}, sched.InVM, sched.Pool{CPU: 9, Mem: 1 << 30})
+	tk, err := st.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r", Repo: "gamma", Sha: "abcdef0123", Job: "e2e"}, sched.InVM, sched.Light, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +94,8 @@ func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	go func() {
 		defer close(done)
-		_, _ = st.AdmitAs(ctx, tk, sched.InVM, sched.Pool{CPU: 9, Mem: 1 << 30}, func(sched.Sample, []sched.Lease) sched.Decision {
-			return sched.Decision{Kind: sched.KindCPU, Floor: 2.25, Why: "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)"}
+		_, _ = st.AdmitAs(ctx, tk, sched.InVM, sched.Pool{Mem: 1 << 30}, func(sched.Sample, []sched.Lease) sched.Decision {
+			return sched.Decision{Kind: sched.KindMem, Why: "host mem: 30.0 GiB in use + 1.0 GiB wanted is over the 85% ceiling (27.2 GiB)"}
 		}, nil)
 	}()
 	var q []load.WaiterView
@@ -107,12 +105,12 @@ func TestQueuedRunsCarriesWhyFloorAndAsk(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(q) != 1 || q[0].Why != "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)" || q[0].FloorCPU != 2.25 || q[0].AskCPU != 9 || q[0].Job != "e2e" {
+	if len(q) != 1 || q[0].Why != "host mem: 30.0 GiB in use + 1.0 GiB wanted is over the 85% ceiling (27.2 GiB)" || q[0].Job != "e2e" {
 		t.Errorf("%+v", q)
 	}
 }
 
-func TestWithSchedRecordsAskGrantAndQueue(t *testing.T) {
+func TestWithSchedRecordsLaneQuotaAndQueue(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) {
 		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: 3.2, Mem: 10 << 30},
 			VMCap: sched.Pool{CPU: 12, Mem: 17 << 30}, MemPressure: 2}, nil
@@ -128,14 +126,14 @@ func TestWithSchedRecordsAskGrantAndQueue(t *testing.T) {
 		}
 		slot.Done(load.JobEnd{OK: true})
 	}
-	// The record's grantCpu is the --cpus the container ran under: the heavy quota, 85% of the VM's 12 cores.
-	if j := withSched(record.JobRec{Name: "e2e", OK: true}, m); j.AskCPU != 9 || j.GrantCPU != 10.2 || j.OtherCPU != 3.2 {
+	// The record's quotaCpu is the --cpus the container ran under: the heavy quota, 85% of the VM's 12 cores.
+	if j := withSched(record.JobRec{Name: "e2e", OK: true}, m); j.Lane != "heavy" || j.QuotaCPU != 10.2 || j.IdemCPUs != 7 || j.OtherCPU != 3.2 {
 		t.Errorf("heavy: %+v", j)
 	}
-	if j := withSched(record.JobRec{Name: "unit", OK: true}, m); j.AskCPU != 9 || j.GrantCPU != 0 || j.OtherCPU != 3.2 {
+	if j := withSched(record.JobRec{Name: "unit", OK: true}, m); j.Lane != "light" || j.QuotaCPU != 0 || j.OtherCPU != 3.2 {
 		t.Errorf("light: %+v", j)
 	}
-	if got := withSched(record.JobRec{Name: "never"}, m); got.AskCPU != 0 || got.GrantCPU != 0 {
+	if got := withSched(record.JobRec{Name: "never"}, m); got.Lane != "" || got.QuotaCPU != 0 || got.IdemCPUs != 0 {
 		t.Errorf("a job with no slot: %+v", got)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -196,48 +195,7 @@ func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place,
 	busy.OtherHost, busy.OtherVM = sched.Other(seen.sm, seen.leases)
 }
 
-// capFloor caps a waiter's floor from the monitor's last cached sample, as `idem load` caps it (cappedFloor). It
-// never takes a new sample; before the first, the floor is left as it is.
-//
-// Deprecated: unused since 0.4 (tickets carry no floor); removed in Task 6.
-func (m *Monitor) capFloor(place sched.Place, floor float64) float64 {
-	m.mu.Lock()
-	sm, have := m.last, m.haveLast
-	m.mu.Unlock()
-	if !have {
-		return floor
-	}
-	return cappedFloor(sched.Waiter{Place: place, Floor: floor}, sm, m.ceiling()*100)
-}
-
 func gibs(b int64) float64 { return float64(b) / (1 << 30) }
-
-// freeNote is what a queued job adds to "queued behind ...": the CPU free under the ceiling now and what the job
-// needs. It reads the monitor's last cached sample and never takes a new one. Empty for any other reason, or
-// before the first sample.
-//
-// Deprecated: unused since 0.4 (admission reads no CPU); removed in Task 6.
-func (m *Monitor) freeNote(why string, place sched.Place, ask sched.Pool) string {
-	if !strings.HasPrefix(why, sched.QueuedPrefix) {
-		return ""
-	}
-	m.mu.Lock()
-	sm, have := m.last, m.haveLast
-	m.mu.Unlock()
-	if !have || sm.HostCap.CPU <= 0 {
-		return ""
-	}
-	free := sched.FreeCPU(sm, m.Store.Leases(), place, m.ceiling()*100, m.now())
-	free = math.Floor(free*10+1e-6) / 10
-	if place == sched.OnHost {
-		return fmt.Sprintf("; %.1f cores free, needs %.1f", free, ask.CPU)
-	}
-	limit := sm.HostCap.CPU
-	if sm.VMCap.CPU > 0 {
-		limit = math.Min(limit, sm.VMCap.CPU)
-	}
-	return fmt.Sprintf("; %.1f cores free, needs at least %s", free, sched.ShowFloor(sched.Floor(ask.CPU, limit*m.ceiling()), 0))
-}
 
 // BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. In observe too
 // when unclocked: no clock counts the wait, as for a post-deploy target, whose own clock leaves lock waits out
@@ -365,19 +323,6 @@ func (m *Monitor) slot(job string) *Slot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.slots[job]
-}
-
-// Grant is what a job was admitted for (zero when it has no slot). In observe it is the ask: nothing is reduced.
-func (m *Monitor) Grant(job string) sched.Pool {
-	if m == nil {
-		return sched.Pool{}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s := m.slots[job]; s != nil {
-		return s.grant
-	}
-	return sched.Pool{}
 }
 
 // IsRefusal reports whether err ends a run for the machine's sake (busy past limits.queue, or a repeated memory

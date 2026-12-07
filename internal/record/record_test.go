@@ -305,10 +305,10 @@ func TestTempFilesAreNotRuns(t *testing.T) {
 	}
 }
 
-func TestJobRecCarriesAskGrantAndQueue(t *testing.T) {
+func TestJobRecCarriesLaneQuotaAndQueue(t *testing.T) {
 	s := Store{Dir: t.TempDir()}
 	r := Run{ID: NewRunID(now), Sha: shaA, Mode: ModeContainer, OK: true, At: now,
-		Jobs: []JobRec{{Name: "e2e", Ms: 5, OK: true, AskCPU: 9, GrantCPU: 4.2, OtherCPU: 3.1, QueueMs: 2500}, {Name: "lint", OK: true}}}
+		Jobs: []JobRec{{Name: "e2e", Ms: 5, OK: false, Lane: "heavy", QuotaCPU: 10.2, IdemCPUs: 6, Hung: true, OtherCPU: 3.1, QueueMs: 2500}, {Name: "lint", OK: true}}}
 	if err := s.WriteRun(r); err != nil {
 		t.Fatal(err)
 	}
@@ -316,14 +316,36 @@ func TestJobRecCarriesAskGrantAndQueue(t *testing.T) {
 	if err != nil || len(runs) != 1 {
 		t.Fatal(runs, err)
 	}
-	if j := runs[0].Jobs[0]; j.AskCPU != 9 || j.GrantCPU != 4.2 || j.OtherCPU != 3.1 || j.QueueMs != 2500 {
+	if j := runs[0].Jobs[0]; j.Lane != "heavy" || j.QuotaCPU != 10.2 || j.IdemCPUs != 6 || !j.Hung || j.OtherCPU != 3.1 || j.QueueMs != 2500 {
 		t.Errorf("%+v", j)
 	}
 	raw, _ := os.ReadFile(filepath.Join(s.Dir, "runs", shaA, r.ID+".json"))
-	if !strings.Contains(string(raw), `"askCpu": 9`) || !strings.Contains(string(raw), `"grantCpu": 4.2`) {
+	if !strings.Contains(string(raw), `"quotaCpu": 10.2`) || !strings.Contains(string(raw), `"lane": "heavy"`) || !strings.Contains(string(raw), `"hung": true`) {
 		t.Errorf("%s", raw)
 	}
-	if strings.Count(string(raw), "askCpu") != 1 {
-		t.Errorf("a job with nothing to say must not write the fields: %s", raw)
+	if strings.Count(string(raw), "quotaCpu") != 1 || strings.Contains(string(raw), "askCpu") || strings.Contains(string(raw), "grantCpu") {
+		t.Errorf("a job with nothing to say must not write the fields, and no job writes the 0.3 ones: %s", raw)
+	}
+}
+
+// A run record written by 0.3 holds an askCpu and a grantCpu; it still reads, and they are not carried on.
+func TestRunRecordFrom03StillReads(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	r := Run{ID: NewRunID(now), Sha: shaA, Mode: ModeContainer, OK: true, At: now, Jobs: []JobRec{{Name: "e2e", Ms: 5, OK: true}}}
+	if err := s.WriteRun(r); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Dir, "runs", shaA, r.ID+".json")
+	raw, _ := os.ReadFile(path)
+	old := strings.Replace(string(raw), `"name": "e2e"`, `"name": "e2e", "askCpu": 9, "grantCpu": 4.2`, 1)
+	if old == string(raw) {
+		t.Fatalf("no job to edit: %s", raw)
+	}
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.Runs(shaA)
+	if err != nil || len(runs) != 1 || runs[0].Jobs[0].Name != "e2e" || runs[0].Jobs[0].QuotaCPU != 0 {
+		t.Errorf("%+v %v", runs, err)
 	}
 }

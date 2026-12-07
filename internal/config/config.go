@@ -80,15 +80,15 @@ type Job struct {
 	Exclusive  string
 	Timeout    time.Duration // 0: Limits.Job
 	Shm        string
-	Weight     *Weight // nil: the scheduler learns it from past runs (design §4.8.4)
+	Weight     *Weight // nil: the memory ask is learned from past runs (design §4.8.4)
 	// Heavy pins the job's lane (design §4.8.4): true is heavy, false is light, nil is learned from past runs.
 	Heavy *bool
 	// Hang is the hang window (design §4.8.6): 0 means DefaultHang, HangOff means no hang detection.
 	Hang time.Duration
 }
 
-// Weight is what a job asks of the machine: cores and bytes of memory (design §4.8.4).
-type Weight struct { // CPU is 0 when the config sets no cpu: it is ignored since 0.4 and the scheduler learns it
+// Weight is what a job asks of the machine: bytes of memory, and cores that 0.4 reads and ignores (design §4.8.4).
+type Weight struct { // CPU is 0 when the config sets no cpu
 	CPU float64
 	Mem int64
 }
@@ -390,7 +390,7 @@ func decodeStrict(n *yaml.Node, v any) error {
 // caller prefixes the job path.
 func parseWeight(r *rawWeight) (*Weight, error) {
 	if r.Mem == "" {
-		return nil, errors.New(": mem is required (for example weight: {mem: 4g}); cpu is optional and ignored since 0.4")
+		return nil, errors.New(": mem is required (for example weight: {mem: 4g})")
 	}
 	var cpu float64 // 0: not declared
 	if r.CPU != nil {

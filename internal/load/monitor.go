@@ -22,9 +22,9 @@ import (
 	"github.com/koficodedat/idem/internal/userconfig"
 )
 
-// DefaultWeight is what a job with no declared weight and no history is admitted for. Proposed (design §4.8.4):
-// the metrics log replaces it with measured p90s.
-var DefaultWeight = sched.Pool{CPU: 1, Mem: 1 << 30}
+// DefaultWeight is the memory ask of a job with no declared weight and no history. Proposed (design §4.8.4): the
+// metrics log replaces it with the measured p90 of its peaks. A job asks for no CPU since 0.4.
+var DefaultWeight = sched.Pool{Mem: 1 << 30}
 
 // DefaultPoll is how often a running job's use is sampled.
 const DefaultPoll = 5 * time.Second
@@ -66,9 +66,6 @@ type Monitor struct {
 	admitted map[string]Admitted   // finished jobs' admissions
 	used     map[string]Usage      // finished jobs' CPU use
 	busy     bool                  // the host was over the ceiling at some sample during this run
-	// reduced says, per job, whether its last attempt ran with a reduced grant and failed. A later attempt replaces
-	// an earlier one's: a memory-kill retry that passes leaves no reduced failure.
-	reduced map[string]bool
 	// verdicts is each job's verdict, as its line records it. A later attempt replaces an earlier one's.
 	verdicts map[string]sched.Verdict
 	last     sched.Sample
@@ -101,17 +98,13 @@ func (m *Monitor) heavyWidth() int { return max(m.HeavyLane, 1) }
 
 // Admitted is what a job asked for, what it got and the state of the machine when it started (design §4.8.9).
 type Admitted struct {
-	// Ask is what the job asks for; only its memory is admitted on (design §4.8.3). Grant is the ask since 0.4.
-	Ask, Grant sched.Pool
-	// OtherCPU is the host's other load in cores, for the record. Floor is always 0 since 0.4.
-	Floor, OtherCPU float64
-	QueueMs         int64
+	// Ask is what the job asks for: its memory, the only thing admitted on (design §4.8.3). Its CPU is always 0.
+	Ask sched.Pool
+	// OtherCPU is the host's other load in cores, for the record.
+	OtherCPU float64
+	QueueMs  int64
 	// Native is a native run or `idem lock`. Guessed is a memory ask from no declaration and no history.
 	Native, Guessed bool
-	// Limited is a 0.3 reduced grant's mark, never set since 0.4.
-	//
-	// Deprecated: removed in Task 6.
-	Limited bool
 	// Lane is the job's lane (design §4.8.4). Quota is the --cpus a heavy container runs under in enforce: 0 when
 	// that is the whole VM (no --cpus), and for any other job. IdemCPUs is the IDEM_CPUS its steps get: enforce,
 	// container jobs only, else 0.
@@ -119,10 +112,6 @@ type Admitted struct {
 	Quota    float64
 	IdemCPUs int
 }
-
-// Reduced reports whether the job started with less CPU than it asked for: its container ran under a CPU limit
-// below the ask. A grant below the ask limits nothing when the container stays uncapped (a guessed weight).
-func (a Admitted) Reduced() bool { return a.Limited && a.Grant.CPU < a.Ask.CPU-1e-9 }
 
 // Admission is what job was admitted for, also after it is done, for the run's records. False when it never had a
 // slot. Safe on a nil Monitor.
@@ -149,8 +138,7 @@ type Slot struct {
 	native bool
 	h      *sched.Handle
 	start  time.Time
-	ask    sched.Pool // what the job wants
-	grant  sched.Pool // what it was admitted for: the ask since 0.4
+	ask    sched.Pool // what the job wants: its memory
 	lane   sched.Lane
 	dec    sched.Decision
 	adm    Admitted // guarded by mu
@@ -189,11 +177,11 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	if native {
 		place = sched.OnHost
 	}
-	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask, lane: lane}
+	s := &Slot{m: m, job: job.Name, native: native, ask: ask, lane: lane}
 	s.guessed = !basis // a guessed memory ask is admitted for, never enforced as a container limit
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), Native: native, Lane: string(lane), LaneDeclared: job.Heavy != nil, WeightCPU: ask.CPU, WeightMem: ask.Mem}
-	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis, Lane: lane}
+		Mode: string(m.Mode), Native: native, Lane: string(lane), LaneDeclared: job.Heavy != nil, WeightMem: ask.Mem}
+	s.adm = Admitted{Ask: ask, Native: native, Guessed: !basis, Lane: lane}
 	var h *sched.Handle
 	var err error
 	if m.Enforcing() {
@@ -326,11 +314,8 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 	var w sched.Pool
 	basis := true // declared, or learned from at least one measured run
 	if job.Weight != nil {
-		w = sched.Pool{CPU: job.Weight.CPU, Mem: job.Weight.Mem}
-		if w.CPU <= 0 { // weight: {mem: …} alone: the memory is pinned, the CPU ask is learned as for any job
-			learned, _ := m.learnedWeight(job)
-			w.CPU = learned.CPU
-		}
+		// A declared weight pins the memory; its cpu, if any, is read and ignored (design §4.8.4).
+		w = sched.Pool{Mem: job.Weight.Mem}
 	} else {
 		w, basis = m.learnedWeight(job)
 	}
@@ -402,60 +387,37 @@ func waitedForNote(why string) string {
 	return WaitedMem
 }
 
+// learnedWeight is the memory ask learned from the job's last runs (sched.LearnMem), and whether any measured run
+// gave a basis. Only memory is learned: a job's CPU is not asked for since 0.4 (design §4.8.4).
 func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
-	var runs []sched.RunCPU
 	var mems []int64
 	for _, l := range lines {
 		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && !l.Cancelled && !l.NotStarted && (l.PeakCPU > 0 || l.PeakMem > 0) {
-			runs = append(runs, m.runCPU(l))
 			mems = append(mems, l.PeakMem)
 		}
 	}
-	w := sched.Pool{CPU: sched.LearnCPUAsk(runs, DefaultWeight.CPU), Mem: sched.LearnMem(mems, DefaultWeight.Mem)}
-	if w.CPU < minWeight.CPU {
-		w.CPU = minWeight.CPU
-	}
+	w := sched.Pool{Mem: sched.LearnMem(mems, DefaultWeight.Mem)}
 	if w.Mem < minWeight.Mem {
 		w.Mem = minWeight.Mem
 	}
-	return w, len(runs) > 0
+	return w, len(mems) > 0
 }
 
-// runCPU reads one metrics line as a run's CPU. A line from an idem older than grants has no p90 and no grant: it
-// is an uncapped run with its peak as the p90.
-func (m *Monitor) runCPU(l metrics.Line) sched.RunCPU {
-	if l.BeforeP90() {
-		return sched.RunCPU{P90: l.PeakCPU}
-	}
-	r := sched.RunCPU{P90: l.CPUP90, Grant: l.GrantCPU, OverShare: l.CPUOverShare}
-	pool := l.VMCapCPU
-	if l.HostCapCPU > 0 && (pool == 0 || l.HostCapCPU < pool) {
-		pool = l.HostCapCPU
-	}
-	r.Cap = m.ceiling() * pool
-	return r
-}
-
-// cpuStats is the mean, the nearest-rank p90 and the share of samples above sched.ThrottleAt of grant (0 when
-// grant is 0, no limit).
-func cpuStats(samples []float64, grant float64) (mean, p90, over float64) {
+// cpuStats is the mean and the nearest-rank p90 of a job's CPU samples.
+func cpuStats(samples []float64) (mean, p90 float64) {
 	if len(samples) == 0 {
-		return 0, 0, 0
+		return 0, 0
 	}
 	var sum float64
-	var n int
 	for _, c := range samples {
 		sum += c
-		if grant > 0 && c > sched.ThrottleAt*grant {
-			n++
-		}
 	}
-	return sum / float64(len(samples)), sched.P90(samples), float64(n) / float64(len(samples))
+	return sum / float64(len(samples)), sched.P90(samples)
 }
 
-// minWeight keeps a learned weight (and so a container limit) from becoming something Docker rejects.
-var minWeight = sched.Pool{CPU: 0.5, Mem: 512 << 20}
+// minWeight keeps a learned memory ask (and so a container limit) from becoming something Docker rejects.
+var minWeight = sched.Pool{Mem: 512 << 20}
 
 // Start begins sampling (idempotent). Call it when the run begins so the first job finds a warm reading.
 func (m *Monitor) Start() {
@@ -636,7 +598,7 @@ func (s *Slot) Done(e JobEnd) {
 	l.At = s.m.now()
 	l.DurMs = l.At.Sub(s.start).Milliseconds()
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
-	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
+	l.CPUMean, l.CPUP90 = cpuStats(cpus)
 	if len(cpus) > 0 {
 		l.WorkCPU = l.CPUMean * float64(l.DurMs) / 1000
 	}
@@ -651,24 +613,18 @@ func (s *Slot) Done(e JobEnd) {
 	l.Net, l.Hung, l.OOM, l.IdemErr, l.CouldNotStart, l.Attempt = e.Net, e.Hung, e.Resource, e.IdemErr, e.CouldNotStart, e.Attempt
 	// The verdict is Judge of the facts the line records, so the line can be judged again and say the same.
 	v := sched.Judge(FactsFromLine(l))
-	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6).
-	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
 	cores := l.VMCapCPU
 	if s.native || cores == 0 {
 		cores = l.HostCapCPU
 	}
 	s.m.mu.Lock()
-	if s.m.reduced == nil {
-		s.m.reduced = map[string]bool{}
-	}
-	s.m.reduced[s.job] = reduced && v == sched.VerdictFailure
 	if s.m.used == nil {
 		s.m.used = map[string]Usage{}
 	}
 	s.m.used[s.job] = Usage{CPU: l.CPUMean, Work: l.WorkCPU, Cores: cores, Samples: len(cpus)}
 	s.m.mu.Unlock()
 	s.m.judged(s.job, v)
-	l.Outcome = outcome(v, sched.Facts{HostBusy: busy, Reduced: reduced})
+	l.Outcome = outcome(v, sched.Facts{HostBusy: busy})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
 }
 
@@ -683,8 +639,8 @@ func (m *Monitor) judged(job string, v sched.Verdict) {
 }
 
 // outcome is the metrics log's class for a verdict (design §4.8.9). Only labels are added: a failure is
-// cancelled-deadline when limits.run ended its run, else load-affected when the host was over the ceiling or the job
-// ran with a reduced grant, else gate; a run not tested because the machine stayed busy is machine-busy.
+// cancelled-deadline when limits.run ended its run, else load-affected when the host was over the ceiling, else
+// gate; a run not tested because the machine stayed busy is machine-busy.
 func outcome(v sched.Verdict, f sched.Facts) string {
 	switch v {
 	case sched.VerdictPass:
@@ -695,7 +651,7 @@ func outcome(v sched.Verdict, f sched.Facts) string {
 		switch {
 		case f.DeadlineHit:
 			return sched.OutcomeCancelledDead
-		case f.HostBusy, f.Reduced:
+		case f.HostBusy:
 			return sched.OutcomeLoadAffected
 		}
 		return sched.OutcomeGate
@@ -772,10 +728,10 @@ func (m *Monitor) Finish(e RunEnd) string {
 	}
 	m.Stop()
 	m.mu.Lock()
-	busy, reduced := m.busy, slices.Contains(slices.Collect(maps.Values(m.reduced)), true)
+	busy := m.busy
 	v := fold(e, slices.Collect(maps.Values(m.verdicts)))
 	m.mu.Unlock()
-	out := outcome(v, sched.Facts{Busy: e.Busy, DeadlineHit: e.DeadlineHit, HostBusy: busy, Reduced: reduced})
+	out := outcome(v, sched.Facts{Busy: e.Busy, DeadlineHit: e.DeadlineHit, HostBusy: busy})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
 		Outcome: out, Stop: e.Stop, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)

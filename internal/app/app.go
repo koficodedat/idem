@@ -304,14 +304,14 @@ func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 	p := mon.Peak(j.Name)
 	j.PeakCPU, j.PeakMem = p.CPU, p.Mem
 	if a, ok := mon.Admission(j.Name); ok {
-		// GrantCPU is the --cpus the container ran under: a heavy container's quota in enforce, else none.
-		j.AskCPU, j.OtherCPU, j.QueueMs, j.GrantCPU = a.Ask.CPU, a.OtherCPU, a.QueueMs, a.Quota
+		// QuotaCPU is the --cpus the container ran under: a heavy container's quota in enforce, else none.
+		j.Lane, j.QuotaCPU, j.IdemCPUs, j.OtherCPU, j.QueueMs = string(a.Lane), a.Quota, a.IdemCPUs, a.OtherCPU, a.QueueMs
 	}
 	return j
 }
 
 func jobRec(j runner.JobResult) record.JobRec {
-	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop}
+	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop, Hung: j.Hung}
 }
 
 // Stopped names the jobs that are neither passed nor failed, for the last line: "too slow, not tested: e2e; not

@@ -154,7 +154,7 @@ func newLock() *cobra.Command {
 			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd), Heavy: opts.Heavy}
 			job := &config.Job{Name: name, Heavy: &opts.Heavy}
 			if cmd.Flags().Changed("cpu") || cmd.Flags().Changed("mem") {
-				w := &config.Weight{CPU: load.DefaultWeight.CPU, Mem: load.DefaultWeight.Mem}
+				w := &config.Weight{Mem: load.DefaultWeight.Mem}
 				if cmd.Flags().Changed("cpu") {
 					w.CPU = cpu
 				}

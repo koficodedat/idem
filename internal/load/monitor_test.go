@@ -89,7 +89,7 @@ func TestObserveNeverDelaysButRecordsWhatEnforceWouldDo(t *testing.T) {
 		t.Fatalf("%+v", ls)
 	}
 	l := ls[0]
-	if l.WouldDelay == "" || l.WeightCPU != 4 || l.WeightMem != 8*gib || l.Repo != "gamma" || l.Job != "e2e" || l.Mode != "observe" {
+	if l.WouldDelay == "" || l.WeightCPU != 0 || l.WeightMem != 8*gib || l.Repo != "gamma" || l.Job != "e2e" || l.Mode != "observe" {
 		t.Errorf("%+v", l)
 	}
 	if l.Outcome != sched.OutcomePass || l.HostMem < 0.9 || l.Load1 != 3 || l.MemPressure != 2 {
@@ -101,7 +101,7 @@ func TestQuietMachineWouldNotDelay(t *testing.T) {
 	m := warm(t, newMon(t, func(context.Context) (sched.Sample, error) { return idle(), nil }, nil))
 	s, _ := m.Enter(context.Background(), job("lint"), false, nil)
 	s.Done(JobEnd{OK: true})
-	if l := lines(t, m)[0]; l.WouldDelay != "" || l.WeightCPU != DefaultWeight.CPU {
+	if l := lines(t, m)[0]; l.WouldDelay != "" || l.WeightCPU != 0 || l.WeightMem != DefaultWeight.Mem {
 		t.Errorf("%+v", l)
 	}
 }
@@ -128,17 +128,18 @@ func TestPeaksMatchOnlyTheJobsOwnContainers(t *testing.T) {
 
 func TestWeightIsLearnedFromHistoryAndDeclaredWins(t *testing.T) {
 	m := newMon(t, nil, nil)
-	for i := 1; i <= 10; i++ { // peaks 1..10 cores, 1..10 GiB: the p90 is 9
+	for i := 1; i <= 10; i++ { // peaks 1..10 cores, 1..10 GiB: the p90 of the memory is 9 GiB
 		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: float64(i), PeakMem: int64(i) * gib, At: t0.Add(-time.Duration(i) * time.Hour)}, t0)
 	}
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "other", Job: "e2e", PeakCPU: 99, PeakMem: 99 * gib, At: t0}, t0)
-	if w, _ := m.weightFor(job("e2e")); w.CPU != 9 || w.Mem != 9*gib {
-		t.Errorf("learned weight %+v", w)
+	if w, _ := m.weightFor(job("e2e")); w != (sched.Pool{Mem: 9 * gib}) {
+		t.Errorf("learned weight %+v: memory only, no CPU", w)
 	}
 	if w, _ := m.weightFor(job("nohistory")); w != DefaultWeight {
 		t.Errorf("default weight %+v", w)
 	}
-	if w, _ := m.weightFor(&config.Job{Name: "e2e", Weight: &config.Weight{CPU: 2, Mem: 1 * gib}}); w.CPU != 2 || w.Mem != 1*gib {
+	// A declared weight pins the memory; its cpu is read and ignored.
+	if w, _ := m.weightFor(&config.Job{Name: "e2e", Weight: &config.Weight{CPU: 2, Mem: 1 * gib}}); w != (sched.Pool{Mem: 1 * gib}) {
 		t.Errorf("declared weight %+v", w)
 	}
 }
@@ -257,69 +258,39 @@ func TestEnterNeverSamplesItself(t *testing.T) {
 	}
 }
 
-// limited makes the slot look like an enforced container job with a CPU limit.
-func limited(s *Slot, grant float64) {
-	s.grant = sched.Pool{CPU: grant, Mem: gib}
-	s.adm.Limited, s.entry.GrantCPU = true, grant
-}
-
+// The line holds the mean and the p90 of the job's CPU samples, and nothing of a CPU ask, a grant or a throttle share:
+// 0.4 makes none.
 func TestSlotRecordsCPUStats(t *testing.T) {
 	m := newMon(t, nil, nil)
 	s, _ := m.Enter(context.Background(), job("a"), false, nil)
-	limited(s, 3) // threshold 2.7
 	for _, c := range []float64{1, 2, 3, 4} {
 		s.measured(sched.Pool{CPU: c, Mem: gib})
 	}
 	s.Done(JobEnd{OK: true})
 	l := lines(t, m)[0]
-	if l.CPUMean != 2.5 || l.CPUP90 != 4 || l.CPUOverShare != 0.5 {
-		t.Errorf("mean %v p90 %v over %v, want 2.5 4 0.5", l.CPUMean, l.CPUP90, l.CPUOverShare)
+	if l.CPUMean != 2.5 || l.CPUP90 != 4 {
+		t.Errorf("mean %v p90 %v, want 2.5 4", l.CPUMean, l.CPUP90)
+	}
+	if l.CPUOverShare != 0 || l.GrantCPU != 0 || l.WeightCPU != 0 || l.FloorCPU != 0 {
+		t.Errorf("the line records a CPU ask or grant: %+v", l)
 	}
 }
 
-func TestSampleAtNinetyPercentIsNotOver(t *testing.T) {
-	m := newMon(t, nil, nil)
-	s, _ := m.Enter(context.Background(), job("a"), false, nil)
-	limited(s, 2) // threshold 1.8
-	for _, c := range []float64{1, 1.8, 1.9, 2.5} {
-		s.measured(sched.Pool{CPU: c})
-	}
-	s.Done(JobEnd{OK: true})
-	if l := lines(t, m)[0]; l.CPUOverShare != 0.5 {
-		t.Errorf("over share %v, want 0.5 (1.8 is not over)", l.CPUOverShare)
-	}
-}
-
-func TestUncappedRunHasNoOverShare(t *testing.T) {
-	m := newMon(t, nil, nil)
-	s, _ := m.Enter(context.Background(), job("a"), false, nil)
-	s.measured(sched.Pool{CPU: 5})
-	s.Done(JobEnd{OK: true})
-	if l := lines(t, m)[0]; l.CPUOverShare != 0 || l.CPUP90 != 5 || l.GrantCPU != 0 {
-		t.Errorf("line %+v", l)
-	}
-}
-
-func TestLearnedAskComesDownAfterThrottledRuns(t *testing.T) {
+// Lines from 0.3.1 carry a CPU ask, a grant and a throttle share (the oldest no p90 at all). They still feed the
+// learned memory ask, as the p90 of the peak memory of the last runs, and no CPU ask comes of them.
+func TestOldGrantLinesStillFeedTheLearnedMemory(t *testing.T) {
 	m := newMon(t, nil, nil)
 	at := func(i int) time.Time { return t0.Add(-time.Duration(100-i) * time.Minute) }
-	for i := 0; i < 5; i++ { // old idem lines: peak 9.0, no p90, no grant
+	for i := 0; i < 5; i++ { // an idem older than grants: peak 9.0, no p90, no grant
 		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 9, PeakMem: gib, At: at(i)}, t0)
 	}
-	for i := 5; i < 15; i++ { // throttled, not mostly, at grant 7
-		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 7.2, PeakMem: gib,
-			GrantCPU: 7, CPUP90: 6.5, CPUOverShare: 0.3, HostCapCPU: 12, VMCapCPU: 12, At: at(i)}, t0)
+	for i := 5; i < 15; i++ { // 0.3.1: throttled, at a grant of 7
+		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 7.2, PeakMem: 2 * gib,
+			GrantCPU: 7, WeightCPU: 9, FloorCPU: 2.25, CPUP90: 6.5, CPUOverShare: 0.3, HostCapCPU: 12, VMCapCPU: 12, At: at(i)}, t0)
 	}
-	if w, _ := m.weightFor(job("e2e")); w.CPU != 7 {
-		t.Errorf("learned cpu ask %v, want 7", w.CPU)
-	}
-}
-
-func TestOldLineCountsAsUncappedPeak(t *testing.T) {
-	m := newMon(t, nil, nil)
-	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 9, PeakMem: gib, At: t0}, t0)
-	if w, _ := m.weightFor(job("e2e")); w.CPU != 9 {
-		t.Errorf("learned cpu ask %v, want 9", w.CPU)
+	w, basis := m.weightFor(job("e2e"))
+	if w != (sched.Pool{Mem: 2 * gib}) || !basis {
+		t.Errorf("learned ask %+v basis %v, want 2 GiB of memory and no CPU", w, basis)
 	}
 }
 
@@ -334,26 +305,8 @@ func TestLearnedAskLeavesOutCancelledAndNotStartedLines(t *testing.T) {
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 9, PeakMem: 8 * gib, Cancelled: true, At: t0}, t0)
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 9, PeakMem: 8 * gib, NotStarted: true, At: t0}, t0)
 	w, _ := m.weightFor(job("e2e"))
-	if w.CPU != 3 || w.Mem > 2*gib {
-		t.Errorf("learned ask %+v, want 3 cores and the 1 GiB of the finished runs", w)
-	}
-}
-
-// A line with a p90 of 0 but some CPU (a mean) is a new line, not an old one: its peak is not its p90.
-func TestNewLineWithZeroP90IsNotReadAsOld(t *testing.T) {
-	m := newMon(t, nil, nil)
-	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 6, CPUMean: 0.05, PeakMem: gib, At: t0}, t0)
-	if w, _ := m.weightFor(job("e2e")); w.CPU >= 6 {
-		t.Errorf("learned cpu ask %v: the one burst sample (peak 6) became the p90", w.CPU)
-	}
-}
-
-func TestMostlyThrottledAskIsHeldAtThePoolCeiling(t *testing.T) {
-	m := newMon(t, nil, nil)
-	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", PeakCPU: 8, PeakMem: gib,
-		GrantCPU: 9, CPUP90: 8.9, CPUOverShare: 0.8, HostCapCPU: 12, VMCapCPU: 6, At: t0}, t0) // pool 6 x 0.85 = 5.1
-	if w, _ := m.weightFor(job("e2e")); w.CPU < 5.09 || w.CPU > 5.11 {
-		t.Errorf("learned cpu ask %v, want 5.1", w.CPU)
+	if w.CPU != 0 || w.Mem > 2*gib {
+		t.Errorf("learned ask %+v, want the 1 GiB of the finished runs and no CPU", w)
 	}
 }
 

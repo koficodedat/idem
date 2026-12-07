@@ -150,7 +150,7 @@ func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := Line{Kind: KindJob, Repo: "gamma", Run: "r1", Job: "e2e", Mode: "enforce", Outcome: "pass", At: t0, WeightCPU: 9, WeightMem: 4 << 30,
-		GrantCPU: 4.2, FloorCPU: 2.25, WouldGrantCPU: 4.2, HostCapCPU: 12, VMCapCPU: 12, HostCapMem: 32 << 30, VMCapMem: 17 << 30, OtherBelowFloor: true,
+		GrantCPU: 4.2, FloorCPU: 2.25, HostCapCPU: 12, VMCapCPU: 12, HostCapMem: 32 << 30, VMCapMem: 17 << 30, OtherBelowFloor: true,
 		WouldDelay: strings.Repeat("x", 300)}
 	if err := Append(dir, full, t0); err != nil {
 		t.Fatal(err)
@@ -159,10 +159,10 @@ func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
 	if err != nil || len(got) != 2 {
 		t.Fatalf("%v %v", got, err)
 	}
-	if o := got[0]; o.Run != "r0" || o.WeightCPU != 9 || o.GrantCPU != 0 || o.WouldGrantCPU != 0 || o.FloorCPU != 0 {
+	if o := got[0]; o.Run != "r0" || o.WeightCPU != 9 || o.GrantCPU != 0 || o.FloorCPU != 0 {
 		t.Errorf("old line: %+v", o)
 	}
-	if n := got[1]; n.GrantCPU != 4.2 || n.FloorCPU != 2.25 || n.WouldGrantCPU != 4.2 || n.VMCapMem != 17<<30 || !n.OtherBelowFloor {
+	if n := got[1]; n.GrantCPU != 4.2 || n.FloorCPU != 2.25 || n.VMCapMem != 17<<30 || !n.OtherBelowFloor {
 		t.Errorf("new line: %+v", n)
 	}
 	b, _ := json.Marshal(Line{Kind: KindJob})

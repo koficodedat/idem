@@ -2,7 +2,6 @@ package load
 
 import (
 	"encoding/json"
-	"math"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +31,7 @@ func TestSnapshotSplitsIdemFromOther(t *testing.T) {
 		}
 	}
 	b, err := json.Marshal(s)
-	if err != nil || !strings.Contains(string(b), `"version":1`) {
+	if err != nil || !strings.Contains(string(b), `"version":2`) {
 		t.Errorf("%s %v", b, err)
 	}
 }
@@ -51,7 +50,9 @@ func TestSnapshotEmptyAndNoReading(t *testing.T) {
 	}
 }
 
-func TestSnapshotShowsAReducedGrantAndTheQueueFloor(t *testing.T) {
+// A lease written by 0.3 holds an ask and a grant. A 0.4 idem reads it at its grant (what it counted at), and says
+// nothing of an ask or a floor.
+func TestSnapshotReadsA03LeaseAtItsGrant(t *testing.T) {
 	leases := []sched.Lease{
 		{ID: "a", Repo: "gamma", Job: "e2e", Place: sched.InVM, Admitted: t0.Add(-time.Minute),
 			Ask: sched.Pool{CPU: 9, Mem: 4 * gib}, Grant: sched.Pool{CPU: 4.2, Mem: 4 * gib}, Weight: sched.Pool{CPU: 4.2, Mem: 4 * gib}},
@@ -59,49 +60,30 @@ func TestSnapshotShowsAReducedGrantAndTheQueueFloor(t *testing.T) {
 			Ask: sched.Pool{CPU: 2, Mem: gib}, Grant: sched.Pool{CPU: 2, Mem: gib}},
 	}
 	waiting := []sched.Waiter{
-		{Seq: 1, Repo: "delta", Job: "lint", Since: t0.Add(-time.Minute), AskCPU: 9, Floor: 2.25, Why: "queued behind gamma e2e"},
-		{Seq: 2, Repo: "beta", Since: t0.Add(-time.Minute), AskCPU: 8, Floor: 8},
+		{Seq: 1, Repo: "delta", Job: "lint", Since: t0.Add(-time.Minute), Why: "queued behind gamma e2e"},
+		{Seq: 2, Repo: "beta", Since: t0.Add(-time.Minute)},
 	}
 	s := NewSnapshot("enforce", 85, idle(), leases, waiting, nil, t0)
-	if l := s.Leases[0]; l.AskCPU != 9 || l.GrantCPU != 4.2 || l.WeightCPU != 4.2 {
+	if l := s.Leases[0]; l.WeightCPU != 4.2 || l.WeightMem != 4*gib {
 		t.Errorf("%+v", l)
 	}
-	if w := s.Queue[0]; w.Job != "lint" || w.AskCPU != 9 || w.FloorCPU != 2.25 || w.Why != "queued behind gamma e2e" {
+	if w := s.Queue[0]; w.Job != "lint" || w.Why != "queued behind gamma e2e" {
 		t.Errorf("%+v", w)
 	}
 	txt := s.Text()
-	for _, want := range []string{"4.2 of 9.0 cores", "weight 2.0 cpu", "needs at least 2.3 (asks 9.0)", "needs 8.0"} {
+	for _, want := range []string{"weight 4.2 cpu", "weight 2.0 cpu", "queued behind gamma e2e"} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("text lacks %q:\n%s", want, txt)
 		}
 	}
-	if strings.Contains(txt, "weight 4.2") {
-		t.Errorf("a reduced lease must say so:\n%s", txt)
-	}
-}
-
-// A container waiter's floor is capped by the smaller pool's ceiling, as admission caps it (design §4.8.3), also
-// when its ticket still has the uncapped floor it was taken with (it is behind another waiter). A native waiter
-// needs its whole ask.
-func TestQueueFloorIsCappedByTheSmallerPool(t *testing.T) {
-	sm := idle()
-	sm.VMCap.CPU = 2 // ceiling 1.7
-	waiting := []sched.Waiter{
-		{Seq: 1, Repo: "delta", Place: sched.InVM, Since: t0, AskCPU: 9, Floor: 2.25},
-		{Seq: 2, Repo: "beta", Place: sched.OnHost, Since: t0, AskCPU: 9, Floor: 9},
-	}
-	s := NewSnapshot("enforce", 85, sm, nil, waiting, nil, t0)
-	if f := s.Queue[0].FloorCPU; math.Abs(f-1.7) > 1e-9 {
-		t.Errorf("container waiter's floor %v, want 1.7", f)
-	}
-	if f := s.Queue[1].FloorCPU; f != 9 {
-		t.Errorf("native waiter's floor %v, want its ask", f)
-	}
-	txt := s.Text()
-	for _, want := range []string{"needs at least 1.7 (asks 9.0)", "needs 9.0"} {
-		if !strings.Contains(txt, want) {
-			t.Errorf("text lacks %q:\n%s", want, txt)
+	b, _ := json.Marshal(s)
+	for _, gone := range []string{"askCpu", "grantCpu", "floorCpu"} {
+		if strings.Contains(string(b), gone) {
+			t.Errorf("the view still says %s: %s", gone, b)
 		}
+	}
+	if strings.Contains(txt, "needs") || strings.Contains(txt, " of 9.0 cores") {
+		t.Errorf("the text still names a floor or a reduced grant:\n%s", txt)
 	}
 }
 

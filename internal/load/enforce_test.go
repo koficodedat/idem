@@ -48,9 +48,9 @@ func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 	}
 }
 
-// A declared weight with no cpu (weight: {mem: 4g}, CPU 0) pins the memory ask: never a "guessed" job. Its CPU ask is
-// still learned for the record (Task 6 stops recording it); admission reads only the memory.
-func TestMemOnlyWeightKeepsACPUAsk(t *testing.T) {
+// A declared weight with no cpu (weight: {mem: 4g}, CPU 0) pins the memory ask: never a "guessed" job, and a light
+// job, with no CPU ask learned for it or recorded.
+func TestMemOnlyWeightPinsTheMemory(t *testing.T) {
 	for name, m := range map[string]*Monitor{"enforce": enforcing(t, hostLoad(0)), "observe": newMon(t, nil, nil)} {
 		t.Run(name, func(t *testing.T) {
 			slot, err := m.Enter(context.Background(), &config.Job{Name: "a", Weight: &config.Weight{Mem: 8 * gib}}, false, nil)
@@ -58,8 +58,8 @@ func TestMemOnlyWeightKeepsACPUAsk(t *testing.T) {
 				t.Fatal(slot, err)
 			}
 			defer slot.Done(JobEnd{OK: true})
-			if slot.ask.CPU != DefaultWeight.CPU || slot.ask.Mem != 8*gib || slot.guessed {
-				t.Errorf("ask %+v guessed %v, want cpu %v, mem 8 GiB, not guessed", slot.ask, slot.guessed, DefaultWeight.CPU)
+			if slot.ask != (sched.Pool{Mem: 8 * gib}) || slot.guessed || slot.lane != sched.Light {
+				t.Errorf("ask %+v guessed %v lane %s, want mem 8 GiB alone, not guessed, light", slot.ask, slot.guessed, slot.lane)
 			}
 			if m.Enforcing() {
 				if cpus, shares, mem := m.Limits("a"); cpus != 0 || shares != 0 || mem != 10*gib {
@@ -102,7 +102,7 @@ func TestBoostRaisesMemoryOnly(t *testing.T) {
 	m := newMon(t, nil, nil)
 	j := &config.Job{Name: "a", Weight: &config.Weight{CPU: 2, Mem: 4 * gib}}
 	m.Boost("a", 1.5)
-	if w, _ := m.weightFor(j); w.CPU != 2 || w.Mem != 6*gib {
+	if w, _ := m.weightFor(j); w != (sched.Pool{Mem: 6 * gib}) {
 		t.Errorf("%+v", w)
 	}
 	m.Boost("a", 1.5)
@@ -191,7 +191,7 @@ func TestLearnedWeightHasAFloor(t *testing.T) {
 	m := newMon(t, nil, nil)
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "tiny", PeakCPU: 0.001, PeakMem: 1 << 20, At: time.Now().Add(-time.Hour)}, time.Now())
 	m.Now = nil
-	if w, _ := m.weightFor(job("tiny")); w.CPU < 0.5 || w.Mem < 512<<20 {
+	if w, _ := m.weightFor(job("tiny")); w.Mem < 512<<20 {
 		t.Errorf("%+v", w)
 	}
 }
@@ -312,10 +312,14 @@ func TestLineRecordsTheCapacities(t *testing.T) {
 	}
 	slot.Done(JobEnd{OK: true})
 	l := lines(t, m)[0]
-	if l.HostCapCPU != 12 || l.VMCapCPU != 12 || l.VMCapMem != 17*gib || l.WeightCPU != 9 || l.WouldGrantCPU != 0 {
+	if l.HostCapCPU != 12 || l.VMCapCPU != 12 || l.VMCapMem != 17*gib || l.WeightMem != 4*gib {
 		t.Errorf("line %+v", l)
 	}
-	if a, ok := m.Admission("e2e"); !ok || a.Ask.CPU != 9 || a.Grant != a.Ask {
+	// The CPU of a declared weight is read and ignored: no weightCpu is recorded, and the ask is memory alone.
+	if l.WeightCPU != 0 || l.FloorCPU != 0 || l.CPUOverShare != 0 {
+		t.Errorf("the line records CPU asks 0.4 does not make: %+v", l)
+	}
+	if a, ok := m.Admission("e2e"); !ok || a.Ask != (sched.Pool{Mem: 4 * gib}) {
 		t.Errorf("Admission after Done: %+v %v", a, ok)
 	}
 }
@@ -408,15 +412,15 @@ func TestStoppedJobEndsAreMarkedAndNotLoadAffected(t *testing.T) {
 	}
 }
 
-// Since 0.4 nothing is reduced: a job's failure is load-affected only when the host was over the ceiling (design
-// §4.8.6), and a quiet failure, with or without a heavy quota, is a plain gate failure.
+// A job's failure is load-affected only when the host was over the ceiling (design §4.8.6), and a quiet failure, with
+// or without a heavy quota, is a plain gate failure.
 func TestQuotaFailureIsAGateFailure(t *testing.T) {
 	m := enforcing(t, hostLoad(3.2))
 	slot, err := m.Enter(context.Background(), heavyJob("e2e"), false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
 	}
-	if a, _ := m.Admission("e2e"); a.Reduced() || a.Quota != 10.2 {
+	if a, _ := m.Admission("e2e"); a.Quota != 10.2 {
 		t.Fatalf("fixture: %+v", a)
 	}
 	slot.Done(JobEnd{Exit: intp(1)}) // its own failure
@@ -472,7 +476,7 @@ func TestHeavyLimits(t *testing.T) {
 	if cpus, shares, mem := m.Limits("e2e"); cpus != 10.2 || shares != 512 || mem != 5*gib {
 		t.Errorf("heavy: limits %v %d %d, want 10.2 512 5 GiB", cpus, shares, mem)
 	}
-	if a, _ := m.Admission("e2e"); a.Lane != sched.Heavy || a.Quota != 10.2 || a.IdemCPUs != 6 || a.Limited || a.Reduced() {
+	if a, _ := m.Admission("e2e"); a.Lane != sched.Heavy || a.Quota != 10.2 || a.IdemCPUs != 6 {
 		t.Errorf("heavy: admitted %+v", a)
 	}
 	if ls := m.Store.Leases(); len(ls) != 1 || ls[0].Lane != sched.Heavy || ls[0].Quota != 10.2 || ls[0].Weight.CPU != 10.2 {
@@ -512,7 +516,7 @@ func TestHeavyLineRecordsTheQuota(t *testing.T) {
 	}
 	slot.Done(JobEnd{OK: true})
 	l := lines(t, m)[0]
-	if l.Lane != "heavy" || !l.LaneDeclared || l.GrantCPU != 10.2 || l.IdemCPUs != 6 || l.WaitedFor != "" || l.WouldGrantCPU != 0 || l.FloorCPU != 0 {
+	if l.Lane != "heavy" || !l.LaneDeclared || l.GrantCPU != 10.2 || l.IdemCPUs != 6 || l.WaitedFor != "" || l.FloorCPU != 0 {
 		t.Errorf("line %+v", l)
 	}
 }

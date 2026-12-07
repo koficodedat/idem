@@ -540,9 +540,6 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			o.View.Started(job.Name)
 			started = true
 		}
-		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
-			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
-		}
 		killed := r.Reason // on the retry: why the first attempt was killed
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
 		stopped, timedOut := false, false

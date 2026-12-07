@@ -77,7 +77,7 @@ func TestLockCountsTheCommandOnTheMachine(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
 	ls, _ := metrics.Read(filepath.Join(state, "idem", "metrics"), time.Now().Add(-time.Hour))
-	if len(ls) != 1 || ls[0].Job != "e2e" || ls[0].WeightCPU != 3 || ls[0].WeightMem != 2<<30 || ls[0].Outcome != "pass" {
+	if len(ls) != 1 || ls[0].Job != "e2e" || ls[0].WeightCPU != 0 || ls[0].WeightMem != 2<<30 || ls[0].Outcome != "pass" {
 		t.Errorf("metrics: %+v", ls)
 	}
 	if es, _ := os.ReadDir(filepath.Join(state, "idem", "sched", "leases")); len(es) != 0 {
