@@ -348,17 +348,33 @@ func isNoSuch(err error) bool {
 // (design §4.3). Objects labelled with another host are never touched: their pid can't be checked from here.
 // Objects without an idem.run label (install caches) are never reaped.
 func (d *CLI) Reap(ctx context.Context, alive func(pid int) bool) (int, error) {
+	return d.reap(ctx, alive)
+}
+
+// ReapRun is Reap for one run's containers and volumes: what a waiter clears when it finds a lease whose idem is
+// gone while that run's containers still run (design §4.8.3, "A holder that is gone").
+func (d *CLI) ReapRun(ctx context.Context, runID string, alive func(pid int) bool) (int, error) {
+	if runID == "" {
+		return 0, errors.New("reap: no run id")
+	}
+	return d.reap(ctx, alive, "label="+LabelRun+"="+runID)
+}
+
+func (d *CLI) reap(ctx context.Context, alive func(pid int) bool, more ...string) (int, error) {
 	if d.Host == "" {
 		return 0, errors.New("reap: host id not set")
 	}
-	filter := "label=" + LabelHost + "=" + d.Host
+	filters := []string{"--filter", "label=" + LabelHost + "=" + d.Host}
+	for _, f := range more {
+		filters = append(filters, "--filter", f)
+	}
 	// Labels are read one by one with .Label: the comma-joined .Labels listing is ambiguous when a value has a comma.
 	format := `{{.%s}}\t{{.Label "` + LabelHost + `"}}\t{{.Label "` + LabelRun + `"}}\t{{.Label "` + LabelPID + `"}}`
-	ps, err := d.output(ctx, nil, "ps", "-a", "--filter", filter, "--format", fmt.Sprintf(format, "ID"))
+	ps, err := d.output(ctx, nil, append(append([]string{"ps", "-a"}, filters...), "--format", fmt.Sprintf(format, "ID"))...)
 	if err != nil {
 		return 0, err
 	}
-	vols, err := d.output(ctx, nil, "volume", "ls", "--filter", filter, "--format", fmt.Sprintf(format, "Name"))
+	vols, err := d.output(ctx, nil, append(append([]string{"volume", "ls"}, filters...), "--format", fmt.Sprintf(format, "Name"))...)
 	if err != nil {
 		return 0, err
 	}

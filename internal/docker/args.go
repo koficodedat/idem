@@ -60,8 +60,10 @@ type RunSpec struct {
 	// CPUs and MemoryBytes are the container's limits (--cpus, --memory); zero means unlimited (design §4.8.4).
 	CPUs        float64
 	MemoryBytes int64
-	Mounts      []Mount
-	Labels      map[string]string
+	// CPUShares is the container's CPU weight (--cpu-shares); zero means Docker's default (design §4.8.4).
+	CPUShares int
+	Mounts    []Mount
+	Labels    map[string]string
 }
 
 // RunArgs is the `docker` argv (without the binary) that starts spec. Deterministic: env and labels are sorted.
@@ -80,6 +82,9 @@ func RunArgs(s RunSpec) []string {
 	}
 	if s.CPUs > 0 {
 		args = append(args, "--cpus", FormatCPUs(s.CPUs))
+	}
+	if s.CPUShares > 0 {
+		args = append(args, "--cpu-shares", strconv.Itoa(s.CPUShares))
 	}
 	if s.MemoryBytes > 0 {
 		args = append(args, "--memory", strconv.FormatInt(s.MemoryBytes, 10)+"b")

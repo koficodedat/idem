@@ -104,6 +104,28 @@ func TestRunArgsResourceLimits(t *testing.T) {
 	}
 }
 
+// Design §4.8.4: a heavy container gets --cpu-shares 512 (cgroup v2 weight 59) beside its quota; a light one gets no
+// flag and Docker's default weight. The --cpus format is unchanged.
+func TestArgsCPUShares(t *testing.T) {
+	base := RunSpec{Name: "n", Image: "i@sha256:aa", Script: "x", NetHolder: "h"}
+	if joined := strings.Join(RunArgs(base), " "); strings.Contains(joined, "--cpu-shares") {
+		t.Errorf("no weight asked, none expected: %s", joined)
+	}
+	s := base
+	s.CPUs, s.CPUShares = 10.2, 512
+	joined := strings.Join(RunArgs(s), " ")
+	if !strings.Contains(joined, "--cpus 10.2 ") || !strings.Contains(joined, "--cpu-shares 512 ") {
+		t.Errorf("want --cpus 10.2 and --cpu-shares 512: %s", joined)
+	}
+	if strings.Index(joined, "--cpu-shares") > strings.Index(joined, "i@sha256:aa") {
+		t.Errorf("weight after the image: %s", joined)
+	}
+	s.CPUs = 0 // ceiling 100: the quota is the whole VM and is left out, the weight stays
+	if joined := strings.Join(RunArgs(s), " "); strings.Contains(joined, "--cpus") || !strings.Contains(joined, "--cpu-shares 512 ") {
+		t.Errorf("weight without a quota: %s", joined)
+	}
+}
+
 // cpusFlag is the --cpus value RunArgs gives a container limited to cpus ("" without the flag).
 func cpusFlag(cpus float64) string {
 	args := RunArgs(RunSpec{Name: "n", Image: "i@sha256:aa", Script: "x", NetHolder: "h", CPUs: cpus})

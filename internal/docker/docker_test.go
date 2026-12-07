@@ -189,6 +189,38 @@ func TestReapOnlyDeadOwnHost(t *testing.T) {
 	}
 }
 
+// A waiter that finds a lease whose idem is gone reaps that run's containers only (design §4.8.3): another dead run's
+// containers are left for a run's start to reap, and a live one is never touched.
+func TestReapRunTakesOnlyThatRun(t *testing.T) {
+	d, run, ctx := setup(t)
+	deadPID := 1 << 30
+	goneRun := run + "g" // setup's net holder carries run, with this test's live pid
+	gone := "idem-" + goneRun + "-e2e"
+	if _, err := d.output(ctx, nil, append(append([]string{"run", "--detach", "--name", gone}, LabelArgs(d.labels(goneRun, deadPID))...), busybox, "sleep", "60")...); err != nil {
+		t.Fatal(err)
+	}
+	otherRun := run + "x"
+	other := "idem-" + otherRun + "-e2e"
+	d.output(ctx, nil, append(append([]string{"create", "--name", other}, LabelArgs(d.labels(otherRun, deadPID))...), busybox, "true")...)
+	t.Cleanup(func() { d.Remove(context.Background(), []string{gone, other}, nil) })
+	if running, err := d.RunningForRun(ctx, goneRun); err != nil || !running {
+		t.Fatalf("fixture: running %v, %v", running, err)
+	}
+	n, err := d.ReapRun(ctx, goneRun, PIDAlive)
+	if err != nil || n != 1 {
+		t.Fatalf("reaped %d, %v; want 1", n, err)
+	}
+	if running, _ := d.RunningForRun(ctx, goneRun); running {
+		t.Error("the gone run's container still runs")
+	}
+	if _, err := d.output(ctx, nil, "inspect", other); err != nil {
+		t.Error("reaped another run's container")
+	}
+	if _, err := d.ReapRun(ctx, "", PIDAlive); err == nil {
+		t.Error("an empty run id must be refused, not reap every run")
+	}
+}
+
 func TestReapKeepsCacheVolumes(t *testing.T) {
 	d, run, ctx := setup(t)
 	cache := "idem-cache-" + run
