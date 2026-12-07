@@ -75,6 +75,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/load"
+	idemlock "github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/sched"
 )
@@ -789,20 +790,24 @@ func TestSoak(t *testing.T) {
 		lockDone := make(chan struct{})
 		go func() { _ = lock.Wait(); soakUntrack(lock.Process.Pid); close(lockDone) }()
 		pgid := 0
-		pgidGone := false // seen gone: its number may be reused, so it is never killed
+		var pgidAt time.Time // when the test first read the group from the pidfile
+		pgidGone := false    // seen gone: its number may be reused, so it is never killed
 		t.Cleanup(func() {
 			select {
 			case <-lockDone:
 			default:
 				_ = syscall.Kill(-lock.Process.Pid, syscall.SIGKILL)
 			}
-			if pgid > 0 && !pgidGone {
+			// Only while it is still the group the test read: its leader started before then (as idem's own reap
+			// checks), and it is not this process's or its parent's group.
+			if pgid > 0 && !pgidGone && idemlock.OwnsGroup(pgid, pgidAt) {
 				_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			}
 		})
 		for deadline := time.Now().Add(30 * time.Second); pgid == 0 || len(c.leases()) == 0; time.Sleep(200 * time.Millisecond) {
-			if b, err := os.ReadFile(pidfile); err == nil {
+			if b, err := os.ReadFile(pidfile); err == nil && pgid == 0 {
 				pgid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+				pgidAt = time.Now()
 			}
 			if time.Now().After(deadline) {
 				t.Fatalf("the heavy lock never held a lease (pgid %d, leases %v):\n%s", pgid, c.leases(), lockOut)
