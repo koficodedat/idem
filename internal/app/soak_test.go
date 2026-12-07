@@ -12,13 +12,15 @@ package app
 // Safety rules (the test enforces the first four before any case starts):
 //   - It stops at once (a failure, not a skip) when `idem load` against the REAL state directory shows a lease or a
 //     waiter, when the host has fewer than 4 CPUs, when a `yes` process or a container labeled idem.run already
-//     exists, or when Docker does not answer. Reading the real state is the only thing it does there.
+//     exists, or when Docker does not answer. Reading the real state is the only thing it does there. It reads the
+//     real state again before each case and stops if a real run started meanwhile.
+//   - It removes only the containers and volumes whose idem.pid label names an idem it started, never a real run's.
 //   - Everything it runs uses an isolated HOME, XDG_STATE_HOME, XDG_CONFIG_HOME and XDG_CACHE_HOME under a temp
 //     directory, so it never reads or writes the owner's idem state, config, records or metrics. (Docker's own config
 //     directory is passed through so the CLI finds its socket.)
 //   - Every `yes` is started under a watchdog that ends it when the test process is gone, and is killed in t.Cleanup
 //     and on SIGINT or SIGTERM of the test.
-//   - After every case: no container or volume labeled idem.run, no lease file, no `yes` left.
+//   - After every case: no container or volume of its own idem runs, no lease file, no `yes` left.
 //
 // Calibration: the first case that runs measures the job's time on a quiet machine. The load cases give the job a
 // timeout of 1.2 times that time, so a loaded machine reaches it. If the job is too short or too long for that to
@@ -82,18 +84,43 @@ const soakP5 = 30 * time.Second
 
 // ---- processes the test starts ----
 
+// soakProcs holds the process groups the test started: groups while their leader has not been waited for (they may
+// be killed), and started for good (an idem pid in a container label is the test's own only when it is there).
 var soakProcs struct {
-	mu     sync.Mutex
-	groups map[int]bool
+	mu      sync.Mutex
+	groups  map[int]bool
+	started map[int]bool
 }
 
 func soakTrack(pgid int) {
 	soakProcs.mu.Lock()
 	defer soakProcs.mu.Unlock()
 	if soakProcs.groups == nil {
-		soakProcs.groups = map[int]bool{}
+		soakProcs.groups, soakProcs.started = map[int]bool{}, map[int]bool{}
 	}
-	soakProcs.groups[pgid] = true
+	soakProcs.groups[pgid], soakProcs.started[pgid] = true, true
+}
+
+// soakUntrack forgets a group whose leader has been waited for: its number may be reused, so it is never killed.
+func soakUntrack(pgid int) {
+	soakProcs.mu.Lock()
+	defer soakProcs.mu.Unlock()
+	delete(soakProcs.groups, pgid)
+}
+
+// soakMine says whether an idem.pid label names an idem the test started: one it still tracks, or one that has
+// exited (a live process with that pid after the test's ended is someone else's).
+func soakMine(pid string) bool {
+	n, err := strconv.Atoi(pid)
+	if err != nil || n <= 0 {
+		return false
+	}
+	soakProcs.mu.Lock()
+	defer soakProcs.mu.Unlock()
+	if !soakProcs.started[n] {
+		return false
+	}
+	return soakProcs.groups[n] || syscall.Kill(n, 0) != nil
 }
 
 // soakKillAll kills every process group the test started that is still tracked.
@@ -146,6 +173,7 @@ func soakYes(t *testing.T, n int) func() {
 			}
 			for _, c := range cmds {
 				_ = c.Wait()
+				soakUntrack(c.Process.Pid)
 			}
 		})
 	}
@@ -166,25 +194,84 @@ func soakDockerOut(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// soakLabeled lists the containers and volumes labeled idem.run, whichever run.
-func soakLabeled() []string {
-	var all []string
+// soakItem is a container or volume labeled idem.run, and the pid of the idem that made it.
+type soakItem struct {
+	volume  bool
+	id, pid string
+}
+
+func (i soakItem) String() string {
+	if i.volume {
+		return "volume " + i.id + " (idem pid " + i.pid + ")"
+	}
+	return "container " + i.id + " (idem pid " + i.pid + ")"
+}
+
+// soakLabeled lists the containers and volumes labeled idem.run, whichever run made them.
+func soakLabeled() []soakItem {
+	var all []soakItem
 	for _, args := range [][]string{
-		{"ps", "-a", "-q", "--filter", "label=idem.run"},
-		{"volume", "ls", "-q", "--filter", "label=idem.run"},
+		{"ps", "-a", "--filter", "label=idem.run", "--format", `{{.ID}} {{.Label "idem.pid"}}`},
+		{"volume", "ls", "--filter", "label=idem.run", "--format", `{{.Name}} {{.Label "idem.pid"}}`},
 	} {
 		out, _ := exec.Command("docker", args...).Output()
-		all = append(all, strings.Fields(string(out))...)
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if f := strings.Fields(line); len(f) > 0 {
+				it := soakItem{volume: args[0] == "volume", id: f[0]}
+				if len(f) > 1 {
+					it.pid = f[1]
+				}
+				all = append(all, it)
+			}
+		}
 	}
 	return all
 }
 
-func soakRemoveLabeled() {
-	if ids, _ := exec.Command("docker", "ps", "-a", "-q", "--filter", "label=idem.run").Output(); len(strings.Fields(string(ids))) > 0 {
-		_ = exec.Command("docker", append([]string{"rm", "-f", "-v"}, strings.Fields(string(ids))...)...).Run()
+// soakMineLabeled is soakLabeled cut to what an idem the test started made. A real run's containers are never
+// touched.
+func soakMineLabeled() []soakItem {
+	var mine []soakItem
+	for _, it := range soakLabeled() {
+		if soakMine(it.pid) {
+			mine = append(mine, it)
+		}
 	}
-	if vols, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=idem.run").Output(); len(strings.Fields(string(vols))) > 0 {
-		_ = exec.Command("docker", append([]string{"volume", "rm", "-f"}, strings.Fields(string(vols))...)...).Run()
+	return mine
+}
+
+// soakRemoveLabeled removes the containers, then the volumes, that an idem the test started left.
+func soakRemoveLabeled() {
+	var ids, vols []string
+	for _, it := range soakMineLabeled() {
+		if it.volume {
+			vols = append(vols, it.id)
+		} else {
+			ids = append(ids, it.id)
+		}
+	}
+	if len(ids) > 0 {
+		_ = exec.Command("docker", append([]string{"rm", "-f", "-v"}, ids...)...).Run()
+	}
+	if len(vols) > 0 {
+		_ = exec.Command("docker", append([]string{"volume", "rm", "-f"}, vols...)...).Run()
+	}
+}
+
+// soakRealIdle stops the soak when `idem load` against the REAL state directory shows a lease or a waiter. It reads
+// that state and changes nothing.
+func soakRealIdle(t *testing.T, why string) {
+	t.Helper()
+	out, err := exec.Command(idemBin, "load", "--json").Output()
+	if err != nil {
+		t.Fatalf("idem load (real state) failed, so no active run can be ruled out: %v", err)
+	}
+	var snap load.Snapshot
+	if err := json.Unmarshal(bytes.TrimSpace(out), &snap); err != nil {
+		t.Fatalf("idem load --json: %v\n%s", err, out)
+	}
+	if len(snap.Leases) > 0 || len(snap.Queue) > 0 {
+		t.Fatalf("%s (%d leases, %d waiting): wait until `idem load` shows none", why, len(snap.Leases), len(snap.Queue))
 	}
 }
 
@@ -226,19 +313,8 @@ func soakPreflight(t *testing.T) *soakSuite {
 		home, _ := os.UserHomeDir()
 		s.dockerCfg = filepath.Join(home, ".docker")
 	}
-	// A real idem run on this machine would be disturbed by the load, and would disturb the measurements. This reads
-	// the real state directory and changes nothing.
-	out, err := exec.Command(idemBin, "load", "--json").Output()
-	if err != nil {
-		t.Fatalf("idem load (real state) failed, so no active run can be ruled out: %v", err)
-	}
-	var snap load.Snapshot
-	if err := json.Unmarshal(bytes.TrimSpace(out), &snap); err != nil {
-		t.Fatalf("idem load --json: %v\n%s", err, out)
-	}
-	if len(snap.Leases) > 0 || len(snap.Queue) > 0 {
-		t.Fatalf("a real idem run is active (%d leases, %d waiting): wait until `idem load` shows none", len(snap.Leases), len(snap.Queue))
-	}
+	// A real idem run on this machine would be disturbed by the load, and would disturb the measurements.
+	soakRealIdle(t, "a real idem run is active")
 	if left := soakYesLeft(); len(left) > 0 {
 		t.Fatalf("a yes process already runs (pids %v): stop it first", left)
 	}
@@ -259,6 +335,8 @@ type soakCase struct {
 
 func (s *soakSuite) newCase(t *testing.T, userConfig string) *soakCase {
 	t.Helper()
+	// A real push may start while the soak runs: the soak stops, and touches nothing that is not its own.
+	soakRealIdle(t, "a real idem run started during the soak")
 	root := t.TempDir()
 	c := &soakCase{t: t, s: s, root: root, state: filepath.Join(root, "state")}
 	cfg := filepath.Join(root, "config")
@@ -292,8 +370,8 @@ func (c *soakCase) clean(t *testing.T) {
 	var left []string
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(500 * time.Millisecond) {
 		left = left[:0]
-		for _, l := range soakLabeled() {
-			left = append(left, "docker:"+l)
+		for _, l := range soakMineLabeled() {
+			left = append(left, "docker:"+l.String())
 		}
 		for _, l := range c.leases() {
 			left = append(left, "lease:"+l)
@@ -376,9 +454,16 @@ func (r *soakRepo) start(args ...string) *soakRun {
 	go func() {
 		run.err = cmd.Wait()
 		run.ended = time.Now()
+		soakUntrack(cmd.Process.Pid)
 		close(run.done)
 	}()
-	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	t.Cleanup(func() {
+		select {
+		case <-run.done: // waited for: the group number may be reused
+		default:
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+	})
 	return run
 }
 
@@ -623,7 +708,7 @@ func TestSoak(t *testing.T) {
 		c := s.newCase(t, soakUser(5*time.Minute))
 		r := c.repo(5*time.Minute, strings.Replace(s.work("termed", "work", 4*time.Minute, ""), fmt.Sprintf("UNITS=%d", s.units), "UNITS=100000", 1))
 		run := r.start()
-		for deadline := time.Now().Add(90 * time.Second); len(soakLabeled()) == 0; time.Sleep(500 * time.Millisecond) {
+		for deadline := time.Now().Add(90 * time.Second); len(soakMineLabeled()) == 0; time.Sleep(500 * time.Millisecond) {
 			select {
 			case <-run.done:
 				t.Fatalf("idem ended before its container started:\n%s", run.out)
@@ -647,9 +732,9 @@ func TestSoak(t *testing.T) {
 		if runs, _ := r.store().Runs(sha); len(runs) > 0 {
 			t.Errorf("a run record exists for the interrupted run: %d", len(runs))
 		}
-		for len(soakLabeled()) > 0 {
+		for len(soakMineLabeled()) > 0 {
 			if time.Since(termAt) > 30*time.Second {
-				t.Errorf("containers still exist 30 s after SIGTERM: %v", soakLabeled())
+				t.Errorf("containers still exist 30 s after SIGTERM: %v", soakMineLabeled())
 				break
 			}
 			time.Sleep(500 * time.Millisecond)
@@ -694,11 +779,16 @@ func TestSoak(t *testing.T) {
 		}
 		soakTrack(lock.Process.Pid)
 		lockDone := make(chan struct{})
-		go func() { _ = lock.Wait(); close(lockDone) }()
+		go func() { _ = lock.Wait(); soakUntrack(lock.Process.Pid); close(lockDone) }()
 		pgid := 0
+		pgidGone := false // seen gone: its number may be reused, so it is never killed
 		t.Cleanup(func() {
-			_ = syscall.Kill(-lock.Process.Pid, syscall.SIGKILL)
-			if pgid > 0 {
+			select {
+			case <-lockDone:
+			default:
+				_ = syscall.Kill(-lock.Process.Pid, syscall.SIGKILL)
+			}
+			if pgid > 0 && !pgidGone {
 				_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			}
 		})
@@ -724,7 +814,11 @@ func TestSoak(t *testing.T) {
 			t.Errorf("the next heavy run: exit %d, queued %d ms (want 0 and at most 30000):\n%s", code, l.QueueMs, out)
 		}
 		t.Logf("the heavy run after the kill: queued %d ms, whole run %s", l.QueueMs, took.Round(time.Second))
-		for deadline := time.Now().Add(15 * time.Second); syscall.Kill(-pgid, 0) == nil; time.Sleep(200 * time.Millisecond) {
+		for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+			if syscall.Kill(-pgid, 0) != nil {
+				pgidGone = true
+				break
+			}
 			if time.Now().After(deadline) {
 				t.Errorf("the orphaned process group %d still runs after the next heavy run", pgid)
 				break
