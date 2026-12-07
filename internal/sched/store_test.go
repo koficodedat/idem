@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1367,6 +1371,178 @@ func TestHeavyLockHolderGoneIsStale(t *testing.T) {
 		if l.Job == "e2e" && l.Repo == "gamma" {
 			t.Errorf("the gone heavy holder's lease is still there: %+v", l)
 		}
+	}
+}
+
+// writeGoneLease writes a lease file as an idem that is no longer there left it: no heartbeat rewrites it.
+func writeGoneLease(t *testing.T, s Store, id string, lane Lane, who lock.Holder) {
+	t.Helper()
+	if err := os.MkdirAll(s.leaseDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(record{
+		Lease:  Lease{ID: id, Repo: who.Repo, Job: who.Job, Place: OnHost, Lane: lane, Weight: Pool{CPU: 10.2, Mem: gib}, Admitted: who.Since},
+		Holder: who,
+		Beat:   time.Now(),
+	})
+	if err := os.WriteFile(filepath.Join(s.leaseDir(), id+".json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// heavyWaiter takes the heavy slot within 5 s, or fails the test.
+func heavyWaiter(t *testing.T, s Store) {
+	t.Helper()
+	tk, err := s.TicketFor(context.Background(), holder("r2", "beta", "e2e"), OnHost, Heavy, gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, OnHost, Pool{Mem: gib}, admitBy(gib, Heavy, OnHost), nil)
+	if err != nil {
+		t.Fatalf("the heavy slot was not freed: %v", err)
+	}
+	h.Release()
+}
+
+// lockAlive is the holder rule `idem lock` uses: its pid, or a member of its command's process group.
+func lockAlive(h lock.Holder) bool { return pidAlive(h.PID) || (h.PGID > 0 && groupAlive(h.PGID)) }
+
+// I1, M4: a heavy lock lease whose idem LIVES but is older than lock.PIDReuse (6 h) is stale, since its pid was
+// probably reused; it is dropped, and the group is never stopped: a live pid may own it.
+func TestOldHeavyLockLeaseWithALivePidIsDroppedNotStopped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	s.Alive = lockAlive
+	group, _ := sleepGroup(t)
+	writeGoneLease(t, s, "old", Heavy, lock.Holder{PID: os.Getpid(), PGID: group, PGIDAt: time.Now(), RunID: "r-old", Repo: "gamma", Job: "soak",
+		Since: time.Now().Add(-7 * time.Hour)})
+	heavyWaiter(t, s)
+	if !groupAlive(group) {
+		t.Error("the group of a holder whose pid lives was stopped")
+	}
+	if ls := s.Leases(); len(ls) != 0 {
+		t.Errorf("leases %+v: the old lease is still there", ls)
+	}
+}
+
+// I2 (a): a gone heavy lock holder whose group number now belongs to an unrelated group (its leader started after
+// the holder recorded it) frees the slot, and that group survives.
+func TestGoneHeavyLockLeaseLeavesAReusedGroupAlone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	s.Alive = lockAlive
+	recorded := time.Now().Add(-time.Minute)
+	unrelated, _ := sleepGroup(t)
+	writeGoneLease(t, s, "gone", Heavy, lock.Holder{PID: 1 << 30, PGID: unrelated, PGIDAt: recorded, RunID: "r-gone", Repo: "gamma", Job: "e2e", Since: recorded})
+	heavyWaiter(t, s)
+	if !groupAlive(unrelated) {
+		t.Error("an unrelated group was stopped")
+	}
+}
+
+// I2 (d): a gone heavy lock holder whose group only another user's processes are in (EPERM) is not idem's to stop
+// and cannot be stopped: the lease is dropped and the slot frees, instead of the slot being held forever.
+func TestGoneHeavyLockLeaseWithAnotherUsersGroupFreesTheSlot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: every group can be signalled")
+	}
+	out, err := exec.Command("ps", "-axo", "pid=,pgid=,uid=").Output()
+	if err != nil {
+		t.Skipf("ps: %v", err)
+	}
+	root := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 3 && f[0] == f[1] && f[2] == "0" && f[0] != "1" {
+			pg, _ := strconv.Atoi(f[0])
+			if err := syscall.Kill(-pg, 0); errors.Is(err, syscall.EPERM) {
+				root = pg
+				break
+			}
+		}
+	}
+	if root == 0 {
+		t.Skip("no root-owned process group")
+	}
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	s.Alive = lockAlive
+	writeGoneLease(t, s, "gone", Heavy, lock.Holder{PID: 1 << 30, PGID: root, PGIDAt: time.Now(), RunID: "r-gone", Repo: "gamma", Job: "e2e", Since: time.Now()})
+	heavyWaiter(t, s)
+}
+
+// orphanStore is a store holding a heavy lease whose idem is gone while its container runs until running is cleared.
+func orphanStore(t *testing.T, running *atomic.Bool) Store {
+	t.Helper()
+	s := fastStore(t.TempDir())
+	s.Sample = func(context.Context) (Sample, error) { return base(), nil }
+	running.Store(true)
+	s.Alive = func(h lock.Holder) bool { return pidAlive(h.PID) || (h.RunID == "r-gone" && running.Load()) }
+	writeGoneLease(t, s, "gone", Heavy, lock.Holder{PID: 1 << 30, RunID: "r-gone", Repo: "gamma", Job: "e2e", Since: time.Now()})
+	return s
+}
+
+// M2: a reap runs without the admit lock: while one waiter's reap is slow, the lock is free for every other waiter.
+// The orphan's lease still counts until it is gone, so admission stays right.
+func TestReapRunsWithoutTheAdmitLock(t *testing.T) {
+	var running atomic.Bool
+	s := orphanStore(t, &running)
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.Reap = func(context.Context, Orphan) {
+		close(entered)
+		<-release
+		running.Store(false)
+	}
+	done := make(chan error, 1)
+	go func() {
+		tk, err := s.TicketFor(context.Background(), holder("r1", "beta", "e2e"), OnHost, Heavy, gib)
+		if err == nil {
+			var h *Handle
+			if h, err = s.AdmitAs(ctxT(t, 10*time.Second), tk, OnHost, Pool{Mem: gib}, admitBy(gib, Heavy, OnHost), nil); err == nil {
+				h.Release()
+			}
+		}
+		done <- err
+	}()
+	<-entered
+	rel, err := s.lock(ctxT(t, 2*time.Second), holder("r3", "delta", "lint"), nil)
+	close(release)
+	if err != nil {
+		<-done
+		t.Fatalf("the admit lock was held during the reap: %v", err)
+	}
+	rel()
+	if err := <-done; err != nil {
+		t.Fatalf("the waiter was not admitted after the reap: %v", err)
+	}
+}
+
+// M2: a reap that leaves the orphan in place is not tried again at once: a waiter tries each lease once a minute.
+func TestAFailedReapIsNotRetriedAtOnce(t *testing.T) {
+	var running atomic.Bool
+	s := orphanStore(t, &running)
+	var reaps atomic.Int32
+	s.Reap = func(context.Context, Orphan) { reaps.Add(1) }
+	tk, err := s.TicketFor(context.Background(), holder("r1", "beta", "e2e"), OnHost, Heavy, gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	_, err = s.AdmitAs(ctxT(t, 500*time.Millisecond), tk, OnHost, Pool{Mem: gib}, admitBy(gib, Heavy, OnHost), func(w string) { notes = append(notes, w) })
+	if err == nil {
+		t.Fatal("admitted beside an orphan holding the heavy slot")
+	}
+	if n := reaps.Load(); n != 1 {
+		t.Errorf("reaped %d times in 0.5 s, want once", n)
+	}
+	if len(notes) == 0 || !strings.HasPrefix(notes[0], HeavyQueuedPrefix) {
+		t.Errorf("notes %q: the waiter still says what it waits for", notes)
 	}
 }
 

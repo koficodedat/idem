@@ -36,8 +36,9 @@ type MonitorSpec struct {
 	ReapRun func(ctx context.Context, runID string)
 }
 
-// reapTimeout bounds a waiter's reap of a gone holder's containers: it runs under the admit lock.
-const reapTimeout = 30 * time.Second
+// reapTimeout bounds a waiter's reap of a gone holder's containers, as the 10 s the Alive check gives Docker. The
+// reap runs without the admit lock, but the waiter itself waits for it.
+const reapTimeout = 10 * time.Second
 
 // ReapWith is MonitorSpec.ReapRun over Docker: the gone run's containers whose holder pid is gone.
 func ReapWith(d *docker.CLI) func(context.Context, string) {

@@ -36,9 +36,9 @@ type Store struct {
 	// behind another has no decision of its own): by the ceiling of the smaller pool a container job loads, as
 	// admission caps it, so `idem status` and `idem load` agree. Same rules as Decorate.
 	CapFloor func(place Place, floor float64) float64
-	// Reap, when set, removes what an orphan's run left running (its containers): a waiter calls it under the admit
-	// lock for each lease whose pid is gone while Alive still finds it alive, then reads the leases again (design
-	// §4.8.3, "A holder that is gone"). It must not take the admit lock, and should give up on its own after a while.
+	// Reap, when set, removes what an orphan's run left running (its containers): a waiter calls it, without the
+	// admit lock, for each lease whose pid is gone while Alive still finds it alive, at most once a minute per lease,
+	// then tries again (design §4.8.3, "A holder that is gone"). It should give up on its own after a while.
 	Reap func(ctx context.Context, o Orphan)
 
 	// Zero values mean the §4.8.3 defaults: admissions 3 s apart, a 5 s heartbeat, polling from 1 s to 5 s.
@@ -116,6 +116,8 @@ type Ticket struct {
 	why    string
 	kind   string
 	legacy bool
+	// tried is when the waiter last tried to clear each lease (cleanup), by lease ID.
+	tried map[string]time.Time
 }
 
 // Cancel gives up the place. Admit does this itself when it fails.
@@ -302,7 +304,7 @@ func (h *Handle) SetMeasured(p Pool) {
 // returns. The lease is written before the command starts, so the group is known only now (design §4.8.7).
 func (h *Handle) SetPGID(pgid int) {
 	h.mu.Lock()
-	h.rec.Holder.PGID = pgid
+	h.rec.Holder.PGID, h.rec.Holder.PGIDAt = pgid, time.Now().UTC()
 	h.mu.Unlock()
 	h.write()
 }
@@ -431,20 +433,27 @@ const (
 	// leaseOrphan: its idem process is gone, but Alive still finds it alive by its run's containers. It still counts;
 	// a waiter reaps the containers (Store.Reap), and the lease is then stale (design §4.8.3).
 	leaseOrphan
-	// leaseGroupLeft: a heavy `idem lock` lease whose idem process is gone while its command's process group runs. It
-	// is stale whatever the group does (design §4.8.7), but it still counts until a waiter, under the admit lock, has
-	// stopped the group; only then is the file removed.
+	// leaseGroupLeft: a heavy `idem lock` lease whose idem process is gone while its command's process group, still the
+	// recorded one, runs. It is stale whatever the group does (design §4.8.7), but it still counts until a waiter has
+	// stopped the group; then it is stale and the next read removes it.
 	leaseGroupLeft
 )
 
 // judge says what a lease file is. A heavy lease with a recorded process group (a heavy `idem lock`) is alive only
-// while its idem pid lives: Alive, which keeps a lock alive while its group lives, is not asked.
+// while its idem pid lives: Alive, which keeps a lock alive while its group lives, is not asked. The pid decides
+// first, and a group is never stopped while the pid lives: a lease older than lock.PIDReuse with a live pid (the
+// pid was probably reused) is dropped, its group left alone. With the pid gone, the group is stopped only while it
+// is still the one the holder recorded (lock.OwnsGroup); any other group (gone, another user's, a reused number,
+// this process's own) is not idem's to stop, and the lease is dropped.
 func (s Store) judge(f leaseFile, now time.Time) leaseState {
 	if h := f.holder; h != nil && h.PGID > 0 && f.rec.Lease.Lane == Heavy {
-		if lock.StaleReason(h, now, func(h lock.Holder) bool { return pidAlive(h.PID) }, f.age) == "" {
+		if pidAlive(h.PID) {
+			if lock.StaleReason(h, now, func(lock.Holder) bool { return true }, f.age) != "" {
+				return leaseStale
+			}
 			return leaseLive
 		}
-		if groupAlive(h.PGID) {
+		if lock.OwnsGroup(h.PGID, h.PGIDAt) {
 			return leaseGroupLeft
 		}
 		return leaseStale
@@ -471,18 +480,32 @@ func (f leaseFile) asLease() Lease {
 }
 
 // Leases lists the live leases, oldest first, and removes those whose holder is gone. Orphans and gone heavy lock
-// holders are listed, since they still use the machine; only a waiter under the admit lock clears them (scan).
+// holders are listed, since they still use the machine; only a waiter clears them (cleanup).
 func (s Store) Leases() []Lease {
-	ls, _ := s.scan(context.Background(), false)
+	ls, _ := s.scan()
 	return ls
 }
 
-// scan is Leases, and the orphans among them, in one pass: Alive (for an orphan, a Docker call) is asked once per
-// lease. With stop, which only a waiter holding the admit lock passes, a gone heavy lock holder's process group is
-// stopped (SIGTERM, then SIGKILL) and its lease removed (design §4.8.7).
-func (s Store) scan(ctx context.Context, stop bool) ([]Lease, []Orphan) {
+// cleanup is what a waiter clears before it waits again (design §4.8.3, "A holder that is gone"): the orphans' runs to
+// reap and the gone heavy lock holders' process groups to stop. It is done without the admit lock: a reap or a stop
+// can take seconds, and every other waiter would wait for it. The leases count until they are gone, so admission
+// stays right meanwhile.
+type cleanup struct {
+	orphans []Orphan
+	groups  []Orphan // a heavy lock lease, its holder and the group it recorded
+}
+
+func (c cleanup) empty() bool { return len(c.orphans)+len(c.groups) == 0 }
+
+// retryCleanup is how long a waiter leaves a lease it tried to clear before trying it again: a reap that failed is
+// not retried on every poll.
+const retryCleanup = time.Minute
+
+// scan is Leases, and what a waiter could clear, in one pass: Alive (for an orphan, a Docker call) is asked once per
+// lease.
+func (s Store) scan() ([]Lease, cleanup) {
 	var out []Lease
-	var orphans []Orphan
+	var c cleanup
 	now := time.Now()
 	for _, f := range s.leaseFiles() {
 		switch s.judge(f, now) {
@@ -490,21 +513,52 @@ func (s Store) scan(ctx context.Context, stop bool) ([]Lease, []Orphan) {
 			_ = os.Remove(f.path)
 			continue
 		case leaseGroupLeft:
-			if stop && ctx.Err() == nil {
-				lock.ReapGroup(f.holder.PGID, groupGrace)
-				if !groupAlive(f.holder.PGID) {
-					_ = os.Remove(f.path)
-					continue
-				}
-			}
+			c.groups = append(c.groups, Orphan{Lease: f.rec.Lease, Holder: *f.holder})
 		case leaseOrphan:
-			orphans = append(orphans, Orphan{Lease: f.rec.Lease, Holder: *f.holder})
+			c.orphans = append(c.orphans, Orphan{Lease: f.rec.Lease, Holder: *f.holder})
 		}
 		out = append(out, f.asLease())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Admitted.Before(out[j].Admitted) })
-	sort.Slice(orphans, func(i, j int) bool { return orphans[i].Lease.Admitted.Before(orphans[j].Lease.Admitted) })
-	return out, orphans
+	sort.Slice(c.orphans, func(i, j int) bool { return c.orphans[i].Lease.Admitted.Before(c.orphans[j].Lease.Admitted) })
+	return out, c
+}
+
+// due is the part of c that waiter t has not tried within retryCleanup, and that it can clear: orphans only with a
+// Reap.
+func (s Store) due(c cleanup, t *Ticket, now time.Time) cleanup {
+	var out cleanup
+	fresh := func(o Orphan) bool { at, ok := t.tried[o.Lease.ID]; return !ok || now.Sub(at) >= retryCleanup }
+	for _, o := range c.groups {
+		if fresh(o) {
+			out.groups = append(out.groups, o)
+		}
+	}
+	if s.Reap != nil {
+		for _, o := range c.orphans {
+			if fresh(o) {
+				out.orphans = append(out.orphans, o)
+			}
+		}
+	}
+	return out
+}
+
+// clear stops the gone heavy lock holders' groups (lock.ReapGroupCtx: only while each is still the recorded group,
+// SIGTERM then SIGKILL, at once when ctx ends) and reaps the orphans' runs. The admit lock is not held. The leases
+// are left for the next read, which finds them stale once their group or containers are gone.
+func (s Store) clear(ctx context.Context, c cleanup, t *Ticket) {
+	now := time.Now()
+	for _, o := range c.groups {
+		t.tried[o.Lease.ID] = now
+		lock.ReapGroupCtx(ctx, o.Holder.PGID, o.Holder.PGIDAt, groupGrace)
+	}
+	for _, o := range c.orphans {
+		t.tried[o.Lease.ID] = now
+		if ctx.Err() == nil {
+			s.Reap(ctx, o)
+		}
+	}
 }
 
 // reread lists the leases again a moment after scan read known: one released since is gone, one taken since is
@@ -582,6 +636,9 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 	var lastKey string
 	var lastNote time.Time
 	wait := or(s.PollMin, DefaultPollMin)
+	if t.tried == nil {
+		t.tried = map[string]time.Time{}
+	}
 	for {
 		h, w, err := s.try(ctx, t, place, ask, decide)
 		if err != nil {
@@ -590,6 +647,14 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 		}
 		if h != nil {
 			return h, nil
+		}
+		if !w.clear.empty() {
+			s.clear(ctx, w.clear, t) // without the admit lock; then try again at once
+			if err := ctx.Err(); err != nil {
+				t.Cancel()
+				return nil, err
+			}
+			continue
 		}
 		if now := time.Now(); w.key != lastKey || now.Sub(lastNote) >= remindEvery {
 			note(w.why)
@@ -610,8 +675,12 @@ func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, de
 }
 
 // waiting is why a job has no lease yet. key is what makes a new note worth printing: the kind of reason plus who
-// holds the machine, not the numbers in the text. kind is written to the ticket.
-type waiting struct{ why, key, kind string }
+// holds the machine, not the numbers in the text. kind is written to the ticket. clear, when not empty, is what the
+// waiter clears before it tries again, at once (no reason is given then).
+type waiting struct {
+	why, key, kind string
+	clear          cleanup
+}
 
 // try is one pass under the admit lock: a lease, or the reason there is none yet.
 func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision) (*Handle, waiting, error) {
@@ -672,13 +741,13 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		}
 		why := fmt.Sprintf(prefix+"%s (%s), position %d", holderName(who.Repo, who.Job, who.Sha),
 			time.Since(who.Since).Round(10*time.Second), len(ahead)+1)
-		return note(waiting{why, fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), KindQueued}, 0)
+		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued}, 0)
 	}
 	// A memory ask over the ceiling on its own is admitted only when no other lease is held (design §4.8.3). While
 	// the other lane's head waits for that, this lane starts nothing new, or the moment might never come.
 	if other != nil && other.f.Kind == KindOversized {
 		why := fmt.Sprintf("waiting for %s to run alone: its memory ask is over the ceiling", holderName(other.who.Repo, other.who.Job, other.who.Sha))
-		return note(waiting{why, KindDrain + "|" + other.id, KindDrain}, 0)
+		return note(waiting{why: why, key: KindDrain + "|" + other.id, kind: KindDrain}, 0)
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
 		why := SpacingPrefix + or(s.Spacing, DefaultSpacing).String() + " apart"
@@ -688,21 +757,15 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		if t.kind == KindOversized {
 			kind = KindOversized
 		}
-		return note(waiting{why, "spacing", kind}, 0)
+		return note(waiting{why: why, key: "spacing", kind: kind}, 0)
 	}
 	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
 	// young lease that starts using its cores while the sample is taken so still counts at its grant (design §4.8.3).
-	// A holder that is gone is cleared first: a heavy lock's process group is stopped by the scan, and an orphan's
-	// containers are reaped here; then the leases are read again (design §4.8.3, "A holder that is gone").
-	before, orphans := s.scan(ctx, true)
-	if len(orphans) > 0 && s.Reap != nil {
-		for _, o := range orphans {
-			s.Reap(ctx, o)
-		}
-		before, _ = s.scan(ctx, true)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, waiting{}, err // a reap that ended after the queue deadline must not admit
+	// A holder that is gone is cleared first (design §4.8.3, "A holder that is gone"): try returns what to clear, and
+	// AdmitAs clears it without the admit lock, then tries again.
+	before, found := s.scan()
+	if c := s.due(found, t, time.Now()); !c.empty() {
+		return nil, waiting{clear: c}, nil
 	}
 	var sm Sample
 	if s.Sample != nil {
@@ -730,7 +793,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 			}
 		}
 		sort.Strings(ids)
-		return note(waiting{d.Why, d.Kind + "|" + strings.Join(ids, ","), d.Kind}, d.Floor)
+		return note(waiting{why: d.Why, key: d.Kind + "|" + strings.Join(ids, ","), kind: d.Kind}, d.Floor)
 	}
 	h, err := s.start(t.who, t.leaseFor(place, ask, d))
 	if err != nil {
