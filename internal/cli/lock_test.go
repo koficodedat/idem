@@ -366,7 +366,14 @@ func TestKilledHeavyHolderFreesTheSlot(t *testing.T) {
 		t.Fatalf("the heavy waiter was not admitted: %v", err)
 	}
 	slot.Done(load.JobEnd{OK: true})
-	if syscall.Kill(-pgid, 0) == nil {
+	// A killed group stays signalable until its new parent (init) reaps it, which is not instant on macOS.
+	gone := false
+	for deadline := time.Now().Add(5 * time.Second); !gone && time.Now().Before(deadline); {
+		if gone = syscall.Kill(-pgid, 0) != nil; !gone {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !gone {
 		t.Error("the killed holder's command still runs")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
