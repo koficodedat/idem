@@ -154,7 +154,7 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 // weightCPUNote is the doctor's note when a job still sets weight.cpu, which 0.4 reads and ignores.
 func weightCPUNote(cfg *config.Config) string {
 	for _, j := range cfg.Jobs {
-		if j.Weight != nil {
+		if j.Weight != nil && j.Weight.CPU > 0 {
 			return "weight.cpu is ignored since idem 0.4; use heavy: true for a heavy job"
 		}
 	}

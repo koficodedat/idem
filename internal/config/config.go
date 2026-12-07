@@ -88,7 +88,7 @@ type Job struct {
 }
 
 // Weight is what a job asks of the machine: cores and bytes of memory (design §4.8.4).
-type Weight struct {
+type Weight struct { // CPU is 0 when the config sets no cpu: it is ignored since 0.4 and the scheduler learns it
 	CPU float64
 	Mem int64
 }
@@ -389,17 +389,21 @@ func decodeStrict(n *yaml.Node, v any) error {
 // parseWeight validates a declared weight. Its errors start with the field suffix (": ..." or ".cpu: ..."), so the
 // caller prefixes the job path.
 func parseWeight(r *rawWeight) (*Weight, error) {
-	if r.CPU == nil || r.Mem == "" {
-		return nil, errors.New(": cpu and mem are both required")
+	if r.Mem == "" {
+		return nil, errors.New(": mem is required (for example weight: {mem: 4g}); cpu is optional and ignored since 0.4")
 	}
-	if !(*r.CPU >= MinWeightCPU && *r.CPU <= MaxWeightCPU) {
-		return nil, fmt.Errorf(".cpu: %v is not between %v and %v", *r.CPU, MinWeightCPU, MaxWeightCPU)
+	var cpu float64 // 0: not declared
+	if r.CPU != nil {
+		if !(*r.CPU >= MinWeightCPU && *r.CPU <= MaxWeightCPU) {
+			return nil, fmt.Errorf(".cpu: %v is not between %v and %v", *r.CPU, MinWeightCPU, MaxWeightCPU)
+		}
+		cpu = *r.CPU
 	}
 	mem, err := ParseSize(r.Mem)
 	if err != nil {
 		return nil, fmt.Errorf(".mem: %w", err)
 	}
-	return &Weight{CPU: *r.CPU, Mem: mem}, nil
+	return &Weight{CPU: cpu, Mem: mem}, nil
 }
 
 func durationOr(s string, def time.Duration, field string) (time.Duration, error) {

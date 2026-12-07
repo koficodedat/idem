@@ -113,6 +113,9 @@ func newLock() *cobra.Command {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
 			if cmd.Flags().Changed("cpu") {
+				if !(cpu >= config.MinWeightCPU && cpu <= config.MaxWeightCPU) {
+					return &ExitError{Code: ExitUsage, Err: fmt.Errorf("--cpu %v is not between %v and %v", cpu, config.MinWeightCPU, float64(config.MaxWeightCPU))}
+				}
 				fmt.Fprintln(cmd.ErrOrStderr(), "idem: --cpu is ignored since 0.4")
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -128,9 +131,6 @@ func newLock() *cobra.Command {
 			if cmd.Flags().Changed("cpu") || cmd.Flags().Changed("mem") {
 				w := &config.Weight{CPU: load.DefaultWeight.CPU, Mem: load.DefaultWeight.Mem}
 				if cmd.Flags().Changed("cpu") {
-					if !(cpu >= config.MinWeightCPU && cpu <= config.MaxWeightCPU) {
-						return &ExitError{Code: ExitUsage, Err: fmt.Errorf("--cpu %v is not between %v and %v", cpu, config.MinWeightCPU, float64(config.MaxWeightCPU))}
-					}
 					w.CPU = cpu
 				}
 				if cmd.Flags().Changed("mem") {

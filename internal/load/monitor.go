@@ -290,6 +290,10 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 	basis := true // declared, or learned from at least one measured run
 	if job.Weight != nil {
 		w = sched.Pool{CPU: job.Weight.CPU, Mem: job.Weight.Mem}
+		if w.CPU <= 0 { // weight: {mem: …} alone: the memory is pinned, the CPU ask is learned as for any job
+			learned, _ := m.learnedWeight(job)
+			w.CPU = learned.CPU
+		}
 	} else {
 		w, basis = m.learnedWeight(job)
 	}

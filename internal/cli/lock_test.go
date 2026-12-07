@@ -127,6 +127,17 @@ func TestLockOffTouchesNothingExtra(t *testing.T) {
 	}
 }
 
+func TestLockBadCPUExitsBeforeTheNote(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	if code := Execute([]string{"lock", "e2e", "--cpu", "0", "--", "true"}, &out, &errOut); code != ExitUsage {
+		t.Errorf("exit %d, want %d", code, ExitUsage)
+	}
+	if strings.Contains(errOut.String(), "ignored") {
+		t.Errorf("note printed for a rejected --cpu: %q", errOut.String())
+	}
+}
+
 func TestLockRejectsBadWeights(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	var out, errOut bytes.Buffer
@@ -154,12 +165,12 @@ func TestLockCPUIsIgnoredWithANote(t *testing.T) {
 
 func TestLockOptions(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		heavy      bool
-		timeout    string
-		wantHeavy  bool
-		wantTimout time.Duration
-		wantErr    string
+		name        string
+		heavy       bool
+		timeout     string
+		wantHeavy   bool
+		wantTimeout time.Duration
+		wantErr     string
 	}{
 		{"plain", false, "", false, 0, ""},
 		{"heavy default timeout", true, "", true, 5 * time.Minute, ""},
@@ -179,7 +190,7 @@ func TestLockOptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Heavy != tc.wantHeavy || got.Timeout != tc.wantTimout {
+			if got.Heavy != tc.wantHeavy || got.Timeout != tc.wantTimeout {
 				t.Errorf("got %+v", got)
 			}
 		})

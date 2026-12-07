@@ -49,6 +49,28 @@ func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 	}
 }
 
+// A declared weight with no cpu (weight: {mem: 4g}, CPU 0) pins the memory ask and takes its CPU ask from history or
+// the default: never a zero ask, a zero --cpus or a "guessed" job.
+func TestMemOnlyWeightKeepsACPUAsk(t *testing.T) {
+	for name, m := range map[string]*Monitor{"enforce": enforcing(t, hostLoad(0)), "observe": newMon(t, nil, nil)} {
+		t.Run(name, func(t *testing.T) {
+			slot, err := m.Enter(context.Background(), &config.Job{Name: "a", Weight: &config.Weight{Mem: 8 * gib}}, false, nil)
+			if err != nil || slot == nil {
+				t.Fatal(slot, err)
+			}
+			defer slot.Done(JobEnd{OK: true})
+			if slot.ask.CPU != DefaultWeight.CPU || slot.ask.Mem != 8*gib || slot.guessed {
+				t.Errorf("ask %+v guessed %v, want cpu %v, mem 8 GiB, not guessed", slot.ask, slot.guessed, DefaultWeight.CPU)
+			}
+			if m.Enforcing() {
+				if cpus, mem := m.Limits("a"); cpus <= 0 || mem != 10*gib {
+					t.Errorf("limits %v %d, want a positive CPU limit and 10 GiB", cpus, mem)
+				}
+			}
+		})
+	}
+}
+
 func TestLimitsAreTheGrantAndAQuarterMoreMemoryClampedToTheVM(t *testing.T) {
 	m := enforcing(t, hostLoad(0))
 	slot, err := m.Enter(context.Background(), &config.Job{Name: "a", Weight: &config.Weight{CPU: 4, Mem: 8 * gib}}, false, nil)
