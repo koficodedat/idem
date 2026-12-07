@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/docker"
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/metrics"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 // Real binary, real Docker, one shared state directory: the heavy lane across runs (design §4.8.3, §4.8.4).
@@ -142,8 +144,13 @@ func TestTwoHeavyRunsQueueAndALightJobStartsAtOnce(t *testing.T) {
 	if as.Before(be) && bs.Before(ae) {
 		t.Errorf("the heavy windows overlap: alpha %s to %s, beta %s to %s", as.Format("15:04:05.000"), ae.Format("15:04:05.000"), bs.Format("15:04:05.000"), be.Format("15:04:05.000"))
 	}
-	if g.QueueMs >= 5000 {
-		t.Errorf("the light job queued %d ms", g.QueueMs)
+	// Admissions are spaced machine-wide and each takes a machine sample (design §4.8.3): with three runs asking at
+	// once the light job may be admitted third. It never waits for the heavy lane.
+	if g.WaitedFor == load.WaitedHeavy {
+		t.Errorf("the light job waited for the heavy lane")
+	}
+	if turn := 3 * (sched.DefaultSpacing + 5*time.Second); time.Duration(g.QueueMs)*time.Millisecond >= turn {
+		t.Errorf("the light job queued %d ms, want under %s", g.QueueMs, turn)
 	}
 	t.Logf("queueMs: alpha %d (%s), beta %d (%s), gamma %d (%s)", a.QueueMs, a.WaitedFor, b.QueueMs, b.WaitedFor, g.QueueMs, g.WaitedFor)
 }
