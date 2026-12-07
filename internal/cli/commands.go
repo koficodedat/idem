@@ -209,7 +209,7 @@ func queuedLine(q load.WaiterView) string {
 	if q.Sha != "" {
 		who += " @ " + short7(q.Sha)
 	}
-	pos :=fmt.Sprintf("position %d", q.Position)
+	pos := fmt.Sprintf("position %d", q.Position)
 	if q.Lane == string(sched.Heavy) && q.LanePosition > 0 {
 		pos = fmt.Sprintf("heavy lane position %d", q.LanePosition)
 	}

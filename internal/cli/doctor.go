@@ -97,7 +97,9 @@ func checkLine(c check) string {
 
 func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command) []check {
 	var out []check
-	add := func(ok bool, what, problem, fix string) { out = append(out, check{ok: ok, what: what, problem: problem, fix: fix}) }
+	add := func(ok bool, what, problem, fix string) {
+		out = append(out, check{ok: ok, what: what, problem: problem, fix: fix})
+	}
 
 	platform, derr := a.Docker.ServerPlatform(ctx)
 	dctx, _ := a.Docker.Context(ctx)
