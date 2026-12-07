@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 func fastStore(dir string) Store {
 	return Store{
 		Dir:       dir,
-		Spacing:   time.Millisecond,
+		Spacing:   time.Nanosecond, // two admissions microseconds apart must never meet the spacing wait
 		Heartbeat: 20 * time.Millisecond,
 		PollMin:   5 * time.Millisecond,
 		PollMax:   20 * time.Millisecond,

@@ -125,7 +125,7 @@ func TestEnforceWaitsInOrderAndReportsWhy(t *testing.T) {
 	m := newMon(t, take, nil)
 	m.Mode = userconfig.Enforce
 	m.Now = nil // real time: leases are stamped with it, and the ramp window compares against it
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
 	m.Queue = 10 * time.Second
 	first, err := m.Enter(context.Background(), job("a"), true, nil)
 	if err != nil {
@@ -159,7 +159,7 @@ func TestCancelledRunIsNotBusy(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return sched.Sample{}, errors.New("no sampler") }
 	m := newMon(t, take, nil)
 	m.Mode = userconfig.Enforce
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err := m.Enter(ctx, job("a"), true, nil)
@@ -176,7 +176,7 @@ func TestAGuessedWeightIsNeverAContainerCap(t *testing.T) {
 	m := warm(t, newMon(t, take, nil))
 	m.Mode = userconfig.Enforce
 	m.Now = nil
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
 	s, err := m.Enter(context.Background(), job("fresh"), false, nil)
 	if err != nil || s == nil {
 		t.Fatal(s, err)
@@ -201,7 +201,7 @@ func TestLimitsClampToTheVMAdmissionSawEvenBeforeAnyPoll(t *testing.T) {
 	m := newMon(t, take, nil) // not warm: the poll has cached nothing
 	m.Mode = userconfig.Enforce
 	m.Now = nil
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
 	slot, err := m.Enter(context.Background(), &config.Job{Name: "b", Heavy: &yes, Weight: &config.Weight{Mem: 16 * gib}}, false, nil)
 	if err != nil || slot == nil {
 		t.Fatal(slot, err)
@@ -289,7 +289,7 @@ func enforcing(t *testing.T, take func(context.Context) (sched.Sample, error)) *
 	m := newMon(t, take, nil)
 	m.Mode = userconfig.Enforce
 	m.Now = nil // real time: leases are stamped with it
-	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
+	m.Store.Sample, m.Store.Spacing, m.Store.PollMin, m.Store.PollMax = take, time.Nanosecond, 5*time.Millisecond, 10*time.Millisecond
 	return warm(t, m)
 }
 
