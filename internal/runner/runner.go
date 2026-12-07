@@ -104,6 +104,9 @@ type Options struct {
 	failing func(job string)
 	// hang replaces the hang watcher's poll, reads and clock in tests; the zero value is production's (design §4.8.6).
 	hang hangHooks
+	// running counts the steps the run's jobs are inside, for the hang rule (runningSteps). Open makes one per session;
+	// nil counts nothing.
+	running *runningSteps
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -625,21 +628,26 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		_, _, limitMem := o.Monitor.Limits(job.Name)
 		ran := time.Now()
 		jctx, cancel := context.WithTimeout(ctx, timeout)
-		// The steps run under sctx, which the hang rule ends with errHung (design §4.8.6); its cause says which stop came
-		// first.
-		sctx, stopSteps := context.WithCancelCause(jctx)
-		hang := o.startHang(sctx, ex, job, stopSteps)
+		hang := o.startHang(jctx, ex, job)
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))
-			hang.stepStarted(attempt*1000+i, step)
+			// Each step runs under its own sctx, which the hang rule ends with errHung (design §4.8.6).
+			sctx, stopStep := context.WithCancelCause(jctx)
+			hang.stepStarted(attempt*1000+i, step, stopStep)
+			o.running.start(job.Name)
 			code, err := ex.step(sctx, job, attempt*1000+i, step, hang.log(logf))
-			hang.stepEnded()
+			o.running.end(job.Name)
+			hang.stepEnded(logf)
+			// Hung only when idem's stop ended the step: a step whose own exit reached Run first ran to its end, and its
+			// exit is the verdict (Run returns an error only when its context ended first).
+			hung := err != nil && errors.Is(context.Cause(sctx), errHung)
+			stopStep(nil)
 			// Exit is the step's own code only when the step exited by itself. After a stop idem sent it says nothing:
 			// a runner that traps SIGTERM exits 0.
 			r.Exit = nil
 			var oom *oomError
 			switch {
-			case errors.Is(context.Cause(sctx), errHung):
+			case hung:
 				// No output, CPU or disk use for the window: a failure with the network off, not tested with it on.
 				r.Hung, r.Reason = true, hungReason(hang.window(), r.Net)
 				if r.Net {

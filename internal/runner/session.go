@@ -102,6 +102,7 @@ func Open(ctx context.Context, o Options) (*Session, error) {
 	o.ended = func() bool { return s.runCtx.Err() != nil }
 	o.cause = func() error { return context.Cause(s.runCtx) }
 	o.failures, o.failing = s.failures, s.markFailing
+	o.running = &runningSteps{} // the session's jobs share its workspace: the hang rule waits while another works
 	// limits.run runs from here in every mode, waits included (design §4.8.5). In observe nothing else bounds a wait
 	// for an exclusive lock, so the clock must.
 	s.clock = newRunClock(o, s.cancelRun)

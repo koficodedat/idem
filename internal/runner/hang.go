@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -168,14 +170,19 @@ type hangRun struct {
 	job   *config.Job
 
 	mu   sync.Mutex
-	name string // the running step's container; "" between steps and during a built-in step
-	gen  int    // changes at each step start and end
-	done chan struct{}
+	name string                  // the running step's container; "" between steps and during a built-in step
+	gen  int                     // changes at each step start and end
+	stop context.CancelCauseFunc // ends the running step; nil between steps
+	// good counts the running step's good reads; failed is its first read that failed for a reason other than its
+	// container not running (readFailure).
+	good   int
+	failed error
+	done   chan struct{}
 }
 
-// startHang starts watching an attempt of job, whose steps run under ctx; stop ends them with a cause. Nil when the
-// job has no hang window or ex runs no containers.
-func (o Options) startHang(ctx context.Context, ex executor, job *config.Job, stop context.CancelCauseFunc) *hangRun {
+// startHang starts watching an attempt of job until ctx ends. Nil when the job has no hang window or ex runs no
+// containers.
+func (o Options) startHang(ctx context.Context, ex executor, job *config.Job) *hangRun {
 	namer, ok := ex.(containerNamer)
 	window := o.hangWindow(job)
 	if !ok || window <= 0 {
@@ -183,13 +190,13 @@ func (o Options) startHang(ctx context.Context, ex executor, job *config.Job, st
 	}
 	h := &hangRun{hooks: o.hang.withDefaults(), ex: namer, job: job, done: make(chan struct{})}
 	h.w = newHangWatch(window, h.hooks.now)
-	go h.poll(ctx, o, stop)
+	go h.poll(ctx, o)
 	return h
 }
 
 // stepStarted says step i of the attempt (the executor's number) starts: a `run:` step in its own container, a
-// built-in step in none. The window starts again.
-func (h *hangRun) stepStarted(i int, s config.Step) {
+// built-in step in none. stop ends that step, and only that step. The window starts again.
+func (h *hangRun) stepStarted(i int, s config.Step, stop context.CancelCauseFunc) {
 	if h == nil {
 		return
 	}
@@ -198,19 +205,25 @@ func (h *hangRun) stepStarted(i int, s config.Step) {
 		name = h.ex.containerName(h.job, i)
 	}
 	h.mu.Lock()
-	h.name, h.gen = name, h.gen+1
+	h.name, h.gen, h.stop, h.good, h.failed = name, h.gen+1, stop, 0, nil
 	h.mu.Unlock()
 	h.w.Output()
 }
 
-// stepEnded says the running step returned: until the next starts, there is no step container to read.
-func (h *hangRun) stepEnded() {
+// stepEnded says the running step returned: until the next starts, there is no step container to read. When no read
+// of the step's container succeeded and one failed for a reason other than its not running (an image without cat),
+// the step had no hang detection, and log says so once. The step has returned, so the line follows all its output.
+func (h *hangRun) stepEnded(log io.Writer) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
-	h.name, h.gen = "", h.gen+1
+	good, failed := h.good, h.failed
+	h.name, h.gen, h.stop = "", h.gen+1, nil
 	h.mu.Unlock()
+	if good == 0 && failed != nil {
+		fmt.Fprintf(log, "[idem] no hang detection: cannot read the step container's cgroup: %v\n", failed)
+	}
 }
 
 func (h *hangRun) current() (string, int) {
@@ -242,10 +255,13 @@ func (h *hangRun) window() time.Duration {
 	return h.w.window
 }
 
-// poll reads the running step's container every poll until ctx ends, and stops the job once it is hung. Every
-// reading idem cannot vouch for is a gap: no step container, the host not calm, a failed or slow read, or a step that
-// started or ended while the read ran (the read may be of another container).
-func (h *hangRun) poll(ctx context.Context, o Options, stop context.CancelCauseFunc) {
+// poll reads the running step's container every poll until ctx ends, and stops the running step once it is hung.
+// Every reading idem cannot vouch for is a gap: no step container, the host not calm, a failed or slow read, a step
+// that started or ended while the read ran (the read may be of another container), or another job of the run inside a
+// step. That last gap means a hang beside a long job of the same run is caught one window after that job ends, or the
+// job ends at its timeout and is not tested: a job blocked on a lock or a server another job of the run holds (they
+// share the workspace and cache volumes) looks idle in its own cgroup, and must never be posted as hung.
+func (h *hangRun) poll(ctx context.Context, o Options) {
 	defer close(h.done)
 	t := time.NewTicker(h.hooks.poll)
 	defer t.Stop()
@@ -272,16 +288,97 @@ func (h *hangRun) poll(ctx context.Context, o Options, stop context.CancelCauseF
 		if ctx.Err() != nil {
 			return
 		}
-		if _, now := h.current(); err != nil || slow || now != gen {
+		if _, now := h.current(); now != gen || o.running.others(h.job.Name) {
 			h.w.Gap()
 			continue
 		}
+		if err != nil || slow {
+			if err != nil && !slow && readFailure(err) {
+				h.mu.Lock()
+				if h.gen == gen && h.failed == nil {
+					h.failed = err
+				}
+				h.mu.Unlock()
+			}
+			h.w.Gap()
+			continue
+		}
+		h.mu.Lock()
+		if h.gen == gen {
+			h.good++
+		}
+		h.mu.Unlock()
 		h.w.Read(r, h.hooks.now())
-		if h.w.Hung() {
-			stop(errHung)
-			return
+		if !h.w.Hung() {
+			continue
+		}
+		// Stop the step only if it is still the one read: a step whose own exit came first ran to its end. Then, or
+		// after a stop, keep watching: a later step must be watched too.
+		h.mu.Lock()
+		if h.gen == gen && h.stop != nil {
+			h.stop(errHung)
+		}
+		h.mu.Unlock()
+		h.w.Gap()
+	}
+}
+
+// runningSteps counts the steps each job of a run (a session) is inside. The jobs of a run share the workspace volume
+// and the cache volumes, so a job may wait on a lock or a server another of them holds, and its own cgroup then looks
+// idle. While another job works the hang rule takes no reading (design §4.8.6). A nil *runningSteps counts nothing.
+type runningSteps struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (s *runningSteps) start(job string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.n == nil {
+		s.n = map[string]int{}
+	}
+	s.n[job]++
+}
+
+func (s *runningSteps) end(job string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.n[job]--; s.n[job] <= 0 {
+		delete(s.n, job)
+	}
+}
+
+// others reports whether a job other than job is inside a step.
+func (s *runningSteps) others(job string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for j := range s.n {
+		if j != job {
+			return true
 		}
 	}
+	return false
+}
+
+// readFailure reports whether err says the step container could not be read for a reason other than its not running
+// (not yet, no more, or paused), which is a gap of every job: an image without cat, a missing cgroup file.
+func readFailure(err error) bool {
+	s := err.Error()
+	for _, normal := range []string{"No such container", "is not running", "is paused"} {
+		if strings.Contains(s, normal) {
+			return false
+		}
+	}
+	return true
 }
 
 // outputWriter tells the watcher of every write.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -104,7 +105,7 @@ func TestHangWatch(t *testing.T) {
 		}, 4 * m},
 		{"a 20 s interval at 1m", func(_ *hangWatch, at time.Duration) (sample.CgroupRead, bool) {
 			if at > m && at < m+20*time.Second {
-				return sample.CgroupRead{}, false // no read: idem stalled, or the Mac slept
+				return sample.CgroupRead{}, false // no read: idem or Docker stalled
 			}
 			return idleAt(at, 0), true
 		}, m + 20*time.Second + 3*m},
@@ -189,11 +190,15 @@ func TestHangWatchOff(t *testing.T) {
 // instead exits by itself with exit[i] once its channel closes. say, when closed, makes the running step write one
 // line. It records the virtual time each step started.
 type silentExec struct {
-	clock  *vclock
-	exit   []chan int
-	say    chan struct{}
-	mu     sync.Mutex
-	starts []time.Duration
+	clock *vclock
+	exit  []chan int
+	say   chan struct{}
+	// ownExit, when set, is what step 0 returns (code, no error) when its context ends: its own exit reached Run
+	// before idem's stop did.
+	ownExit *int
+	mu      sync.Mutex
+	starts  []time.Duration
+	live    []bool // whether each step's context was live when it started
 }
 
 func (f *silentExec) containerName(job *config.Job, i int) string {
@@ -203,6 +208,7 @@ func (f *silentExec) containerName(job *config.Job, i int) string {
 func (f *silentExec) step(ctx context.Context, _ *config.Job, i int, _ config.Step, log io.Writer) (int, error) {
 	f.mu.Lock()
 	f.starts = append(f.starts, f.clock.now().Sub(hangT0))
+	f.live = append(f.live, ctx.Err() == nil)
 	f.mu.Unlock()
 	var exit chan int
 	if i < len(f.exit) {
@@ -212,6 +218,9 @@ func (f *silentExec) step(ctx context.Context, _ *config.Job, i int, _ config.St
 	for {
 		select {
 		case <-ctx.Done():
+			if f.ownExit != nil && i%1000 == 0 {
+				return *f.ownExit, nil
+			}
 			return -1, ctx.Err()
 		case code := <-exit:
 			return code, nil
@@ -559,4 +568,139 @@ func TestSlowErrorNamesANoProgressJob(t *testing.T) {
 	if e.Stop() != StopTimeout || !strings.HasPrefix(e.HangHint(), "; ") {
 		t.Errorf("stop %q, hint %q", e.Stop(), e.HangHint())
 	}
+}
+
+// A step whose own exit reached idem before the hang rule's stop did ran to its end: its exit is the verdict, not a
+// hang (the step exited by itself).
+func TestStepThatExitsAsTheHangFiresIsNotHung(t *testing.T) {
+	mon := hangMon(t, userconfig.Observe)
+	ex, f := newHangRig(flat)
+	zero := 0
+	ex.ownExit = &zero
+	r := hangJob(t, mon, "{a: {timeout: 1m, steps: [{run: x}]}}", hangWindow, ex, f)
+	if r.Hung || !r.OK || r.Exit == nil || *r.Exit != 0 {
+		t.Errorf("result %+v", r)
+	}
+}
+
+// After a step won that race, the next step starts with a live context and is still watched: it hangs by itself.
+func TestStepAfterARaceStartsLiveAndIsWatched(t *testing.T) {
+	mon := hangMon(t, userconfig.Observe)
+	ex, f := newHangRig(flat)
+	zero := 0
+	ex.ownExit = &zero
+	r := hangJob(t, mon, "{a: {timeout: 1m, steps: [{run: x}, {run: y}]}}", hangWindow, ex, f)
+	ex.mu.Lock()
+	live := append([]bool(nil), ex.live...)
+	ex.mu.Unlock()
+	if len(live) != 2 || !live[1] {
+		t.Fatalf("steps started live: %v", live)
+	}
+	if !r.Hung || !r.Failure() {
+		t.Errorf("result %+v: want step 2 hung", r)
+	}
+	if _, at := f.reads(); at < ex.startedAt(1)+hangWindow {
+		t.Errorf("hung at %v, want no earlier than 300ms after step 2 started at %v", at, ex.startedAt(1))
+	}
+}
+
+// Jobs of one run share the workspace volume and the cache volumes: a job blocked on a lock or a server another job of
+// the run holds looks idle in its own cgroup. While another job of the run is inside a step, every read is a gap.
+func TestHangWaitsWhileAnotherJobOfTheRunWorks(t *testing.T) {
+	t.Run("the other job ends", func(t *testing.T) {
+		mon := hangMon(t, userconfig.Observe)
+		steps := &runningSteps{}
+		steps.start("b")
+		ex, f := newHangRig(func(ctx context.Context, n int, at time.Duration) (sample.CgroupRead, error) {
+			if n == 8 {
+				steps.end("b") // at 400 ms
+			}
+			return flat(ctx, n, at)
+		})
+		r := hangJobWith(t, mon, "{a: {timeout: 1m, steps: [{run: x}]}}", hangWindow, ex, f, nil, func(o *Options) { o.running = steps })
+		if _, at := f.reads(); !r.Hung || at != 400*time.Millisecond+hangWindow {
+			t.Errorf("hung %v at %v, want 300ms after the other job ended at 400ms", r.Hung, at)
+		}
+	})
+	t.Run("the other job works on", func(t *testing.T) {
+		mon := hangMon(t, userconfig.Observe)
+		steps := &runningSteps{}
+		steps.start("b")
+		ex, f := newHangRig(flat)
+		r := hangJobWith(t, mon, "{a: {timeout: 300ms, steps: [{run: x}]}}", hangWindow, ex, f, nil, func(o *Options) { o.running = steps })
+		if n, _ := f.reads(); r.Hung || r.Stop != StopTimeout || n < 10 {
+			t.Errorf("%d reads, result %+v: want not hung, not tested at the timeout", n, r)
+		}
+	})
+}
+
+// The run counts its jobs' running steps: a job's own steps are not "another job".
+func TestRunningSteps(t *testing.T) {
+	var none *runningSteps
+	none.start("a")
+	if none.others("a") {
+		t.Error("nil counter: others")
+	}
+	s := &runningSteps{}
+	s.start("a")
+	if s.others("a") || !s.others("b") {
+		t.Error("a alone")
+	}
+	s.start("b")
+	s.end("a")
+	if !s.others("a") || s.others("b") {
+		t.Error("b alone")
+	}
+	s.end("b")
+	if s.others("a") || s.others("b") {
+		t.Error("none")
+	}
+}
+
+// An image that cannot serve the read gets no hang detection (design §4.8.6); its log says so once, after the step. A
+// container that is not running yet (or any more) is a normal gap and says nothing.
+func TestNoHangDetectionIsLogged(t *testing.T) {
+	const line = "[idem] no hang detection: cannot read the step container's cgroup: "
+	noCat := errors.New(`docker: exit status 127: OCI runtime exec failed: exec failed: unable to start container process: exec: "cat": executable file not found in $PATH`)
+	for _, c := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"no cat", noCat, 1},
+		{"not running", errors.New("docker: exit status 1: Error response from daemon: container idem-R-a-0 is not running"), 0},
+		{"no such container", errors.New("docker: exit status 1: Error response from daemon: No such container: idem-R-a-0"), 0},
+		{"paused", errors.New("docker: exit status 1: Error response from daemon: container idem-R-a-0 is paused, unpause the container before exec"), 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mon := hangMon(t, userconfig.Observe)
+			ex, f := newHangRig(func(context.Context, int, time.Duration) (sample.CgroupRead, error) {
+				return sample.CgroupRead{}, c.err
+			})
+			r := hangJob(t, mon, "{a: {timeout: 200ms, steps: [{run: x}]}}", hangWindow, ex, f)
+			b, err := os.ReadFile(r.LogPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(b), line); got != c.want {
+				t.Errorf("%d lines %q in\n%s", got, line, b)
+			}
+			if c.want == 1 && !strings.Contains(string(b), line+noCat.Error()+"\n") {
+				t.Errorf("log lacks the first error:\n%s", b)
+			}
+		})
+	}
+	t.Run("one good read", func(t *testing.T) {
+		mon := hangMon(t, userconfig.Observe)
+		ex, f := newHangRig(func(ctx context.Context, n int, at time.Duration) (sample.CgroupRead, error) {
+			if n == 1 {
+				return flat(ctx, n, at)
+			}
+			return sample.CgroupRead{}, noCat
+		})
+		r := hangJob(t, mon, "{a: {timeout: 200ms, steps: [{run: x}]}}", hangWindow, ex, f)
+		if b, _ := os.ReadFile(r.LogPath); strings.Contains(string(b), line) {
+			t.Errorf("a step with a good read says no hang detection:\n%s", b)
+		}
+	})
 }
