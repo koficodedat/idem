@@ -278,7 +278,7 @@ func (s *Session) RunJobs(ctx context.Context, names []string) (*Result, error) 
 	}
 	// limits.run fell after every job had passed (idem was finishing the last one: artifacts, outputs): nothing was
 	// cut short, and with the scheduler on the clock is no verdict (design §7.1). The run passed. A wall clock can fall
-	// while no job works, so this is what keeps such a run a pass (Review Focus 3).
+	// while no job works, so this is what keeps such a run a pass.
 	allPassed := res.OK && o.Monitor.Enabled() && errors.Is(context.Cause(c.ctx), ErrRunDeadline)
 	if err := c.ctx.Err(); err != nil && !allPassed {
 		res.OK = false

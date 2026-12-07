@@ -48,7 +48,7 @@ func (e *env) stateDir() string {
 }
 
 // A machine that stays busy refuses the run with exit 3: nothing is recorded as a failed gate or a pass, so the
-// last good record and any status stay as they were (design §4.8.5, Review Focus 6).
+// last good record and any status stay as they were (design §4.8.5).
 func TestEnforceRefusesABusyMachineWithExit3AndNoRecord(t *testing.T) {
 	e := setupEnv(t, nil, true)
 	e.commit("limits.txt")

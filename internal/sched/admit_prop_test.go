@@ -34,7 +34,7 @@ func randomLease(r *rand.Rand, i int, now time.Time) Lease {
 	return l
 }
 
-// P7 (Review Focus 6): no CPU reading reaches admission. Samples that differ only in the CPU that the host, the VM,
+// P7: no CPU reading reaches admission. Samples that differ only in the CPU that the host, the VM,
 // the VM process and each lease use give the same decision.
 func TestAdmissionIgnoresCPU(t *testing.T) {
 	r := rand.New(rand.NewPCG(7, 7))

@@ -272,7 +272,7 @@ func (slowFinishExec) finish(ctx context.Context, _ *config.Job, _ bool) (map[st
 	return nil, nil
 }
 
-// Review Focus 3, design §7.1: with a wall clock the deadline can fall while no job works. When it falls while idem
+// Design §7.1: with a wall clock the deadline can fall while no job works. When it falls while idem
 // finishes the last job, whose steps passed, and the finish still succeeds, every job passed and its outputs are
 // complete: with the scheduler on (enforce too, since 0.4 on the same wall clock) the run passes, as limits.run is no
 // verdict. With the scheduler off it is the deadline failure it was.

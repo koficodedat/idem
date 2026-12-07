@@ -41,7 +41,7 @@ jobs:
     steps: [{run: "true"}]
 `
 
-// Review focus 4: turning the scheduler on must not change what a run does, only record it.
+// Turning the scheduler on must not change what a run does, only record it.
 func TestObserveDoesNotChangeARun(t *testing.T) {
 	cfg, err := config.Parse([]byte(nativeYAML))
 	if err != nil {
@@ -706,7 +706,7 @@ func TestIdemCPUsOnlyWhenEnforcing(t *testing.T) {
 		t.Errorf("nil monitor: %q", got)
 	}
 
-	// Review focus 2: the sample that sets IDEM_CPUS in enforce changes nothing a job sees in observe.
+	// The sample that sets IDEM_CPUS in enforce changes nothing a job sees in observe.
 	obs := &load.Monitor{Mode: userconfig.Observe, Store: sched.Store{Dir: t.TempDir()}, MetricsDir: t.TempDir(), Repo: "r", RunID: "R",
 		Poll: 10 * time.Millisecond, Take: grantSample(5.9), Now: time.Now}
 	enterContainer(t, obs, "unit", 9)

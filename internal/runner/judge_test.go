@@ -20,7 +20,7 @@ import (
 )
 
 // The runner decides every job's verdict through sched.Judge, and records on the job's metrics line the facts it
-// judged (design §4.8.9, Review Focus 1).
+// judged (design §4.8.9).
 
 // recorded is the verdict a metrics outcome class names.
 var recorded = map[string]sched.Verdict{
@@ -114,7 +114,7 @@ func TestJobLineCarriesFacts(t *testing.T) {
 	}
 }
 
-// Review Focus 1: for every line a job of each kind writes, the recorded outcome is Judge of the recorded facts, and
+// For every line a job of each kind writes, the recorded outcome is Judge of the recorded facts, and
 // the job's result has the same verdict.
 func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(4), nil }

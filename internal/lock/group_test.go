@@ -140,7 +140,7 @@ func leaderGoneGroup(t *testing.T) int {
 	return pg
 }
 
-// Re-review Important 1: a group number that came round again for a group created after the record, whose leader
+// A group number that came round again for a group created after the record, whose leader
 // has exited, is not the holder's: OwnsGroup refuses it, a reap leaves it running, and a waiter for the lock takes
 // the lock without stopping it.
 func TestReusedGroupWithoutItsLeaderIsNotOwned(t *testing.T) {
@@ -164,7 +164,7 @@ func TestReusedGroupWithoutItsLeaderIsNotOwned(t *testing.T) {
 	}
 }
 
-// Re-review Important 2: a holder's age counts from when its command's group was recorded, not from when it took
+// A holder's age counts from when its command's group was recorded, not from when it took
 // the lock: `idem lock --heavy --timeout 5h59m` that waited 14 minutes for the lane is not over 6 hours old while its
 // command runs.
 func TestHolderAgesFromItsCommandsStart(t *testing.T) {
@@ -222,7 +222,7 @@ func ownGroups(t *testing.T) (own, parent string) {
 	return f[0], f[1]
 }
 
-// Re-review Minor 4: against the real kernel, a process never owns its own group, though the group is alive, was
+// Against the real kernel, a process never owns its own group, though the group is alive, was
 // led by a process that started before the record, and is not its parent's.
 func TestOwnsGroupRefusesItsOwnGroup(t *testing.T) {
 	if testing.Short() {
@@ -233,7 +233,7 @@ func TestOwnsGroupRefusesItsOwnGroup(t *testing.T) {
 	}
 }
 
-// Re-review Minor 4: against the real kernel, a process never owns its parent's group (the shell or git running
+// Against the real kernel, a process never owns its parent's group (the shell or git running
 // idem), though it is alive and is not its own.
 func TestOwnsGroupRefusesItsParentsGroup(t *testing.T) {
 	if testing.Short() {

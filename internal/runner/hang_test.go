@@ -341,7 +341,7 @@ func TestHungJobWithTheNetworkOffFails(t *testing.T) {
 	}
 }
 
-// Review Focus 2: with the network on a hang may be a wait on a registry or a site: never a failure. It is not tested,
+// With the network on a hang may be a wait on a registry or a site: never a failure. It is not tested,
 // stop no-progress, and the run's message says so (design §4.8.6).
 func TestHungJobWithTheNetworkOnIsNotTested(t *testing.T) {
 	for _, mode := range []userconfig.Mode{userconfig.Observe, userconfig.Enforce} {

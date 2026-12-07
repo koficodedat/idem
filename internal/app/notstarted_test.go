@@ -154,7 +154,7 @@ func TestStepExit127BesideAStartFailureIsAFailure(t *testing.T) {
 	}
 }
 
-// The lines a real run writes replay (design §4.8.9, Review Focus 1). Each job line records its facts and its lane, and
+// The lines a real run writes replay (design §4.8.9). Each job line records its facts and its lane, and
 // its outcome is Judge of those facts; the run line's outcome is the fold of its jobs: step's own exit 127 fails the
 // run beside boot, whose container never started (not tested), and lint, which passed.
 func TestRunLinesReplay(t *testing.T) {

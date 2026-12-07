@@ -81,7 +81,7 @@ func oldLease03(askCPU, grantCPU float64, mem int64, admitted time.Time) string 
 		askCPU, mem, grantCPU, mem, grantCPU, mem, at, os.Getpid(), at, at)
 }
 
-// Review Focus 4: a 0.3 lease with a 10.2-core grant on a 12-CPU VM holds the heavy slot; a light job still starts.
+// A 0.3 lease with a 10.2-core grant on a 12-CPU VM holds the heavy slot; a light job still starts.
 func TestOldLeaseWithBigGrantHoldsTheHeavySlot(t *testing.T) {
 	s := fastStore(t.TempDir())
 	now := time.Now()
@@ -219,10 +219,10 @@ func TestNewHeavyLeaseWeightIsTheCap(t *testing.T) {
 	}
 }
 
-// Review Focus 7, the store's part: a heavy waiter that holds an exclusive lock is admitted once the lane's holder,
-// which needs no lock, releases. The order that rules out the deadlock (a job takes its lock before its ticket,
-// design §4.8.3) is the runner's; this test only shows the store adds no wait of its own to it. Task 5a tests the
-// runner's order.
+// The store's part of the lock and lane order: a heavy waiter that holds an exclusive lock is admitted once the
+// lane's holder, which needs no lock, releases. The order that rules out the deadlock (a job takes its lock before
+// its ticket, design §4.8.3) is the runner's, and the runner's tests cover it; this test only shows the store adds no
+// wait of its own to it.
 func TestLockThenLaneCannotDeadlock(t *testing.T) {
 	s := fastStore(t.TempDir())
 	s.Sample = func(context.Context) (Sample, error) { return base(), nil }

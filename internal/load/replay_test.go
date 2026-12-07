@@ -187,7 +187,7 @@ func TestFactsFromLine(t *testing.T) {
 	}
 }
 
-// Review Focus 1: what the monitor writes is what Judge makes of what it writes. Each run drives the monitor through
+// What the monitor writes is what Judge makes of what it writes. Each run drives the monitor through
 // one shape of job end. Every job line's outcome must be Judge of its own facts, and every run line's the fold of its
 // jobs. Every job line must record its lane, so that a development build's lines read with the 0.4 rules.
 func TestMonitorLinesReplay(t *testing.T) {

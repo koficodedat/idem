@@ -161,7 +161,7 @@ func TestAdmissionQuota(t *testing.T) {
 	}
 }
 
-// Review Focus 9: heavy jobs reach their memory peak late. A heavy lease counts at max(measured, memory ask) for its
+// Heavy jobs reach their memory peak late. A heavy lease counts at max(measured, memory ask) for its
 // whole life, so a light job that fits beside what a 10-minute-old heavy job measures, but not beside its ask, waits.
 // The same figures on a light lease admit it: past the ramp a light lease counts as measured.
 func TestHeavyLeaseHoldsItsMemoryAskForLife(t *testing.T) {

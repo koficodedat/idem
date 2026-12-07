@@ -1561,7 +1561,7 @@ func TestAFailedReapIsNotRetriedAtOnce(t *testing.T) {
 	}
 }
 
-// Re-review Minor 3: a waiter whose context has ended stops no more groups: a stop then would be an immediate SIGKILL,
+// A waiter whose context has ended stops no more groups: a stop then would be an immediate SIGKILL,
 // with no grace.
 func TestClearStopsNothingOnceTheContextEnded(t *testing.T) {
 	if testing.Short() {

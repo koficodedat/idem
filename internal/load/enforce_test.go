@@ -561,7 +561,7 @@ func TestIdemCPUsAdvice(t *testing.T) {
 	}
 }
 
-// Review focus 5: the sample and job of TestHeavyLimits, with another run holding the heavy slot, in observe: no
+// The sample and job of TestHeavyLimits, with another run holding the heavy slot, in observe: no
 // limits, no IDEM_CPUS, no wait; the line records the lane, the would-be IDEM_CPUS and what enforce would have waited for.
 func TestObserveIsInvisible(t *testing.T) {
 	m := warm(t, newMon(t, heavySample, nil))
@@ -637,7 +637,7 @@ func TestEnforceHeavyWaitsForTheLane(t *testing.T) {
 	}
 }
 
-// Carried from the Task 4 review: only memory makes a job oversized. A native job asking for more CPU than the host has
+// Only memory makes a job oversized. A native job asking for more CPU than the host has
 // is admitted beside another lease (0.3 marked it oversized and made it wait for the machine to empty); a memory ask
 // over the ceiling still waits for the machine to empty.
 func TestOnlyMemorySetsOversized(t *testing.T) {
