@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,69 +18,103 @@ import (
 )
 
 // The replay test (design §4.8.9, §10): a metrics line holds enough to judge its job again. testdata/replay.jsonl
-// has one synthetic line per shape that idem has written since 0.2. replayExpect is keyed by line index (from 0) and
-// says what 0.4 makes of each line: a job line's verdict, or a run line's verdict folded from its job lines.
-var replayExpect = map[int]struct {
+// has synthetic lines of every shape idem has written since 0.1.2. replayExpect says what 0.4 makes of each line: a
+// job line's verdict, or a run line's verdict folded from its job lines. A job line is keyed run/job (run/job#1 for
+// the retry after a memory kill), a run line run/.
+var replayExpect = map[string]struct {
 	shape string
 	want  sched.Verdict
 }{
-	0:  {"0.2: never started, cancelled at the run deadline (0 ms, no samples, gate)", sched.VerdictNotTested},
-	1:  {"0.2: pass", sched.VerdictPass},
-	2:  {"0.2 run: cancelled at the deadline, 1 of 2 passed", sched.VerdictNotTested},
-	3:  {"0.3.0: pass", sched.VerdictPass},
-	4:  {"0.3.0: never started, cancelled at the run deadline (notStarted, gate)", sched.VerdictNotTested},
-	5:  {"0.3.0 run: cancelled at the deadline, 1 not started", sched.VerdictNotTested},
-	6:  {"0.3.0: 0 ms, no samples, gate: Docker refused --cpus", sched.VerdictNotTested},
-	7:  {"0.3.0 run: gate, its one job never ran", sched.VerdictNotTested},
-	8:  {"0.3.1: timed out under a reduced grant (load-affected)", sched.VerdictNotTested},
-	9:  {"0.3.1 run: load-affected by a timeout", sched.VerdictNotTested},
-	10: {"0.3.1: timed out at the deadline under a reduced grant (load-affected)", sched.VerdictNotTested},
-	11: {"0.3.1 run: load-affected by a timeout", sched.VerdictNotTested},
-	12: {"0.3.1: timed out under a reduced grant (load-affected)", sched.VerdictNotTested},
-	13: {"0.3.1 run: load-affected by a timeout", sched.VerdictNotTested},
-	14: {"0.3.1: its own exit under a reduced grant (load-affected)", sched.VerdictFailure},
-	15: {"0.3.1 run: load-affected by its own exit", sched.VerdictFailure},
-	16: {"0.3.2: stop run-deadline", sched.VerdictNotTested},
-	17: {"0.3.2: pass", sched.VerdictPass},
-	18: {"0.3.2 run: not tested at the run deadline", sched.VerdictNotTested},
-	19: {"0.4: light pass, exit 0", sched.VerdictPass},
-	20: {"0.4: heavy pass after a wait for the heavy lane", sched.VerdictPass},
-	21: {"0.4 run: pass", sched.VerdictPass},
-	22: {"0.4: its own exit 1", sched.VerdictFailure},
-	23: {"0.4 run: gate", sched.VerdictFailure},
-	24: {"0.4: hung, network off", sched.VerdictFailure},
-	25: {"0.4 run: gate by a hang", sched.VerdictFailure},
-	26: {"0.4: hung, network on (stop no-progress)", sched.VerdictNotTested},
-	27: {"0.4 run: not tested, no progress", sched.VerdictNotTested},
-	28: {"0.4: busy and silent, stopped at its timeout", sched.VerdictNotTested},
-	29: {"0.4 run: not tested at a timeout", sched.VerdictNotTested},
-	30: {"0.4: killed for memory (observe, no retry)", sched.VerdictResource},
-	31: {"0.4: pass beside it", sched.VerdictPass},
-	32: {"0.4 run: resource", sched.VerdictResource},
+	"a0/unit": {"0.1.2: its own failure, in a run the deadline did not stop", sched.VerdictFailure},
+	"a0/":     {"0.1.2 run: gate", sched.VerdictFailure},
+
+	"b1/e2e":   {"0.2: never started, cancelled at the run deadline (0 ms, no samples, gate)", sched.VerdictNotTested},
+	"b1/unit":  {"0.2: pass", sched.VerdictPass},
+	"b1/build": {"0.2: working when the run deadline fell (load-affected)", sched.VerdictNotTested},
+	"b1/":      {"0.2 run: cancelled at the deadline, 1 of 3 passed", sched.VerdictNotTested},
+
+	"a1/unit": {"0.3.0: pass", sched.VerdictPass},
+	"a1/e2e":  {"0.3.0: never started, cancelled at the run deadline (notStarted, gate)", sched.VerdictNotTested},
+	"a1/":     {"0.3.0 run: cancelled at the deadline, 1 not started", sched.VerdictNotTested},
+	"g1/e2e":  {"0.3.0: 64 ms, no samples, unrounded grant, gate: Docker refused --cpus", sched.VerdictNotTested},
+	"g1/":     {"0.3.0 run: gate, its one job never ran", sched.VerdictNotTested},
+
+	"a2/e2e": {"0.3.1: timed out under a reduced grant (load-affected)", sched.VerdictNotTested},
+	"a2/":    {"0.3.1 run: load-affected by a timeout", sched.VerdictNotTested},
+	"b2/e2e": {"0.3.1: timed out at the deadline under a reduced grant (load-affected)", sched.VerdictNotTested},
+	"b2/":    {"0.3.1 run: load-affected by a timeout", sched.VerdictNotTested},
+	"g2/e2e": {"0.3.1: timed out under a reduced grant (load-affected)", sched.VerdictNotTested},
+	"g2/":    {"0.3.1 run: load-affected by a timeout", sched.VerdictNotTested},
+	"a3/e2e": {"0.3.1: its own exit under a reduced grant (load-affected)", sched.VerdictFailure},
+	"a3/":    {"0.3.1 run: load-affected by its own exit", sched.VerdictFailure},
+
+	"b3/e2e":  {"0.3.2: stop run-deadline", sched.VerdictNotTested},
+	"b3/unit": {"0.3.2: pass", sched.VerdictPass},
+	"b3/":     {"0.3.2 run: not tested at the run deadline", sched.VerdictNotTested},
+
+	"a8/unit":  {"dev build of 0.4 (lane, exit 1) in a cancelled-deadline run: read as 0.4", sched.VerdictFailure},
+	"a8/lint":  {"dev build of 0.4 with an exit and no lane: read as 0.4", sched.VerdictFailure},
+	"a8/build": {"dev build of 0.4 with a lane and no exit: hung, network off", sched.VerdictFailure},
+	"a8/e2e":   {"dev build of 0.4: stop run-deadline", sched.VerdictNotTested},
+	"a8/":      {"dev build run: cancelled-deadline beside a failure", sched.VerdictFailure},
+
+	"a4/unit":  {"0.4: light pass, exit 0", sched.VerdictPass},
+	"a4/e2e":   {"0.4: heavy pass after a wait for the heavy lane", sched.VerdictPass},
+	"a4/":      {"0.4 run: pass", sched.VerdictPass},
+	"b4/unit":  {"0.4: its own exit 1", sched.VerdictFailure},
+	"b4/":      {"0.4 run: gate", sched.VerdictFailure},
+	"g4/e2e":   {"0.4: hung, network off", sched.VerdictFailure},
+	"g4/":      {"0.4 run: gate by a hang", sched.VerdictFailure},
+	"a5/audit": {"0.4: hung, network on (stop no-progress)", sched.VerdictNotTested},
+	"a5/":      {"0.4 run: not tested, no progress", sched.VerdictNotTested},
+	"b5/e2e":   {"0.4: busy and silent, stopped at its timeout", sched.VerdictNotTested},
+	"b5/":      {"0.4 run: not tested at a timeout", sched.VerdictNotTested},
+	"g5/e2e":   {"0.4: killed for memory (observe, no retry)", sched.VerdictResource},
+	"g5/unit":  {"0.4: pass beside it", sched.VerdictPass},
+	"g5/":      {"0.4 run: resource", sched.VerdictResource},
+
+	"a6/unit":  {"0.4: its own exit 1", sched.VerdictFailure},
+	"a6/e2e":   {"0.4: cancelled after unit failed, exit 1", sched.VerdictNotTested},
+	"a6/":      {"0.4 run: gate by unit", sched.VerdictFailure},
+	"b6/unit":  {"0.4: exit 0, then idem failed", sched.VerdictNotTested},
+	"b6/":      {"0.4 run: not tested", sched.VerdictNotTested},
+	"g6/e2e":   {"0.4: Docker could not start its first container (couldNotStart, notStarted)", sched.VerdictNotTested},
+	"g6/lint":  {"0.4: step 1 exit 0, Docker could not start step 2 (couldNotStart only)", sched.VerdictNotTested},
+	"g6/":      {"0.4 run: not tested, could not start", sched.VerdictNotTested},
+	"a7/audit": {"0.4: hung, network on, no stop recorded", sched.VerdictNotTested},
+	"a7/":      {"0.4 run: not tested", sched.VerdictNotTested},
+
+	"b7/e2e":   {"0.4 enforce: killed for memory, attempt 0", sched.VerdictResource},
+	"b7/e2e#1": {"0.4 enforce: the retry passed", sched.VerdictPass},
+	"b7/":      {"0.4 run: the retry decides, pass", sched.VerdictPass},
+	"g7/e2e":   {"0.4 enforce: killed for memory, attempt 0", sched.VerdictResource},
+	"g7/e2e#1": {"0.4 enforce: Docker could not start the retry", sched.VerdictNotTested},
+	"g7/":      {"0.4 run: the retry decides, not tested (design §7.1)", sched.VerdictNotTested},
 }
 
 func TestReplayFixture(t *testing.T) {
-	lines := readReplay(t, "testdata/replay.jsonl", true)
-	checkExpectCoversFixture(t, lines)
+	r := newReplayLog(readReplay(t, "testdata/replay.jsonl", true))
+	checkExpectCoversFixture(t, r.lines)
 	var legacy, current int
-	for i, l := range lines {
+	for _, l := range r.lines {
 		if l.Kind != metrics.KindJob {
 			continue
 		}
-		e := replayExpect[i]
-		if got := sched.Judge(replayFacts(l)); got != e.want {
-			t.Errorf("line %d (%s): %s, want %s", i, e.shape, got, e.want)
+		k := replayKey(l)
+		e := replayExpect[k]
+		if got := sched.Judge(r.facts(l)); got != e.want {
+			t.Errorf("%s (%s): %s, want %s", k, e.shape, got, e.want)
 		}
-		if !atLeast04(l.Idem) {
+		if !is04(l) {
 			legacy++
 			continue
 		}
 		current++
 		rec, ok := recordedVerdict(l.Outcome)
 		if !ok {
-			t.Errorf("line %d (%s): outcome %q has no verdict", i, e.shape, l.Outcome)
+			t.Errorf("%s (%s): outcome %q has no verdict", k, e.shape, l.Outcome)
 		} else if got := sched.Judge(FactsFromLine(l)); got != rec {
-			t.Errorf("line %d (%s): recorded %s (%s), judged %s", i, e.shape, rec, l.Outcome, got)
+			t.Errorf("%s (%s): recorded %s (%s), judged %s", k, e.shape, rec, l.Outcome, got)
 		}
 	}
 	if legacy == 0 || current == 0 {
@@ -89,22 +125,23 @@ func TestReplayFixture(t *testing.T) {
 // A run's verdict is the fold of its jobs' verdicts. For a 0.4 run the outcome it recorded must be that fold too. An
 // older run's outcome came from older rules; the table says what 0.4 makes of it.
 func TestReplayRunLines(t *testing.T) {
-	lines := readReplay(t, "testdata/replay.jsonl", true)
-	checkExpectCoversFixture(t, lines)
+	r := newReplayLog(readReplay(t, "testdata/replay.jsonl", true))
+	checkExpectCoversFixture(t, r.lines)
 	runs := 0
-	for i, l := range lines {
+	for _, l := range r.lines {
 		if l.Kind != metrics.KindRun {
 			continue
 		}
 		runs++
-		e := replayExpect[i]
-		got := foldRun(l, jobLinesOf(lines, l))
+		k := replayKey(l)
+		e := replayExpect[k]
+		got := r.fold(l)
 		if got != e.want {
-			t.Errorf("line %d (%s): fold %s, want %s", i, e.shape, got, e.want)
+			t.Errorf("%s (%s): fold %s, want %s", k, e.shape, got, e.want)
 		}
-		if atLeast04(l.Idem) {
+		if atLeast(l.Idem, 0, 4) {
 			if rec, ok := recordedVerdict(l.Outcome); !ok || rec != got {
-				t.Errorf("line %d (%s): recorded %q, fold %s", i, e.shape, l.Outcome, got)
+				t.Errorf("%s (%s): recorded %q, fold %s", k, e.shape, l.Outcome, got)
 			}
 		}
 	}
@@ -113,27 +150,63 @@ func TestReplayRunLines(t *testing.T) {
 	}
 }
 
+// FactsFromLine reads each fact from its own field, and from nothing else.
+func TestFactsFromLine(t *testing.T) {
+	one := 1
+	base := sched.JobFacts{Mode: "enforce", Started: true}
+	for _, c := range []struct {
+		name string
+		edit func(*metrics.Line)
+		want func(*sched.JobFacts)
+	}{
+		{"nothing", func(*metrics.Line) {}, func(*sched.JobFacts) {}},
+		{"notStarted", func(l *metrics.Line) { l.NotStarted = true }, func(f *sched.JobFacts) { f.Started = false }},
+		{"couldNotStart", func(l *metrics.Line) { l.CouldNotStart = true }, func(f *sched.JobFacts) { f.StartFailed = true }},
+		{"exit", func(l *metrics.Line) { l.Exit = &one }, func(f *sched.JobFacts) { f.Exit = &one }},
+		{"stop", func(l *metrics.Line) { l.Stop = "no-progress" }, func(f *sched.JobFacts) { f.Stop = "no-progress" }},
+		{"hung", func(l *metrics.Line) { l.Hung = true }, func(f *sched.JobFacts) { f.Hung = true }},
+		{"net", func(l *metrics.Line) { l.Net = true }, func(f *sched.JobFacts) { f.Net = true }},
+		{"oom", func(l *metrics.Line) { l.OOM = true }, func(f *sched.JobFacts) { f.OOM = true }},
+		{"idemErr", func(l *metrics.Line) { l.IdemErr = true }, func(f *sched.JobFacts) { f.IdemError = true }},
+		{"cancelled", func(l *metrics.Line) { l.Cancelled = true }, func(f *sched.JobFacts) { f.Cancelled = true }},
+		{"older fields read nothing", func(l *metrics.Line) { l.TimedOut, l.Outcome, l.Attempt = true, "gate", 1 }, func(*sched.JobFacts) {}},
+	} {
+		l := metrics.Line{Kind: metrics.KindJob, Mode: "enforce"}
+		c.edit(&l)
+		want := base
+		c.want(&want)
+		got := FactsFromLine(l)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, want %+v", c.name, got, want)
+		}
+		if l.Exit != nil && got.Exit == l.Exit {
+			t.Errorf("%s: the facts share the line's exit", c.name)
+		}
+	}
+}
+
 // TestReplayRealLog replays a real metrics file: IDEM_REPLAY_LOG=~/.local/state/idem/metrics/2026-12.jsonl. It
-// checks P1 and P2 on every job line and prints what 0.4 makes of each recorded outcome. Never commit a real log.
+// checks P1 and P2 on every job line, and for a 0.4 line that its recorded outcome is its verdict, and prints what 0.4
+// makes of each recorded outcome. Never commit a real log.
 func TestReplayRealLog(t *testing.T) {
 	path := os.Getenv("IDEM_REPLAY_LOG")
 	if path == "" {
 		t.Skip("set IDEM_REPLAY_LOG to a metrics file to replay it")
 	}
-	lines := readReplay(t, path, false)
+	r := newReplayLog(readReplay(t, path, false))
 	table := map[string]map[sched.Verdict]int{}
 	jobs := 0
-	for i, l := range lines {
+	for i, l := range r.lines {
 		if l.Kind != metrics.KindJob {
 			continue
 		}
 		jobs++
-		f := replayFacts(l)
+		f := r.facts(l)
 		v := sched.Judge(f)
 		if err := verdictProperties(f, v); err != nil {
 			t.Errorf("line %d (%s %s, idem %s): %v", i, l.Repo, l.Job, l.Idem, err)
 		}
-		if atLeast04(l.Idem) {
+		if is04(l) {
 			if rec, ok := recordedVerdict(l.Outcome); ok && rec != v {
 				t.Errorf("line %d (%s %s, idem %s): recorded %s (%s), judged %s", i, l.Repo, l.Job, l.Idem, rec, l.Outcome, v)
 			}
@@ -144,7 +217,7 @@ func TestReplayRealLog(t *testing.T) {
 		table[l.Outcome][v]++
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d job lines of %d\nrecorded outcome -> 0.4 verdict: count\n", jobs, len(lines))
+	fmt.Fprintf(&b, "%d job lines of %d\nrecorded outcome -> 0.4 verdict: count\n", jobs, len(r.lines))
 	outs := make([]string, 0, len(table))
 	for o := range table {
 		outs = append(outs, o)
@@ -178,25 +251,59 @@ func verdictProperties(f sched.JobFacts, v sched.Verdict) error {
 	return nil
 }
 
-// replayFacts reads a line by its idem's version: a 0.4 line records its facts, an older one is read by legacyFacts.
-func replayFacts(l metrics.Line) sched.JobFacts {
-	if atLeast04(l.Idem) {
-		return FactsFromLine(l)
-	}
-	return legacyFacts(l)
+// replayLog is a metrics file's lines and what reading its older lines needs: the runs, before 0.3.0, that the run
+// deadline cancelled (keyed repo/run). Lines of those versions have no timedOut mark, so a job that did not pass in
+// such a run was stopped by the deadline.
+type replayLog struct {
+	lines    []metrics.Line
+	deadline map[string]bool
 }
 
-// legacyFacts reads a line written before 0.4, which records no exit code and no hang: a not-started mark means the
-// job never started; timedOut or a stop is a stop; 0 ms with no CPU and no pass means Docker could not start the
-// container; a pass is exit 0; a gate or load-affected outcome with no stop is the job's own non-zero exit; a
-// resource outcome is a memory kill.
-func legacyFacts(l metrics.Line) sched.JobFacts {
+func newReplayLog(lines []metrics.Line) replayLog {
+	r := replayLog{lines: lines, deadline: map[string]bool{}}
+	for _, l := range lines {
+		if l.Kind == metrics.KindRun && !atLeast(l.Idem, 0, 3) && l.Outcome == sched.OutcomeCancelledDead {
+			r.deadline[l.Repo+"/"+l.Run] = true
+		}
+	}
+	return r
+}
+
+// facts reads a job line: a 0.4 line records its facts, an older one is read by legacyFacts.
+func (r replayLog) facts(l metrics.Line) sched.JobFacts {
+	if is04(l) {
+		return FactsFromLine(l)
+	}
+	return legacyFacts(l, r.deadline[l.Repo+"/"+l.Run])
+}
+
+// is04 reports whether a line records 0.4's facts: written by idem 0.4 or later, or by a development build that
+// records a lane or an exit (every 0.4 job line records its lane, design §4.8.9).
+func is04(l metrics.Line) bool {
+	return atLeast(l.Idem, 0, 4) || l.Lane != "" || l.Exit != nil
+}
+
+// legacyFacts reads a job line written before 0.4, which records no exit code and no hang:
+//   - a not-started mark means the job never started;
+//   - timedOut or a stop is a stop, and so is not passing in a run the deadline cancelled before 0.3.0;
+//   - 0 ms with no CPU and no pass means Docker could not start the container, and so does 0.3.0's unrounded CPU
+//     grant on a job with no samples that did not pass (Docker refused its --cpus);
+//   - a pass is exit 0, a gate or load-affected outcome with no stop is the job's own non-zero exit, and a resource
+//     outcome is a memory kill.
+func legacyFacts(l metrics.Line, inDeadlineRun bool) sched.JobFacts {
 	f := sched.JobFacts{Mode: l.Mode, Started: !l.NotStarted, Cancelled: l.Cancelled, Stop: l.Stop}
 	if f.Stop == "" && l.TimedOut {
 		f.Stop = "timeout" // before 0.3.2 the line did not say which clock; both are not tested
 	}
+	if f.Stop == "" && inDeadlineRun && l.Outcome != sched.OutcomePass {
+		f.Stop = "run-deadline"
+	}
 	if l.DurMs == 0 && l.PeakCPU == 0 && l.Outcome != sched.OutcomePass {
 		f.StartFailed = true
+	}
+	if l.Idem == "0.3.0" && l.GrantCPU > 0 && l.PeakCPU == 0 && l.CPUMean == 0 && l.Outcome != sched.OutcomePass &&
+		math.Abs(l.GrantCPU*100-math.Round(l.GrantCPU*100)) > 1e-6 {
+		f.StartFailed = true // that release's exact bug: Docker refused a --cpus finer than 0.01 core
 	}
 	switch {
 	case l.Outcome == sched.OutcomePass:
@@ -226,19 +333,22 @@ func recordedVerdict(outcome string) (sched.Verdict, bool) {
 	return "", false
 }
 
-// foldRun is a run's verdict from its jobs' lines, the last attempt of each job counting: any failure makes a failed
+// fold is a run's verdict from its jobs' lines, the last attempt of each job counting: any failure makes a failed
 // run; else a memory kill makes a resource run; else a job not tested or not started makes it not tested; else it
 // passed. A run with a job that has no line, or no job at all, is not tested: it is never a pass (design §4.8.5).
-func foldRun(run metrics.Line, jobs []metrics.Line) sched.Verdict {
+func (r replayLog) fold(run metrics.Line) sched.Verdict {
 	last := map[string]metrics.Line{}
-	for _, j := range jobs {
+	for _, j := range r.lines {
+		if j.Kind != metrics.KindJob || j.Repo != run.Repo || j.Run != run.Run {
+			continue
+		}
 		if prev, ok := last[j.Job]; !ok || j.Attempt >= prev.Attempt {
 			last[j.Job] = j
 		}
 	}
 	seen := map[sched.Verdict]bool{}
 	for _, j := range last {
-		seen[sched.Judge(replayFacts(j))] = true
+		seen[sched.Judge(r.facts(j))] = true
 	}
 	switch {
 	case seen[sched.VerdictFailure]:
@@ -251,26 +361,27 @@ func foldRun(run metrics.Line, jobs []metrics.Line) sched.Verdict {
 	return sched.VerdictPass
 }
 
-func jobLinesOf(lines []metrics.Line, run metrics.Line) []metrics.Line {
-	var out []metrics.Line
-	for _, l := range lines {
-		if l.Kind == metrics.KindJob && l.Repo == run.Repo && l.Run == run.Run {
-			out = append(out, l)
-		}
-	}
-	return out
-}
-
-// atLeast04 reports whether a line was written by idem 0.4 or later. A development build ("0.0.0-dev") reads as
-// older.
-func atLeast04(idem string) bool {
-	parts := strings.SplitN(strings.TrimPrefix(idem, "v"), ".", 3)
+// atLeast reports whether idem version v is major.minor or later. A development build ("0.0.0-dev") is older than
+// any release.
+func atLeast(v string, major, minor int) bool {
+	parts := strings.SplitN(strings.TrimPrefix(v, "v"), ".", 3)
 	if len(parts) < 2 {
 		return false
 	}
-	major, err1 := strconv.Atoi(parts[0])
-	minor, err2 := strconv.Atoi(parts[1])
-	return err1 == nil && err2 == nil && (major > 0 || minor >= 4)
+	ma, err1 := strconv.Atoi(parts[0])
+	mi, err2 := strconv.Atoi(parts[1])
+	return err1 == nil && err2 == nil && (ma > major || ma == major && mi >= minor)
+}
+
+// replayKey names a fixture line in replayExpect: run/job for a job line (run/job#n for attempt n), run/ for a run.
+func replayKey(l metrics.Line) string {
+	if l.Kind == metrics.KindRun {
+		return l.Run + "/"
+	}
+	if l.Attempt > 0 {
+		return fmt.Sprintf("%s/%s#%d", l.Run, l.Job, l.Attempt)
+	}
+	return l.Run + "/" + l.Job
 }
 
 // readReplay reads a metrics file. strict (the fixture) fails on a bad line or an unknown key, so a misspelled key in
@@ -285,7 +396,7 @@ func readReplay(t *testing.T, path string, strict bool) []metrics.Line {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	var out []metrics.Line
-	for n := 0; sc.Scan(); n++ {
+	for n := 1; sc.Scan(); n++ {
 		raw := bytes.TrimSpace(sc.Bytes())
 		if len(raw) == 0 {
 			continue
@@ -309,14 +420,24 @@ func readReplay(t *testing.T, path string, strict bool) []metrics.Line {
 	return out
 }
 
+// checkExpectCoversFixture fails unless every fixture line has its own key in replayExpect and every key names a
+// line.
 func checkExpectCoversFixture(t *testing.T, lines []metrics.Line) {
 	t.Helper()
-	if len(replayExpect) != len(lines) {
-		t.Fatalf("the expect table has %d entries for %d lines", len(replayExpect), len(lines))
+	seen := map[string]bool{}
+	for _, l := range lines {
+		k := replayKey(l)
+		if seen[k] {
+			t.Fatalf("two fixture lines have the key %s", k)
+		}
+		seen[k] = true
+		if _, ok := replayExpect[k]; !ok {
+			t.Fatalf("%s has no expectation", k)
+		}
 	}
-	for i := range lines {
-		if _, ok := replayExpect[i]; !ok {
-			t.Fatalf("line %d has no expectation", i)
+	for k := range replayExpect {
+		if !seen[k] {
+			t.Fatalf("%s names no fixture line", k)
 		}
 	}
 }
