@@ -183,7 +183,12 @@ func TestLockOptions(t *testing.T) {
 		{"plain", false, "", false, 0, ""},
 		{"heavy default timeout", true, "", true, 5 * time.Minute, ""},
 		{"heavy with timeout", true, "90s", true, 90 * time.Second, ""},
-		{"heavy with day timeout", true, "1d", true, 24 * time.Hour, ""},
+		// A heavy holder older than 6 h reads as stale (lock.PIDReuse): its lock and lease would be dropped while the
+		// command still ran.
+		{"heavy with day timeout", true, "1d", false, 0, "--timeout 1d: with --heavy it must be under 6h"},
+		{"heavy with 8h timeout", true, "8h", false, 0, "--timeout 8h: with --heavy it must be under 6h"},
+		{"heavy with 6h timeout", true, "6h", false, 0, "--timeout 6h: with --heavy it must be under 6h"},
+		{"heavy with 5h59m timeout", true, "5h59m", true, 5*time.Hour + 59*time.Minute, ""},
 		{"timeout needs heavy", false, "1m", false, 0, "--timeout is only for --heavy"},
 		{"bad timeout", true, "soon", false, 0, "--timeout"},
 	} {

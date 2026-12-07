@@ -105,6 +105,11 @@ func newLockOptions(heavy bool, timeout string) (lockOptions, error) {
 		if err != nil {
 			return lockOptions{}, fmt.Errorf("--timeout %q is not a duration like 5m or 90s", timeout)
 		}
+		// A holder older than lock.PIDReuse reads as stale (its pid was probably reused): its lock and lease would be
+		// dropped while the command still ran.
+		if d >= lock.PIDReuse {
+			return lockOptions{}, fmt.Errorf("--timeout %s: with --heavy it must be under %dh", timeout, int(lock.PIDReuse.Hours()))
+		}
 		o.Timeout = d
 	}
 	return o, nil
@@ -250,7 +255,7 @@ func newLock() *cobra.Command {
 	}
 	c.Flags().Float64Var(&cpu, "cpu", 0, "ignored since 0.4 (accepted so existing scripts keep working)")
 	c.Flags().BoolVar(&heavy, "heavy", false, "take the heavy lane; the command then has a timeout (--timeout)")
-	c.Flags().StringVar(&timeout, "timeout", "", "with --heavy, stop the command after this long (default 5m)")
+	c.Flags().StringVar(&timeout, "timeout", "", "with --heavy, stop the command after this long (default 5m, under 6h)")
 	c.Flags().StringVar(&mem, "mem", "", "memory the command is expected to use, like 4g (default: learned, else 1g)")
 	return c
 }
