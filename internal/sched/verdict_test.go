@@ -36,7 +36,9 @@ func TestJudgeTable(t *testing.T) {
 		{"hung, network on, no stop recorded", with(started(1), func(f *JobFacts) { f.Hung, f.Net, f.Exit = true, true, nil }), VerdictNotTested},
 		{"hung, network on, even with an exit", with(started(1), func(f *JobFacts) { f.Hung, f.Net = true, true }), VerdictNotTested},
 		{"idem failed after a passing step", with(started(0), func(f *JobFacts) { f.IdemError = true }), VerdictNotTested},
-		{"idem failed after a failing step", with(started(1), func(f *JobFacts) { f.IdemError = true }), VerdictNotTested},
+		{"idem failed after a passing step, scheduler off", with(started(0), func(f *JobFacts) { f.Mode, f.IdemError = "off", true }), VerdictNotTested},
+		{"idem failed after a failing step: the step's failure stands", with(started(1), func(f *JobFacts) { f.IdemError = true }), VerdictFailure},
+		{"idem failed with no exit", with(started(1), func(f *JobFacts) { f.Exit, f.IdemError = nil, true }), VerdictNotTested},
 		{"its own exit 1", started(1), VerdictFailure},
 		{"its own exit 0", started(0), VerdictPass},
 		{"started, no exit, nothing else known", JobFacts{Mode: "observe", Started: true}, VerdictNotTested},
@@ -76,7 +78,7 @@ func randomFacts(r *rand.Rand) JobFacts {
 func clockStop(s string) bool { return s == "timeout" || s == "run-deadline" }
 
 // P1: a failure is the code's own answer: its own non-zero exit with nothing else in the way, a hang with no network,
-// or a clock stop with the scheduler off.
+// or a clock stop with the scheduler off. An idem error after the step failed does not take the failure away.
 func TestJudgeP1(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	var seen [3]int
@@ -85,8 +87,8 @@ func TestJudgeP1(t *testing.T) {
 		if Judge(f) != VerdictFailure {
 			continue
 		}
-		own := f.Exit != nil && *f.Exit != 0 && f.Started && !f.StartFailed && f.Stop == "" && !f.IdemError
-		hung := f.Hung && !f.Net && f.Started
+		own := f.Exit != nil && *f.Exit != 0 && f.Started && !f.StartFailed && f.Stop == "" && !f.Cancelled && !f.OOM
+		hung := f.Hung && !f.Net && f.Started && !f.Cancelled && !f.OOM
 		off := f.Mode == "off" && clockStop(f.Stop)
 		if !own && !hung && !off {
 			t.Fatalf("failure without cause: %+v (exit %v)", f, deref(f.Exit))
@@ -102,7 +104,8 @@ func TestJudgeP1(t *testing.T) {
 	}
 }
 
-// P2: a pass is a started job whose step exited 0 by itself, with no stop and no hang.
+// P2: a pass is a started job whose step exited 0 by itself, with no stop, no hang, no memory kill, no idem error,
+// and nothing that kept it from starting or cut it short.
 func TestJudgeP2(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	passes := 0
@@ -112,7 +115,7 @@ func TestJudgeP2(t *testing.T) {
 			continue
 		}
 		passes++
-		if !f.Started || f.Exit == nil || *f.Exit != 0 || f.Stop != "" || f.Hung {
+		if !f.Started || f.Exit == nil || *f.Exit != 0 || f.Stop != "" || f.Hung || f.StartFailed || f.Cancelled || f.OOM || f.IdemError {
 			t.Fatalf("pass without cause: %+v (exit %v)", f, deref(f.Exit))
 		}
 	}

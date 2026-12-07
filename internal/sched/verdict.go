@@ -45,8 +45,9 @@ const (
 //   - Any other stop is not tested: a clock (design §4.8.5), no progress with the network on (design §4.8.6), or a stop
 //     this idem does not know.
 //   - A hang with the network off is a failure; with the network on it is not tested (design §4.8.6).
-//   - idem or Docker failing is not tested.
-//   - Then the step's own exit decides: non-zero is a failure, 0 a pass. With no exit, nothing was tested.
+//   - A step's own non-zero exit is a failure, even if idem then fails (copying artifacts, say). idem or Docker
+//     failing is not tested; it only keeps a pass from being one.
+//   - Then a step's own exit 0 is a pass. With no exit, nothing was tested.
 func Judge(f JobFacts) Verdict {
 	switch {
 	case !f.Started || f.StartFailed:
@@ -65,10 +66,10 @@ func Judge(f JobFacts) Verdict {
 		return VerdictFailure
 	case f.Hung:
 		return VerdictNotTested
-	case f.IdemError:
-		return VerdictNotTested
 	case f.Exit != nil && *f.Exit != 0:
 		return VerdictFailure
+	case f.IdemError:
+		return VerdictNotTested
 	case f.Exit != nil:
 		return VerdictPass
 	}

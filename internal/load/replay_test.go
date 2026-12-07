@@ -164,14 +164,14 @@ func TestReplayRealLog(t *testing.T) {
 func verdictProperties(f sched.JobFacts, v sched.Verdict) error {
 	switch v {
 	case sched.VerdictFailure:
-		own := f.Exit != nil && *f.Exit != 0 && f.Started && !f.StartFailed && f.Stop == "" && !f.IdemError
-		hung := f.Hung && !f.Net && f.Started
+		own := f.Exit != nil && *f.Exit != 0 && f.Started && !f.StartFailed && f.Stop == "" && !f.Cancelled && !f.OOM
+		hung := f.Hung && !f.Net && f.Started && !f.Cancelled && !f.OOM
 		off := f.Mode == "off" && (f.Stop == "timeout" || f.Stop == "run-deadline")
 		if !own && !hung && !off {
 			return fmt.Errorf("P1: a failure without cause: %+v", f)
 		}
 	case sched.VerdictPass:
-		if !f.Started || f.Exit == nil || *f.Exit != 0 || f.Stop != "" || f.Hung {
+		if !f.Started || f.Exit == nil || *f.Exit != 0 || f.Stop != "" || f.Hung || f.StartFailed || f.Cancelled || f.OOM || f.IdemError {
 			return fmt.Errorf("P2: a pass without cause: %+v", f)
 		}
 	}
