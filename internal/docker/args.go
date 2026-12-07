@@ -117,8 +117,8 @@ func RunArgs(s RunSpec) []string {
 }
 
 // FormatCPUs is the --cpus value for a positive CPU limit: rounded down to 0.01 core, and never below 0.01.
-// Docker refuses a value with more than nine decimals ("value is too precise"), and a grant equal to a learned
-// ask is a raw float such as 1.5087000000000002 (design §4.8.4). Docker's CPU quota is no finer than 0.01 core
+// Docker refuses a value with more than nine decimals ("value is too precise"), and a quota worked out from the
+// VM's CPUs is a raw float such as 10.200000000000001 (design §4.8.4). Docker's CPU quota is no finer than 0.01 core
 // anyway. Rounding down never raises a limit, so one capped at the VM's CPUs stays within them.
 func FormatCPUs(cpus float64) string {
 	// Clamped first, so the int64 conversion below is always defined (+Inf, NaN, sizes no machine has).

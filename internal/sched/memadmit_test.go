@@ -122,9 +122,6 @@ func TestMemoryAdmission(t *testing.T) {
 			if d.OtherBelowMem != tc.wantOther {
 				t.Errorf("OtherBelowMem = %v, want %v", d.OtherBelowMem, tc.wantOther)
 			}
-			if d.Grant != (Pool{}) || d.Floor != 0 || d.Fit != 0 || d.OtherBelowFloor {
-				t.Errorf("memory admission set a CPU grant or floor: %+v", d)
-			}
 		})
 	}
 }

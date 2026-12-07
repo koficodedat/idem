@@ -904,7 +904,7 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 	for k, v := range jobEnv(n.o.Config, n.o.Env, job, s, n.o.Tree) {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	// No IDEM_CPUS: a native step has no grant and no CPU quota (design §4.8.7).
+	// No IDEM_CPUS: a native step has no CPU quota (design §4.8.7).
 	err := cmd.Run()
 	if cmd.Process != nil {
 		reapGroup(cmd.Process.Pid)

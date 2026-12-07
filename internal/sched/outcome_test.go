@@ -19,10 +19,6 @@ func TestClassify(t *testing.T) {
 		{"refused for room", Facts{Busy: true, HostBusy: true}, OutcomeBusy},
 		{"not tested, after a memory kill on a busy host", Facts{NotTested: true, ResourceExhausted: true, HostBusy: true}, OutcomeNotTested},
 		{"oom then deadline", Facts{ResourceExhausted: true, DeadlineHit: true}, OutcomeResource},
-		{"failure with a reduced grant", Facts{Reduced: true}, OutcomeLoadAffected},
-		{"deadline with a reduced grant is still the deadline", Facts{Reduced: true, DeadlineHit: true}, OutcomeCancelledDead},
-		{"oom with a reduced grant is still resource", Facts{Reduced: true, ResourceExhausted: true}, OutcomeResource},
-		{"a reduced grant that passed", Facts{OK: true, Reduced: true}, OutcomePass},
 	} {
 		if got := Classify(c.f); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)

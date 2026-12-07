@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -47,7 +46,7 @@ func fastStore(dir string) Store {
 func atMost(n int) func(Sample, []Lease) Decision {
 	return func(_ Sample, l []Lease) Decision {
 		if len(l) >= n {
-			return Decision{Kind: KindCPU, Why: fmt.Sprintf("%d leases held", len(l))}
+			return Decision{Kind: KindMem, Why: fmt.Sprintf("%d leases held", len(l))}
 		}
 		return Decision{OK: true}
 	}
@@ -124,12 +123,12 @@ func TestAdmitOneAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{CPU: 2, Mem: 3}, atMost(1), nil)
+	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{Mem: 3}, atMost(1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ls := s.Leases()
-	if len(ls) != 1 || ls[0].Weight != (Pool{CPU: 2, Mem: 3}) || ls[0].Repo != "a" || ls[0].ID == "" {
+	if len(ls) != 1 || ls[0].Weight != (Pool{CPU: 1, Mem: 3}) || ls[0].Repo != "a" || ls[0].ID == "" {
 		t.Fatalf("leases = %+v", ls)
 	}
 	h.SetMeasured(Pool{CPU: 1.5, Mem: 2})
@@ -568,36 +567,24 @@ func TestLeaseCheckFinishedAfterTheDeadlineDoesNotAdmit(t *testing.T) {
 	}
 }
 
-func TestLeaseRecordsAskAndGrant(t *testing.T) {
+// An admitted lease is a 0.4 lease: it writes a lane and a weight, and no ask or grant. A 0.4 reader counts it at its
+// weight, as it counts a 0.3 lease at its grant.
+func TestAdmittedLeaseWritesNoAskOrGrant(t *testing.T) {
 	s := fastStore(t.TempDir())
-	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
-	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Grant: Pool{CPU: 4.2, Mem: 4}} }
-	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil)
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Light, 5)
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{Mem: 5}, atMost(1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer h.Release()
-	ls := s.Leases()
-	if len(ls) != 1 || ls[0].Ask.CPU != 9 || ls[0].Grant.CPU != 4.2 || ls[0].Grant.Mem != 4 {
-		t.Fatalf("%+v", ls)
+	es, _ := os.ReadDir(s.leaseDir())
+	raw, _ := os.ReadFile(s.leaseDir() + "/" + es[0].Name())
+	var rec struct{ Lease Lease }
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Lease.Ask != (Pool{}) || rec.Lease.Grant != (Pool{}) || rec.Lease.Weight != (Pool{CPU: 1, Mem: 5}) || rec.Lease.Lane != Light {
+		t.Errorf("%s: %+v %v", raw, rec.Lease, err)
 	}
-}
-
-func TestAZeroGrantMeansTheWholeAsk(t *testing.T) {
-	s := fastStore(t.TempDir())
-	tk, _ := s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"})
-	h, err := s.Admit(ctxT(t, 5*time.Second), tk, Pool{CPU: 3, Mem: 5}, atMost(1), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Release()
-	if l := s.Leases()[0]; l.Ask != (Pool{3, 5}) || l.Grant != (Pool{3, 5}) {
-		t.Errorf("%+v", l)
-	}
-	r, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Pool{CPU: 2, Mem: 1})
-	defer r.Release()
-	if l := r.Lease(); l.Ask != (Pool{2, 1}) || l.Grant != (Pool{2, 1}) {
-		t.Errorf("Register: %+v", l)
+	if l := s.Leases()[0]; l.Ask != (Pool{CPU: 1, Mem: 5}) || l.Grant != l.Ask {
+		t.Errorf("read: %+v", l)
 	}
 }
 
@@ -625,9 +612,9 @@ func TestOldLeaseFileReadsWeightAsAskAndGrant(t *testing.T) {
 
 func TestNewLeaseKeepsWeightForOlderReaders(t *testing.T) {
 	s := fastStore(t.TempDir())
-	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9, Mem: 4})
-	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Grant: Pool{CPU: 4.2, Mem: 4}} }
-	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil)
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Heavy, 4)
+	decide := func(Sample, []Lease) Decision { return Decision{OK: true, Quota: 10.2, LegacyCPU: 10.2} }
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{Mem: 4}, decide, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +622,7 @@ func TestNewLeaseKeepsWeightForOlderReaders(t *testing.T) {
 	es, _ := os.ReadDir(s.leaseDir())
 	raw, _ := os.ReadFile(s.leaseDir() + "/" + es[0].Name())
 	var old struct{ Lease struct{ Weight Pool } }
-	if err := json.Unmarshal(raw, &old); err != nil || old.Lease.Weight != (Pool{CPU: 4.2, Mem: 4}) {
+	if err := json.Unmarshal(raw, &old); err != nil || old.Lease.Weight != (Pool{CPU: 10.2, Mem: 4}) {
 		t.Errorf("%s: %+v %v", raw, old, err)
 	}
 }
@@ -646,21 +633,21 @@ func TestQueuedNoteRepeatsOnlyWhenKindOrHoldersChange(t *testing.T) {
 	defer hold.Release()
 	var mu sync.Mutex
 	polls := 0
-	kind := KindCPU
+	kind := KindOtherMem
 	decide := func(Sample, []Lease) Decision {
 		mu.Lock()
 		defer mu.Unlock()
 		polls++
-		return Decision{Kind: kind, Why: fmt.Sprintf("%d.0 cores free", polls)} // the numbers change on every poll
+		return Decision{Kind: kind, Why: fmt.Sprintf("%d.0 GiB free", polls)} // the numbers change on every poll
 	}
-	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 1})
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Light, 0)
 	var notes []string
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	defer func() { cancel(); <-done }() // the waiter writes its ticket until it returns: wait, before TempDir's cleanup
 	go func() {
 		defer close(done)
-		_, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 1}, decide, func(m string) { mu.Lock(); notes = append(notes, m); mu.Unlock() })
+		_, _ = s.AdmitAs(ctx, tk, InVM, Pool{}, decide, func(m string) { mu.Lock(); notes = append(notes, m); mu.Unlock() })
 	}()
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return polls >= 6 })
 	mu.Lock()
@@ -688,21 +675,21 @@ func waitFor(t *testing.T, ok func() bool) {
 	t.Fatal("timed out")
 }
 
-func TestWaitingCarriesAskFloorAndWhy(t *testing.T) {
+func TestWaitingCarriesAskAndWhy(t *testing.T) {
 	s := fastStore(t.TempDir())
 	hold, _ := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0"}, OnHost, Pool{CPU: 1})
 	defer hold.Release()
-	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, Pool{CPU: 9, Mem: 4})
+	tk, _ := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, Light, 4)
 	decide := func(Sample, []Lease) Decision {
-		return Decision{Kind: KindCPU, Why: "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)", Floor: 2.25}
+		return Decision{Kind: KindMem, Why: "host mem: 30.0 GiB in use + 4.0 GiB wanted is over the 85% ceiling (27.2 GiB)"}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	defer func() { cancel(); <-done }() // the waiter writes its ticket until it returns: wait, before TempDir's cleanup
-	go func() { defer close(done); _, _ = s.AdmitAs(ctx, tk, InVM, Pool{CPU: 9, Mem: 4}, decide, nil) }()
+	go func() { defer close(done); _, _ = s.AdmitAs(ctx, tk, InVM, Pool{Mem: 4}, decide, nil) }()
 	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Why != "" })
 	w := s.Waiting()[0]
-	if w.AskCPU != 9 || w.Floor != 2.25 || w.Job != "unit" || w.Why != "host cpu: 1.4 cores free, needs at least 2.3 (asks 9.0)" {
+	if w.AskMem != 4 || w.Job != "unit" || w.Why != "host mem: 30.0 GiB in use + 4.0 GiB wanted is over the 85% ceiling (27.2 GiB)" {
 		t.Errorf("%+v", w)
 	}
 }
@@ -739,34 +726,51 @@ func TestOlderTicketFileReadsWithZeroValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := s.Waiting()
-	if len(w) != 1 || w[0].Repo != "gamma" || w[0].Why != "" || w[0].AskCPU != 0 || w[0].Floor != 0 || w[0].Job != "" {
+	if len(w) != 1 || w[0].Repo != "gamma" || w[0].Why != "" || w[0].AskMem != 0 || w[0].Lane != Light || w[0].Job != "" {
 		t.Errorf("%+v", w)
 	}
 }
 
-// Design §4.8.3: a young lease counts at its grant while the sample may not show its load. A measurement written
+// A ticket written by 0.3 holds a CPU ask and a floor beside the memory ask. It still reads; the memory ask and the
+// reason come through and the CPU figures are not carried on.
+func TestTicketFrom03StillReads(t *testing.T) {
+	s := fastStore(t.TempDir())
+	if err := os.MkdirAll(s.ticketDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"Holder":{"PID":%d,"RunID":"r9","Repo":"gamma","Job":"e2e","Sha":"abc","Since":"%s"},"Ask":{"CPU":9,"Mem":4},"Floor":2.25,"Why":"host cpu: 1.4 cores free"}`,
+		os.Getpid(), time.Now().UTC().Format(time.RFC3339))
+	if err := os.WriteFile(s.ticketDir()+"/0000000001-aaaa", []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := s.Waiting()
+	if len(w) != 1 || w[0].Job != "e2e" || w[0].AskMem != 4 || w[0].Why != "host cpu: 1.4 cores free" || w[0].Lane != Light {
+		t.Errorf("%+v", w)
+	}
+}
+
+// Design §4.8.3: a young lease counts at its memory ask while the sample may not show its load. A measurement written
 // while the machine is read must not stand for load the sample shows: decide sees each lease as measured before the
-// sample began. Here lease a starts using its 7 cores just after the sample read the machine; counted as measured,
-// a 9-core ask would get 9 cores while a uses 7, over the 10.2-core ceiling.
+// sample began. Here lease a starts using its 20 GiB just after the sample read the machine; counted as measured, a
+// 10 GiB ask would be admitted while a holds 20 GiB, over the Docker VM's 85% ceiling.
 func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
 	s := fastStore(t.TempDir())
-	a, err := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0", Repo: "gamma"}, InVM, Pool{CPU: 7, Mem: 1 << 30})
+	a, err := s.Register(lock.Holder{PID: os.Getpid(), RunID: "r0", Repo: "gamma"}, InVM, Pool{CPU: 7, Mem: 20 * gib})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Release()
-	sm := Sample{HostCap: Pool{CPU: 12, Mem: 64 << 30}, VMCap: Pool{CPU: 12, Mem: 32 << 30}, Host: Pool{CPU: 1, Mem: 8 << 30}, VM: Pool{Mem: 1 << 30}}
+	sm := Sample{HostCap: Pool{CPU: 12, Mem: 64 * gib}, VMCap: Pool{CPU: 12, Mem: 32 * gib}, Host: Pool{CPU: 1, Mem: 40 * gib}, VM: Pool{Mem: 12 * gib}}
 	s.Sample = func(context.Context) (Sample, error) {
-		a.SetMeasured(Pool{CPU: 7, Mem: 1 << 30})
+		a.SetMeasured(Pool{CPU: 7, Mem: 20 * gib})
 		return sm, nil
 	}
-	ask := Pool{CPU: 9, Mem: 1 << 30}
-	tk, err := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta"}, InVM, ask)
+	tk, err := s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta"}, InVM, Light, 10*gib)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var saw []Lease
-	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, ask, func(_ Sample, l []Lease) Decision { saw = l; return Decision{OK: true} }, nil)
+	h, err := s.AdmitAs(ctxT(t, 5*time.Second), tk, InVM, Pool{Mem: 10 * gib}, func(_ Sample, l []Lease) Decision { saw = l; return Decision{OK: true} }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,69 +778,16 @@ func TestMeasurementDuringTheSampleDoesNotHideAYoungLease(t *testing.T) {
 	if len(saw) != 1 || saw[0].Measured != (Pool{}) {
 		t.Fatalf("decide saw %+v, want lease a as measured before the sample", saw)
 	}
-	if d := GrantAdmission(sm, saw, ask, InVM, 85, time.Now()); d.OK {
-		t.Errorf("admitted with %v cores while a young lease's 7 are not in the sample", d.Grant.CPU)
+	if d := Admission(sm, saw, 10*gib, Light, InVM, 85, 1, time.Now()); d.OK {
+		t.Errorf("admitted while a young lease's 20 GiB are not in the sample")
 	}
 }
 
-// A new floor is written to the ticket even when the reason reads the same: the Docker VM grew, say, and the floor
-// it capped rose with it while a memory refusal kept its text.
-func TestFloorChangeIsWrittenWithTheSameReason(t *testing.T) {
-	s := fastStore(t.TempDir())
-	ask := Pool{CPU: 9, Mem: 4}
-	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1", Repo: "delta", Job: "unit"}, InVM, ask)
-	var mu sync.Mutex
-	floor := 1.7
-	decide := func(Sample, []Lease) Decision {
-		mu.Lock()
-		defer mu.Unlock()
-		return Decision{Kind: KindMem, Why: "host mem: 30.0 GiB in use + 4.0 GiB wanted is over the 85% ceiling (27.2 GiB)", Floor: floor}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	defer func() { cancel(); <-done }() // the waiter writes its ticket until it returns: wait, before TempDir's cleanup
-	go func() { defer close(done); _, _ = s.AdmitAs(ctx, tk, InVM, ask, decide, nil) }()
-	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Floor == 1.7 })
-	mu.Lock()
-	floor = 2.25
-	mu.Unlock()
-	waitFor(t, func() bool { w := s.Waiting(); return len(w) == 1 && w[0].Floor == 2.25 })
-}
-
-// CapFloor caps a container ticket's floor when it is taken and while it waits behind another, with no decision of
-// its own: a cap that changes (the first reading arrives) is written then. A native ticket keeps its whole ask.
-func TestCapFloorCapsAContainerTicket(t *testing.T) {
-	s := fastStore(t.TempDir())
-	var mu sync.Mutex
-	limit := 2.0
-	s.CapFloor = func(p Place, f float64) float64 { mu.Lock(); defer mu.Unlock(); return math.Min(f, limit) }
-	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "ahead"}, OnHost, Pool{CPU: 9})
-	ask := Pool{CPU: 9, Mem: 4}
-	tk, _ := s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, ask)
-	if w := s.Waiting(); len(w) != 2 || w[0].Floor != 9 || w[1].Floor != 2 {
-		t.Fatalf("on taking: %+v", w)
-	}
-	mu.Lock()
-	limit = 1.7
-	mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	defer func() { cancel(); <-done }()
-	go func() {
-		defer close(done)
-		_, _ = s.AdmitAs(ctx, tk, InVM, ask, func(Sample, []Lease) Decision { return Decision{OK: true} }, nil)
-	}()
-	waitFor(t, func() bool {
-		w := s.Waiting()
-		return len(w) == 2 && strings.HasPrefix(w[1].Why, QueuedPrefix) && w[1].Floor == 1.7
-	})
-}
-
-// A waiter says where it runs, so a view can cap a container job's floor by the pools it loads.
+// A waiter says where it runs, so a view can tell a container job from a native one.
 func TestWaitingCarriesThePlace(t *testing.T) {
 	s := fastStore(t.TempDir())
-	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Pool{CPU: 9})
-	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Pool{CPU: 9})
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Light, gib)
+	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Light, gib)
 	w := s.Waiting()
 	if len(w) != 2 || w[0].Place != InVM || w[1].Place != OnHost {
 		t.Errorf("%+v", w)
@@ -848,7 +799,7 @@ func TestWaitingCarriesTheLane(t *testing.T) {
 	s := fastStore(t.TempDir())
 	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r1"}, InVM, Heavy, 6*gib)
 	_, _ = s.TicketFor(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r2"}, OnHost, Light, gib)
-	_, _ = s.TicketForAsk(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r3"}, InVM, Pool{CPU: 9, Mem: 2 * gib})
+	_, _ = s.Ticket(context.Background(), lock.Holder{PID: os.Getpid(), RunID: "r3"})
 	w := s.Waiting()
 	if len(w) != 3 || w[0].Lane != Heavy || w[0].AskMem != 6*gib || w[1].Lane != Light || w[1].AskMem != gib || w[2].Lane != Light {
 		t.Errorf("%+v", w)

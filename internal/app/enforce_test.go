@@ -59,7 +59,7 @@ func TestEnforceRefusesABusyMachineWithExit3AndNoRecord(t *testing.T) {
 
 	// Another idem job (this test process stays alive) holds far more than the machine has.
 	st := sched.Store{Dir: filepath.Join(e.stateDir(), "sched")}
-	h, err := st.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, sched.Pool{CPU: 100000, Mem: 1 << 50})
+	h, err := st.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, sched.Light, 1<<50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -162,7 +162,7 @@ func TestEnforceRefusesWhenTheMachineStaysBusy(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 300*time.Millisecond)
 	// Another process's job holds the only slot for the whole test.
-	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, oneJob)
+	h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestEnforceRefusesWhenTheMachineStaysBusy(t *testing.T) {
 func TestWaitingForRoomIsNotPartOfTheRunLimit(t *testing.T) {
 	take := func(context.Context) (sched.Sample, error) { return roomFor(1), nil }
 	mon, _ := enforceMon(t, take, 20*time.Second)
-	h, _ := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
+	h, _ := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
 	released := make(chan struct{})
 	t.Cleanup(func() { <-released })                                                       // the lease's heartbeat writes until Release returns: wait, before TempDir's cleanup
 	go func() { defer close(released); time.Sleep(700 * time.Millisecond); h.Release() }() // room appears after the whole run limit
@@ -475,7 +475,7 @@ func TestALaterJobsQueueIsNotOnTheRunClock(t *testing.T) {
 	ex := &funcExec{steps: map[string]func() int{
 		"a": func() int {
 			// Another repo's job takes the whole machine while a runs, and keeps it past the run limit.
-			h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
+			h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
 			if err != nil {
 				t.Error(err)
 				return 1
@@ -838,7 +838,7 @@ func TestBusyAfterAFailureIsAnOrdinaryFailure(t *testing.T) {
 	o.Monitor = mon
 	ex := &roleExec{start: func() {
 		// Another repo takes the room the first job leaves, and keeps it.
-		h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, oneJob)
+		h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, oneJob.Mem, 0)
 		if err != nil {
 			t.Error(err)
 		} else {
@@ -1149,7 +1149,7 @@ func TestFailedPollAttemptIsNotAFailedJob(t *testing.T) {
 	if n := s.failures(); n != 0 {
 		t.Errorf("failures() = %d after failed script attempts, want 0", n)
 	}
-	h, err := mon.Store.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Pool{CPU: 2, Mem: 2 << 30})
+	h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma"}, sched.OnHost, sched.Light, 2<<30, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

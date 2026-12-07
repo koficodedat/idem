@@ -26,7 +26,7 @@ func TestBusyErrorNamesHoldersAndAnEstimate(t *testing.T) {
 		_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", Outcome: "pass", DurMs: d, At: hour}, time.Now())
 	}
 	_ = metrics.Append(m.MetricsDir, metrics.Line{Kind: metrics.KindJob, Repo: "gamma", Job: "e2e", Outcome: "gate", DurMs: 1000, At: hour}, time.Now()) // failures say nothing about duration
-	h, err := m.Store.Register(lock.Holder{PID: 1, RunID: "x", Repo: "gamma", Sha: "3f1c2abdeadbeef", Job: "e2e"}, sched.InVM, sched.Pool{CPU: 4})
+	h, err := m.Store.RegisterLane(lock.Holder{PID: 1, RunID: "x", Repo: "gamma", Sha: "3f1c2abdeadbeef", Job: "e2e"}, sched.InVM, sched.Light, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

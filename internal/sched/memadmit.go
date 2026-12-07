@@ -13,27 +13,18 @@ const (
 	KindNoReading = "no-reading"
 	KindPressure  = "pressure"
 	KindSwap      = "swap"
-	// KindCPU is a CPU refusal by GrantAdmission.
-	//
-	// Deprecated: removed in Task 6.
-	KindCPU = "cpu"
-	KindMem = "mem"
-	// KindOtherCPU is a CPU refusal by GrantAdmission that other load alone causes.
-	//
-	// Deprecated: removed in Task 6.
-	KindOtherCPU = "other-cpu"
-	KindOtherMem = "other-mem"
+	KindMem       = "mem"
+	KindOtherMem  = "other-mem"
 	// KindQueued is a job that is not first in its lane. The store gives it; Admission never does.
 	KindQueued = "queued"
-	// KindOversized is a memory ask over the ceiling while a lease is held (for GrantAdmission, a native run's CPU
-	// ask too).
+	// KindOversized is a memory ask over the ceiling while a lease is held.
 	KindOversized = "oversized"
 	// KindDrain is a lane's head held back while the other lane's head waits as oversized: that job runs only alone,
 	// so nothing new starts until it has. The store gives it; Admission never does.
 	KindDrain = "oversized-drain"
 )
 
-// tolerance absorbs float noise in comparisons: 10.2 − 7.95 is 2.2499999999999991, and that fits a 2.25 floor.
+// tolerance absorbs float noise in comparisons of cores: 10.2 − 7.95 is 2.2499999999999991, not 2.25.
 const tolerance = 1e-9
 
 // Decision is the answer to "may this job start now".
@@ -53,28 +44,15 @@ type Decision struct {
 	// reading). Its lease writes it as its weight, so an idem 0.3 counts a heavy job at the cap during its ramp, a
 	// native one too.
 	LegacyCPU float64
-
-	// Grant is set by GrantAdmission when OK: the memory ask, and the CPU ask or less.
-	//
-	// Deprecated: removed in Task 6.
-	Grant Pool
-	// Floor and Fit are GrantAdmission's least CPU and the CPU headroom.
-	//
-	// Deprecated: removed in Task 6.
-	Floor, Fit float64
-	// OtherBelowFloor is GrantAdmission's OtherBelowMem, for CPU too.
-	//
-	// Deprecated: removed in Task 6.
-	OtherBelowFloor bool
 }
 
 func (d Decision) wait(kind, why string) Decision {
-	d.OK, d.Grant, d.Kind, d.Why = false, Pool{}, kind, why
+	d.OK, d.Kind, d.Why = false, kind, why
 	return d
 }
 
-func (d Decision) admit(grant Pool, why string) Decision {
-	d.OK, d.Grant, d.Kind, d.Why = true, grant, "", why
+func (d Decision) admit(why string) Decision {
+	d.OK, d.Kind, d.Why = true, "", why
 	return d
 }
 
@@ -181,5 +159,5 @@ func (d Decision) admitted(lane Lane, place Place, s Sample, ceiling float64, wh
 			d.Quota = HeavyQuota(s.VMCap.CPU, ceiling)
 		}
 	}
-	return d.admit(Pool{}, why)
+	return d.admit(why)
 }

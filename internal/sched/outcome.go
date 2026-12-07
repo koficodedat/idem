@@ -4,7 +4,7 @@ package sched
 const (
 	OutcomePass          = "pass"
 	OutcomeGate          = "gate"               // the code or test failed on a machine with room to spare
-	OutcomeLoadAffected  = "load-affected"      // failed or timed out while the host was over its ceiling, or with a reduced grant
+	OutcomeLoadAffected  = "load-affected"      // failed or timed out while the host was over its ceiling (0.3 lines also have it for a reduced grant)
 	OutcomeResource      = "resource"           // out of memory or disk: the job did not get what it needed
 	OutcomeCancelledDead = "cancelled-deadline" // limits.run ended the run before all jobs finished
 	OutcomeBusy          = "machine-busy"       // enforce: no room within limits.queue; never a gate failure or a pass
@@ -25,14 +25,11 @@ type Facts struct {
 	ResourceExhausted bool
 	// HostBusy is the host over the ceiling in CPU or memory when the failure happened (or through the run).
 	HostBusy bool
-	// Reduced is a job that ran with less CPU than it asked for (a reduced grant, design §4.8.3), or a run with such
-	// a job that failed.
-	Reduced bool
 }
 
 // Classify says how a run ended. Pure. Order matters: an OOM is the job's own resource need whatever else was
 // going on; the run deadline is reported as such even on a busy machine; only then does load colour a failure: a
-// host over the ceiling, or a job that ran with a reduced grant (design §4.8.6).
+// host over the ceiling (design §4.8.6).
 func Classify(f Facts) string {
 	switch {
 	case f.OK:
@@ -45,7 +42,7 @@ func Classify(f Facts) string {
 		return OutcomeResource
 	case f.DeadlineHit:
 		return OutcomeCancelledDead
-	case f.HostBusy, f.Reduced:
+	case f.HostBusy:
 		return OutcomeLoadAffected
 	default:
 		return OutcomeGate

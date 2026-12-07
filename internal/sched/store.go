@@ -29,13 +29,6 @@ type Store struct {
 	Alive lock.Alive
 	// Sample reads the machine. Nil means no reading, which Admission refuses on.
 	Sample func(context.Context) (Sample, error)
-	// Decorate, when set, rewrites a waiting reason before it is written to the ticket and passed to note, so
-	// `idem status` and the waiter say the same. It runs under the admit lock: it must be quick and must not take it.
-	Decorate func(why string) string
-	// CapFloor, when set, caps the floor a ticket is taken with, before admission has worked one out (a waiter
-	// behind another has no decision of its own): by the ceiling of the smaller pool a container job loads, as
-	// admission caps it, so `idem status` and `idem load` agree. Same rules as Decorate.
-	CapFloor func(place Place, floor float64) float64
 	// Reap, when set, removes what an orphan's run left running (its containers): a waiter calls it, without the
 	// admit lock, for each lease whose pid is gone while Alive still finds it alive, at most once a minute per lease,
 	// then tries again (design §4.8.3, "A holder that is gone"). It should give up on its own after a while.
@@ -106,16 +99,13 @@ type Ticket struct {
 	Seq  int
 	who  lock.Holder
 	path string
-	// place, lane, ask and floor are what the waiter wants; why and kind are the note last written to the file.
-	// legacy marks a ticket taken by TicketForAsk, whose lease is written as 0.3 wrote one. All are only used by the
-	// waiter's own process.
-	place  Place
-	lane   Lane
-	ask    Pool
-	floor  float64
-	why    string
-	kind   string
-	legacy bool
+	// place, lane and ask (its memory) are what the waiter wants; why and kind are the note last written to the file.
+	// All are only used by the waiter's own process.
+	place Place
+	lane  Lane
+	ask   Pool
+	why   string
+	kind  string
 	// tried is when the waiter last tried to clear each lease (cleanup), by lease ID.
 	tried map[string]time.Time
 }
@@ -123,42 +113,34 @@ type Ticket struct {
 // Cancel gives up the place. Admit does this itself when it fails.
 func (t *Ticket) Cancel() { _ = os.Remove(t.path) }
 
-// ticketFile is a ticket on disk. Place, Lane, Ask, Floor and Why let `idem status` and `idem load` say what a
-// waiter is waiting for; a ticket from an older idem lacks them and reads as zeros, and with no lane it is light.
-// Kind is the kind of the last note: the other lane reads it to see an oversized head (KindOversized). An older
-// idem ignores it, and a ticket without it is not oversized.
+// ticketFile is a ticket on disk. Place, Lane, Ask (its memory) and Why let `idem status` and `idem load` say what a
+// waiter is waiting for; a ticket from an older idem lacks them and reads as zeros, and with no lane it is light. A
+// 0.3 ticket also holds a CPU ask in Ask and a Floor: read as the ask's memory alone, and nothing. Kind is the kind
+// of the last note: the other lane reads it to see an oversized head (KindOversized). An older idem ignores it, and a
+// ticket without it is not oversized.
 type ticketFile struct {
 	Holder lock.Holder
-	Place  Place   `json:",omitempty"`
-	Lane   Lane    `json:",omitempty"`
-	Ask    Pool    `json:",omitempty"`
-	Floor  float64 `json:",omitempty"`
-	Why    string  `json:",omitempty"`
-	Kind   string  `json:",omitempty"`
+	Place  Place  `json:",omitempty"`
+	Lane   Lane   `json:",omitempty"`
+	Ask    Pool   `json:",omitempty"`
+	Why    string `json:",omitempty"`
+	Kind   string `json:",omitempty"`
 }
 
 func (t *Ticket) file() []byte {
-	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Floor: t.floor, Why: t.why, Kind: t.kind})
+	raw, _ := json.Marshal(ticketFile{Holder: t.who, Place: t.place, Lane: t.lane, Ask: t.ask, Why: t.why, Kind: t.kind})
 	return raw
 }
 
 // Ticket takes the next place in the light lane, for a container job that has not said what it asks.
 func (s Store) Ticket(ctx context.Context, who lock.Holder) (*Ticket, error) {
-	return s.TicketForAsk(ctx, who, InVM, Pool{})
+	return s.TicketFor(ctx, who, InVM, Light, 0)
 }
 
 // TicketFor takes the next place in lane's queue for a job at place whose memory ask is memAsk (design §4.8.3).
 // Its lease is written as 0.4 writes one (design §4.8.1).
 func (s Store) TicketFor(ctx context.Context, who lock.Holder, place Place, lane Lane, memAsk int64) (*Ticket, error) {
 	return s.newTicket(ctx, who, &Ticket{place: place, lane: lane.orLight(), ask: Pool{Mem: memAsk}})
-}
-
-// TicketForAsk takes the next place in the light lane for a job at place that asks for ask, CPU included, as 0.3
-// did. Its ticket carries the CPU floor and its lease the ask and grant.
-//
-// Deprecated: removed in Task 6. Use TicketFor.
-func (s Store) TicketForAsk(ctx context.Context, who lock.Holder, place Place, ask Pool) (*Ticket, error) {
-	return s.newTicket(ctx, who, &Ticket{place: place, lane: Light, ask: ask, legacy: true})
 }
 
 func (s Store) newTicket(ctx context.Context, who lock.Holder, t *Ticket) (*Ticket, error) {
@@ -180,27 +162,10 @@ func (s Store) newTicket(ctx context.Context, who lock.Holder, t *Ticket) (*Tick
 	id := newID()
 	who.Since = time.Now().UTC()
 	t.ID, t.Seq, t.who, t.path = id, seq, who, filepath.Join(s.ticketDir(), fmt.Sprintf("%010d-%s", seq, id))
-	t.floor = s.firstFloor(t)
 	if err := writeAtomic(t.path, t.file()); err != nil {
 		return nil, err
 	}
 	return t, nil
-}
-
-// firstFloor is a TicketForAsk ticket's floor before admission works one out: a native run or `idem lock` needs its
-// whole ask, a container job its floor, capped by CapFloor when set. A TicketFor ticket has none.
-func (s Store) firstFloor(t *Ticket) float64 {
-	if !t.legacy {
-		return 0
-	}
-	if t.place == OnHost {
-		return t.ask.CPU
-	}
-	f := Floor(t.ask.CPU, 0)
-	if s.CapFloor != nil {
-		f = s.CapFloor(t.place, f)
-	}
-	return f
 }
 
 func (s Store) lock(ctx context.Context, who lock.Holder, note func(string)) (func(), error) {
@@ -376,12 +341,6 @@ func (s Store) start(who lock.Holder, l Lease) (*Handle, error) {
 	return h, nil
 }
 
-// Register takes a light lease without waiting, written as 0.3 wrote one: its ask and grant are want. Production
-// code uses RegisterLane; the tests use this to stand in for an older idem's lease.
-func (s Store) Register(who lock.Holder, place Place, want Pool) (*Handle, error) {
-	return s.start(who, Lease{Place: place, Lane: Light, Ask: want, Grant: want, Weight: want})
-}
-
 // RegisterLane takes a lease in lane without waiting: for observe mode, which counts jobs but never delays them. It is
 // a 0.4 lease (design §4.8.1): Ask and Grant zero, and Weight {legacyCPU, else 1 core; memAsk} for older readers.
 // legacyCPU is the cap for a heavy job (HeavyQuota), 0 when unknown or light.
@@ -472,8 +431,8 @@ func (s Store) judge(f leaseFile, now time.Time) leaseState {
 func (f leaseFile) asLease() Lease {
 	l := f.rec.Lease
 	if l.Ask == (Pool{}) && l.Grant == (Pool{}) {
-		// A 0.4 lease, or one from an idem older than grants, has only a weight. Read so, GrantAdmission counts
-		// either as 0.3 does.
+		// A 0.4 lease, or one from an idem older than grants, has only a weight. Read so, the weight stands
+		// for both, as it did for 0.3.
 		l.Ask, l.Grant = l.Weight, l.Weight
 	}
 	return l
@@ -629,9 +588,7 @@ func (s Store) Admit(ctx context.Context, t *Ticket, ask Pool, decide func(Sampl
 
 // AdmitAs is Admit for a lease at place (a native run loads the host only). t waits for the head of its own lane:
 // the lowest-seq live ticket of that lane, so a heavy ticket never holds back a light one, or the other way round
-// (design §4.8.3). A TicketFor ticket's lease is written with its lane, the quota decide gives, and ask's memory. A
-// TicketForAsk ticket's lease is written as 0.3 wrote one; there a decide that admits with a zero Grant admits for
-// the whole ask.
+// (design §4.8.3). The lease is written with the ticket's lane, the quota decide gives, and ask's memory.
 func (s Store) AdmitAs(ctx context.Context, t *Ticket, place Place, ask Pool, decide func(Sample, []Lease) Decision, note func(string)) (*Handle, error) {
 	if note == nil {
 		note = func(string) {}
@@ -711,20 +668,10 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	if !mine {
 		return nil, waiting{}, fmt.Errorf("ticket %s is gone from the queue", t.ID)
 	}
-	// note records why the job waits, and its floor, in its ticket, so `idem status` and `idem load` can say them; it
-	// rewrites the file only when either changes. With no floor from a decision (a waiter behind another, or the
-	// spacing) the ticket's first floor stands, capped again from the latest reading.
-	note := func(w waiting, floor float64) (*Handle, waiting, error) {
-		if floor <= 0 && s.CapFloor != nil {
-			floor = s.firstFloor(t)
-		}
+	// note records why the job waits in its ticket, so `idem status` and `idem load` can say it; it rewrites the file
+	// only when the reason or its kind changes.
+	note := func(w waiting) (*Handle, waiting, error) {
 		changed := false
-		if floor > 0 && floor != t.floor {
-			t.floor, changed = floor, true
-		}
-		if s.Decorate != nil {
-			w.why = s.Decorate(w.why)
-		}
 		if w.why != t.why {
 			t.why, changed = w.why, true
 		}
@@ -744,13 +691,13 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		}
 		why := fmt.Sprintf(prefix+"%s%s, position %d", holderName(who.Repo, who.Job, who.Sha),
 			ranFor(time.Since(who.Since)), len(ahead)+1)
-		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued}, 0)
+		return note(waiting{why: why, key: fmt.Sprintf("%s|%s|%d", KindQueued, ahead[0].id, len(ahead)), kind: KindQueued})
 	}
 	// A memory ask over the ceiling on its own is admitted only when no other lease is held (design §4.8.3). While
 	// the other lane's head waits for that, this lane starts nothing new, or the moment might never come.
 	if other != nil && other.f.Kind == KindOversized {
 		why := fmt.Sprintf("waiting for %s to run alone: its memory ask is over the ceiling", holderName(other.who.Repo, other.who.Job, other.who.Sha))
-		return note(waiting{why: why, key: KindDrain + "|" + other.id, kind: KindDrain}, 0)
+		return note(waiting{why: why, key: KindDrain + "|" + other.id, kind: KindDrain})
 	}
 	if since := time.Since(s.lastAdmit()); since < or(s.Spacing, DefaultSpacing) {
 		why := SpacingPrefix + or(s.Spacing, DefaultSpacing).String() + " apart"
@@ -760,10 +707,10 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 		if t.kind == KindOversized {
 			kind = KindOversized
 		}
-		return note(waiting{why: why, key: "spacing", kind: kind}, 0)
+		return note(waiting{why: why, key: "spacing", kind: kind})
 	}
 	// What each lease measured is read before the machine is: a lease never reports use the sample does not show. A
-	// young lease that starts using its cores while the sample is taken so still counts at its grant (design §4.8.3).
+	// young lease that starts using its memory while the sample is taken so still counts at its memory ask (design §4.8.3).
 	// A holder that is gone is cleared first (design §4.8.3, "A holder that is gone"): try returns what to clear, and
 	// AdmitAs clears it without the admit lock, then tries again.
 	before, found := s.scan()
@@ -796,7 +743,7 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 			}
 		}
 		sort.Strings(ids)
-		return note(waiting{why: d.Why, key: d.Kind + "|" + strings.Join(ids, ","), kind: d.Kind}, d.Floor)
+		return note(waiting{why: d.Why, key: d.Kind + "|" + strings.Join(ids, ","), kind: d.Kind})
 	}
 	h, err := s.start(t.who, t.leaseFor(place, ask, d))
 	if err != nil {
@@ -807,17 +754,9 @@ func (s Store) try(ctx context.Context, t *Ticket, place Place, ask Pool, decide
 	return h, waiting{}, nil
 }
 
-// leaseFor is the lease an admitted ticket takes. A TicketFor ticket's is a 0.4 lease (design §4.8.1): its lane and
-// quota, Ask and Grant zero, and Weight {the cap for a heavy job, else 1 core; the memory ask} for older readers. A
-// TicketForAsk ticket's is a light lease with the ask and the grant, the grant again as its weight, as 0.3 wrote one.
+// leaseFor is the lease an admitted ticket takes, a 0.4 lease (design §4.8.1): its lane and quota, Ask and Grant zero,
+// and Weight {the cap for a heavy job, else 1 core; the memory ask} for older readers.
 func (t *Ticket) leaseFor(place Place, ask Pool, d Decision) Lease {
-	if t.legacy {
-		grant := d.Grant
-		if grant == (Pool{}) {
-			grant = ask
-		}
-		return Lease{Place: place, Lane: Light, Ask: ask, Grant: grant, Weight: grant}
-	}
 	mem := ask.Mem
 	if mem == 0 {
 		mem = t.ask.Mem
@@ -868,8 +807,6 @@ type Waiter struct {
 	Since time.Time
 	// AskMem is the memory the job asks for.
 	AskMem int64
-	// AskCPU is the CPU a TicketForAsk job asks for and Floor the least it may start with, as last known.
-	AskCPU, Floor float64
 }
 
 // Waiting lists the queued runs of both lanes in ticket order, skipping tickets whose waiter is gone. It changes
@@ -885,7 +822,7 @@ func (s Store) Waiting() []Waiter {
 			continue
 		}
 		out = append(out, Waiter{Seq: t.seq, Repo: t.who.Repo, Sha: t.who.Sha, RunID: t.who.RunID, Job: t.who.Job, Why: t.f.Why,
-			Place: t.f.Place, Lane: t.f.Lane.orLight(), Since: t.who.Since, AskMem: t.f.Ask.Mem, AskCPU: t.f.Ask.CPU, Floor: t.f.Floor})
+			Place: t.f.Place, Lane: t.f.Lane.orLight(), Since: t.who.Since, AskMem: t.f.Ask.Mem})
 	}
 	return out
 }
