@@ -317,8 +317,8 @@ const leaderMargin = time.Second
 // it. Never: a pgid of 1 or less (kill(-1) signals every process the user owns), this process's own group or pid, the
 // parent's group (the shell or git running idem), a record with no time, a group with no member (ESRCH), a group
 // only another user's processes are in (EPERM: never ours, and it cannot be stopped), or a group whose leader started
-// after the record (the number was reused). A group whose leader has exited while members remain is the recorded
-// one: a group's number is not reused while the group has a member.
+// after the record (the number was reused), or whose leader has exited where start times can be read (it cannot be
+// told from a reused number).
 func OwnsGroup(pgid int, recorded time.Time) bool {
 	if pgid <= 1 || recorded.IsZero() || pgid == syscall.Getpgrp() || pgid == os.Getpid() {
 		return false
@@ -329,10 +329,15 @@ func OwnsGroup(pgid int, recorded time.Time) bool {
 	if killFn(-pgid, 0) != nil {
 		return false
 	}
-	if start, ok := startOf(pgid); ok && start.After(recorded.Add(leaderMargin)) {
-		return false
+	// Where a live process's start time can be read (startKnown), an unknown one means the leader has exited, and
+	// then the group may be a reused number whose new leader exited (`cat log | less` once cat is gone): never ours.
+	// The cost: a gone holder's own leftovers whose leader has exited are not stopped. Its lease and lock are still
+	// dropped and the slot freed: a leak, never a wrong kill.
+	start, ok := startOf(pgid)
+	if !ok {
+		return !startKnown
 	}
-	return true
+	return !start.After(recorded.Add(leaderMargin))
 }
 
 // ReapGroupCtx stops a group idem recorded at recorded and that a holder left behind: SIGTERM, then SIGKILL after

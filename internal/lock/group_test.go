@@ -3,6 +3,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -71,7 +72,9 @@ func TestOwnsGroup(t *testing.T) {
 		{"leader started before the record", 4242, recorded, nil, recorded.Add(-time.Minute), true},
 		{"leader started within the margin", 4242, recorded, nil, recorded.Add(500 * time.Millisecond), true},
 		{"leader started after the record: the number was reused", 4242, recorded, nil, recorded.Add(2 * time.Second), false},
-		{"leader exited, members remain", 4242, recorded, nil, time.Time{}, true},
+		// Unknown start: the leader exited. It may be the holder's own leftovers, or a reused number whose new leader
+		// exited (`cat log | less` with cat gone): never ours where the start time can be read.
+		{"leader exited, members remain", 4242, recorded, nil, time.Time{}, !startKnown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sig := &signals{probe: func(int) error { return tc.probe }}
@@ -116,6 +119,104 @@ func TestReapGroupCtxNeverSignalsAGroupItDoesNotOwn(t *testing.T) {
 	ReapGroupCtx(context.Background(), pg, time.Now().Add(-time.Minute), 10*time.Millisecond)
 	if !groupLives(pg) {
 		t.Error("stopped a group whose leader started after the record")
+	}
+}
+
+// leaderGoneGroup starts a process group whose leader exits at once and leaves a member running: the shape of a
+// user's `cat log | less` once cat has exited. It returns the group, already without its leader.
+func leaderGoneGroup(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pg := cmd.Process.Pid
+	_ = cmd.Wait() // the leader has exited; the background sleep was forked before it did
+	t.Cleanup(func() { _ = syscall.Kill(-pg, syscall.SIGKILL) })
+	if !groupLives(pg) {
+		t.Fatal("fixture: the group has no member left")
+	}
+	return pg
+}
+
+// Re-review Important 1: a group number that came round again for a group created after the record, whose leader
+// has exited, is not the holder's: OwnsGroup refuses it, a reap leaves it running, and a waiter for the lock takes
+// the lock without stopping it.
+func TestReusedGroupWithoutItsLeaderIsNotOwned(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	if !startKnown {
+		t.Skip("no process start time on this platform")
+	}
+	recorded := time.Now().Add(-time.Minute)
+	pg := leaderGoneGroup(t)
+	if OwnsGroup(pg, recorded) {
+		t.Error("OwnsGroup is true for a group created after the record")
+	}
+	ReapGroupCtx(context.Background(), pg, recorded, 10*time.Millisecond)
+	dir := t.TempDir()
+	writeHeavy(t, dir, pg, recorded)
+	acquireWithin(t, dir, pidAlive)
+	if !groupLives(pg) {
+		t.Error("the user's group was stopped")
+	}
+}
+
+// ownGroupsEnv makes the test binary report OwnsGroup on its own group and its parent's group, then exit: the
+// child is started in a group that is neither its parent's nor led by itself, so each guard is seen alone.
+const ownGroupsEnv = "IDEM_LOCK_OWN_GROUPS"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(ownGroupsEnv) != "" {
+		parent, _ := syscall.Getpgid(os.Getppid())
+		now := time.Now()
+		fmt.Printf("own=%v parent=%v pgrp=%d pid=%d parentpgrp=%d\n",
+			OwnsGroup(syscall.Getpgrp(), now), OwnsGroup(parent, now), syscall.Getpgrp(), os.Getpid(), parent)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// ownGroups runs the test binary in the group of a sleep it starts (so the child's group is not led by the child,
+// and is not its parent's), and returns what the child said of its own group and its parent's.
+func ownGroups(t *testing.T) (own, parent string) {
+	t.Helper()
+	host := sleepGroup(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), ownGroupsEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: host}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("child: %v", err)
+	}
+	f := strings.Fields(string(out))
+	if len(f) != 5 || f[2] != "pgrp="+strconv.Itoa(host) || f[3] == "pid="+strconv.Itoa(host) || f[4] == "parentpgrp="+strconv.Itoa(host) {
+		t.Fatalf("fixture: child said %q, want it in group %d, not leading it, its parent elsewhere", out, host)
+	}
+	return f[0], f[1]
+}
+
+// Re-review Minor 4: against the real kernel, a process never owns its own group, though the group is alive, was
+// led by a process that started before the record, and is not its parent's.
+func TestOwnsGroupRefusesItsOwnGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts processes")
+	}
+	if own, _ := ownGroups(t); own != "own=false" {
+		t.Errorf("%s: the child owns its own group", own)
+	}
+}
+
+// Re-review Minor 4: against the real kernel, a process never owns its parent's group (the shell or git running
+// idem), though it is alive and is not its own.
+func TestOwnsGroupRefusesItsParentsGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts processes")
+	}
+	if _, parent := ownGroups(t); parent != "parent=false" {
+		t.Errorf("%s: the child owns its parent's group", parent)
 	}
 }
 

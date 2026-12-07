@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// startKnown: procStart reads a live process's start time here, so an unknown one means the process is gone.
+const startKnown = true
+
 // clockTicks is USER_HZ, the unit of /proc/<pid>/stat's start time: 100 on every Linux idem runs on.
 const clockTicks = 100
 

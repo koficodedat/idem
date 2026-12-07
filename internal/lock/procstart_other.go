@@ -4,5 +4,8 @@ package lock
 
 import "time"
 
-// procStart is unknown here: OwnsGroup then relies on its other checks.
+// startKnown: no start time can be read here, so OwnsGroup relies on its other checks.
+const startKnown = false
+
+// procStart is unknown here.
 func procStart(int) (time.Time, bool) { return time.Time{}, false }
