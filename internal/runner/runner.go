@@ -247,6 +247,13 @@ func (r *Result) Cancelled(order []string) []string {
 	return r.pick(order, func(j JobResult) bool { return j.Cancelled })
 }
 
+// IdemFailed lists the jobs that are not tested because idem or Docker failed them after they started (no log file,
+// outputs it could not hash) and whose own step did not fail, in config order. Beside a failure they are named here,
+// not as failed; alone they make the run's NotTestedError.
+func (r *Result) IdemFailed(order []string) []string {
+	return r.pick(order, JobResult.IdemFailed)
+}
+
 // NotTestedError is a run in which Docker could not start a container of some job, or idem or Docker failed a job
 // (no log file, outputs it could not hash), and no job failed by itself: it tested nothing it could vouch for, so it
 // is not tested, not failed. Nothing is recorded or posted, and it exits 2 (design §7.1).

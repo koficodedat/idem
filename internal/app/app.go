@@ -317,7 +317,7 @@ func jobRec(j runner.JobResult) record.JobRec {
 }
 
 // Stopped names the jobs that are neither passed nor failed, for the last line: "too slow, not tested: e2e; not
-// started: b; cancelled: c", or "".
+// started: b; cancelled: c; not tested: build (idem failed)", or "".
 func Stopped(res *runner.Result, order []string) string {
 	var parts []string
 	if s := res.Slow(order); len(s) > 0 {
@@ -328,6 +328,9 @@ func Stopped(res *runner.Result, order []string) string {
 	}
 	if c := res.Cancelled(order); len(c) > 0 {
 		parts = append(parts, "cancelled: "+strings.Join(c, ", "))
+	}
+	if f := res.IdemFailed(order); len(f) > 0 {
+		parts = append(parts, "not tested: "+strings.Join(f, ", ")+" (idem failed)")
 	}
 	return strings.Join(parts, "; ")
 }

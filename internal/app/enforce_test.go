@@ -152,18 +152,22 @@ func TestQueueLimitAfterAFailedJobRecordsAFailure(t *testing.T) {
 
 // The last line names the jobs the run's end stopped, apart from the failed ones (design §4.8.5).
 func TestStoppedNamesNotStartedAndCancelledJobs(t *testing.T) {
-	one := 1
+	zero, one := 0, 1
 	res := &runner.Result{Jobs: []runner.JobResult{
 		{Name: "a", Reason: "exit code 1", Exit: &one}, // its own exit: a failure (sched.Judge)
 		{Name: "c", Cancelled: true},
 		{Name: "b", NotStarted: true, NotTested: true},
 		{Name: "d", OK: true},
+		// Its step exited 0, then idem could not hash its outputs: not tested, and listed as such beside a's failure.
+		{Name: "e", Reason: "outputs not hashed", Exit: &zero, NotTested: true},
+		// Its step exited 1 before idem failed: its own failure stands.
+		{Name: "f", Reason: "exit code 1", Exit: &one, NotTested: true},
 	}}
-	order := []string{"a", "b", "c", "d"}
-	if got := Stopped(res, order); got != "not started: b; cancelled: c" {
+	order := []string{"a", "b", "c", "d", "e", "f"}
+	if got := Stopped(res, order); got != "not started: b; cancelled: c; not tested: e (idem failed)" {
 		t.Errorf("%q", got)
 	}
-	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a"}) {
+	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a", "f"}) {
 		t.Errorf("failed %v", got)
 	}
 	if got := Stopped(&runner.Result{Jobs: []runner.JobResult{{Name: "a"}}}, order); got != "" {
