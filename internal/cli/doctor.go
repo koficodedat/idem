@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/userconfig"
 	"github.com/koficodedat/idem/internal/version"
@@ -44,6 +46,7 @@ func newCache() *cobra.Command {
 
 type check struct {
 	ok      bool
+	note    bool // a note: neither a pass nor a problem
 	what    string
 	problem string
 	fix     string
@@ -65,12 +68,10 @@ func newDoctor() *cobra.Command {
 			checks := doctorChecks(ctx, a, pull, cmd)
 			bad := 0
 			for _, c := range checks {
-				if c.ok {
-					fmt.Fprintf(cmd.OutOrStdout(), "  ✓ %s\n", c.what)
-					continue
+				if !c.ok {
+					bad++
 				}
-				bad++
-				fmt.Fprintf(cmd.OutOrStdout(), "  ✗ %s: %s\n      → %s\n", c.what, c.problem, c.fix)
+				fmt.Fprint(cmd.OutOrStdout(), checkLine(c))
 			}
 			if bad > 0 {
 				return &ExitError{Code: ExitFailed, Err: fmt.Errorf("%d problem(s)", bad)}
@@ -83,9 +84,22 @@ func newDoctor() *cobra.Command {
 	return c
 }
 
+// checkLine is how doctor prints a check: a pass with a check mark, a note without one, a problem with its fix.
+func checkLine(c check) string {
+	switch {
+	case c.note:
+		return fmt.Sprintf("  note: %s\n", c.what)
+	case c.ok:
+		return fmt.Sprintf("  ✓ %s\n", c.what)
+	}
+	return fmt.Sprintf("  ✗ %s: %s\n      → %s\n", c.what, c.problem, c.fix)
+}
+
 func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command) []check {
 	var out []check
-	add := func(ok bool, what, problem, fix string) { out = append(out, check{ok, what, problem, fix}) }
+	add := func(ok bool, what, problem, fix string) {
+		out = append(out, check{ok: ok, what: what, problem: problem, fix: fix})
+	}
 
 	platform, derr := a.Docker.ServerPlatform(ctx)
 	dctx, _ := a.Docker.Context(ctx)
@@ -95,9 +109,16 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 	head, herr := a.Repo.Head()
 	cfg, cerr := a.Config(head)
 	if herr != nil || cerr != nil {
-		add(false, ".idem.yml at HEAD", fmt.Sprint(cerr), "run `idem init`, commit .idem.yml")
+		fix := "run `idem init`, commit .idem.yml"
+		if errors.Is(cerr, app.ErrTooOld) {
+			fix = "brew upgrade koficodedat/tap/idem"
+		}
+		add(false, ".idem.yml at HEAD", fmt.Sprint(cerr), fix)
 	} else {
 		add(true, ".idem.yml at HEAD", "", "")
+		if note := weightCPUNote(cfg); note != "" {
+			out = append(out, check{ok: true, note: true, what: note})
+		}
 		verr := a.CheckVersion(cfg)
 		add(verr == nil, "idem "+version.Version+" meets the repo's minimum "+cfg.Idem, fmt.Sprint(verr), "brew upgrade koficodedat/tap/idem")
 		if !cfg.Image.Pinned() {
@@ -145,6 +166,23 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		}
 	}
 	return out
+}
+
+// weightCPUNote is the doctor's note when a job still sets weight.cpu, which 0.4 reads and ignores.
+func weightCPUNote(cfg *config.Config) string {
+	var names []string
+	for _, name := range cfg.JobOrder {
+		if j := cfg.Jobs[name]; j != nil && j.Weight != nil && j.Weight.CPU > 0 {
+			names = append(names, name)
+		}
+	}
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return "job " + names[0] + " sets weight.cpu, which idem 0.4 ignores; set heavy: true on a heavy job"
+	}
+	return "jobs " + strings.Join(names, ", ") + " set weight.cpu, which idem 0.4 ignores; set heavy: true on a heavy job"
 }
 
 // writable reports whether files can be created in dir (made if missing).

@@ -6,10 +6,19 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
 1. **Test against real Docker, before tagging.** CI runs only `make lint` and `make test`, and once the tag is
    pushed the release and the Homebrew cask are public. On an up-to-date `main`:
 
-   - `make test-docker` on a machine with a Docker-API runtime.
-   - One `enforce` run with learned CPU asks, using a local build (`make build`, then `bin/idem run`) with
-     `scheduler: enforce`, on a repo with Docker and about 10 lines of run history per job in the metrics log
-     (from earlier runs, or seeded), so the asks are learned floats. Check that every job's container starts.
+   - `IDEM_DOCKER_REQUIRE=1 make test-docker` on a machine with a Docker-API runtime and a Docker VM of at least 4
+     CPUs. A skipped test did not pass; with that variable set a skip fails the target.
+   - One `enforce` run of a heavy job (`heavy: true`), using a local build (`make build`, then `bin/idem run`) with
+     `scheduler: enforce`, on a repo with Docker. It exercises `--cpus` on a quota such as 10.200000000000001
+     (through `FormatCPUs`) and `--cpu-shares`. Check that every job's container starts.
+   - For a window of real pushes under `enforce`, the candidate must be the `idem` the hooks find: they run
+     `command -v idem`, so Homebrew's idem wins unless it is unlinked. Run `brew unlink idem`, then
+     `ln -s "$PWD/bin/idem" "$(brew --prefix)/bin/idem"`. `make build` stamps the version `0.0.0-dev`: `idem version`
+     prints that, and a `-dev` build passes every `idem:` minimum. Afterwards remove the link and run
+     `brew link idem`.
+   - Check the metrics of that window (`~/.local/state/idem/metrics/`): every line written in it carries
+     `"idem":"0.0.0-dev"`. A line with another version came from another idem (a shell or hook that found the
+     released one), and the window did not test the candidate alone.
 
    `idem version` and `idem doctor` never start a job container, and only Docker checks the values idem passes to
    `docker run`: 0.3.0 passed a learned ask as `--cpus 1.5087000000000002`, which Docker refuses as too precise,

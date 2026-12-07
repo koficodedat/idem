@@ -23,6 +23,12 @@ const (
 	DefaultAttestWindow = 24 * time.Hour
 	DefaultRetention    = 30 * 24 * time.Hour
 	DefaultShm          = "1g"
+	// DefaultHang is the hang window of a job that sets no `hang:` (design §4.8.6).
+	DefaultHang = 3 * time.Minute
+	// MinHang is the shortest `hang:` a config may set.
+	MinHang = 10 * time.Second
+	// HangOff is Job.Hang for `hang: off`.
+	HangOff time.Duration = -1
 )
 
 // Config is a parsed, validated .idem.yml.
@@ -74,11 +80,15 @@ type Job struct {
 	Exclusive  string
 	Timeout    time.Duration // 0: Limits.Job
 	Shm        string
-	Weight     *Weight // nil: the scheduler learns it from past runs (design §4.8.4)
+	Weight     *Weight // nil: the memory ask is learned from past runs (design §4.8.4)
+	// Heavy pins the job's lane (design §4.8.4): true is heavy, false is light, nil is learned from past runs.
+	Heavy *bool
+	// Hang is the hang window (design §4.8.6): 0 means DefaultHang, HangOff means no hang detection.
+	Hang time.Duration
 }
 
-// Weight is what a job asks of the machine: cores and bytes of memory (design §4.8.4).
-type Weight struct {
+// Weight is what a job asks of the machine: bytes of memory, and cores that 0.4 reads and ignores (design §4.8.4).
+type Weight struct { // CPU is 0 when the config sets no cpu
 	CPU float64
 	Mem int64
 }
@@ -160,6 +170,8 @@ type rawJob struct {
 	Timeout    string            `yaml:"timeout"`
 	Shm        string            `yaml:"shm"`
 	Weight     *rawWeight        `yaml:"weight"`
+	Heavy      *bool             `yaml:"heavy"`
+	Hang       string            `yaml:"hang"`
 }
 
 type rawStep struct {
@@ -180,6 +192,19 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
+}
+
+// Minimum reads only the config's `idem:` minimum, ignoring every other key, or "" when it has none or the file
+// does not parse. A config written for a newer idem may use keys this one does not know: reading the minimum first
+// lets idem ask for the upgrade instead (design §5).
+func Minimum(data []byte) string {
+	var v struct {
+		Idem string `yaml:"idem"`
+	}
+	if yaml.Unmarshal(data, &v) != nil {
+		return ""
+	}
+	return v.Idem
 }
 
 // Parse decodes strictly, applies defaults and validates.
@@ -257,7 +282,16 @@ func decodeJobs(node *yaml.Node, c *Config) error {
 		j := &Job{
 			Name: name, Needs: rj.Needs, Env: rj.Env, Network: rj.Network, Live: rj.Live, PostDeploy: rj.PostDeploy,
 			Cache: rj.Cache, Artifacts: rj.Artifacts, Outputs: rj.Outputs, Exclusive: rj.Exclusive,
-			Shm: rj.Shm,
+			Shm: rj.Shm, Heavy: rj.Heavy,
+		}
+		if rj.Hang == "off" {
+			j.Hang = HangOff
+		} else if rj.Hang != "" {
+			d, err := ParseDuration(rj.Hang)
+			if err != nil {
+				return fmt.Errorf("jobs.%s.hang: %w; use a duration like 3m, or off", name, err)
+			}
+			j.Hang = d
 		}
 		if j.Shm == "" {
 			j.Shm = DefaultShm
@@ -368,17 +402,21 @@ func decodeStrict(n *yaml.Node, v any) error {
 // parseWeight validates a declared weight. Its errors start with the field suffix (": ..." or ".cpu: ..."), so the
 // caller prefixes the job path.
 func parseWeight(r *rawWeight) (*Weight, error) {
-	if r.CPU == nil || r.Mem == "" {
-		return nil, errors.New(": cpu and mem are both required")
+	if r.Mem == "" {
+		return nil, errors.New(": mem is required (for example weight: {mem: 4g})")
 	}
-	if !(*r.CPU >= MinWeightCPU && *r.CPU <= MaxWeightCPU) {
-		return nil, fmt.Errorf(".cpu: %v is not between %v and %v", *r.CPU, MinWeightCPU, MaxWeightCPU)
+	var cpu float64 // 0: not declared
+	if r.CPU != nil {
+		if !(*r.CPU >= MinWeightCPU && *r.CPU <= MaxWeightCPU) {
+			return nil, fmt.Errorf(".cpu: %v is not between %v and %v", *r.CPU, MinWeightCPU, MaxWeightCPU)
+		}
+		cpu = *r.CPU
 	}
 	mem, err := ParseSize(r.Mem)
 	if err != nil {
 		return nil, fmt.Errorf(".mem: %w", err)
 	}
-	return &Weight{CPU: *r.CPU, Mem: mem}, nil
+	return &Weight{CPU: cpu, Mem: mem}, nil
 }
 
 func durationOr(s string, def time.Duration, field string) (time.Duration, error) {

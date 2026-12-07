@@ -46,21 +46,42 @@ type Line struct {
 	Job  string    `json:"job,omitempty"`
 	Idem string    `json:"idem,omitempty"`
 	Mode string    `json:"mode"` // scheduler mode: observe | enforce
-	// Native: a native run or `idem lock`, which never gets a grant (design §4.8.7). The report leaves such lines out
-	// of its grant comparison. Lines from before this mark read as container lines, as they did.
+	// Native: a native run or `idem lock`, which has no container (design §4.8.7). The lane rule leaves such lines out
+	// of a job's history. Lines from before this mark read as container lines, as they did.
 	Native bool `json:"native,omitempty"`
 
 	// NotStarted: the run ended before the job started. Cancelled: a queue limit after a failure stopped it while it
 	// worked (design §4.8.5). Neither is a run of the job: the report leaves them out of its figures.
 	NotStarted bool `json:"notStarted,omitempty"`
 	Cancelled  bool `json:"cancelled,omitempty"`
-	// TimedOut: the job's timeout or the run deadline stopped it while it worked. The report needs it for reduced-grant
-	// runs (design §4.8.10).
+	// TimedOut: the job's timeout or the run deadline stopped it while it worked. Lines from before 0.3.2 have it and
+	// no stop; the report and the lane rule read it for them.
 	TimedOut bool `json:"timedOut,omitempty"`
 	// Stop says what stopped the job or the run before it could give a verdict: "timeout" (the job's own timeout),
-	// "run-deadline" (limits.run) or, on a run line only, "interrupt" (a signal). Such a job or run is not tested
-	// (design §7.1). Empty for a job that ended by itself, and on lines older than this field.
+	// "run-deadline" (limits.run), "interrupt" (a signal) or "no-progress" (a hang with the network on, design
+	// §4.8.6). Such a job or run is not tested (design §7.1). Empty for a job that ended by itself, and on lines older
+	// than this field.
 	Stop string `json:"stop,omitempty"`
+
+	// The facts a job's verdict is judged from (0.4, design §4.8.9), so the line can be judged again (the replay
+	// test). Exit is the step's own exit code when its container started and exited by itself; nil otherwise, and on
+	// older lines. Net: the job can reach the network. Hung: the hang rule fired (design §4.8.6). OOM: a container
+	// was killed for memory; Attempt is 1 on the retry after a memory kill. IdemErr: idem or Docker failed, not the
+	// command. CouldNotStart: Docker could not start a container (before 0.4 such a job was only marked notStarted).
+	Exit          *int `json:"exit,omitempty"`
+	Net           bool `json:"net,omitempty"`
+	Hung          bool `json:"hung,omitempty"`
+	OOM           bool `json:"oom,omitempty"`
+	Attempt       int  `json:"attempt,omitempty"`
+	IdemErr       bool `json:"idemErr,omitempty"`
+	CouldNotStart bool `json:"couldNotStart,omitempty"`
+	// Lane is "heavy" or "light" (design §4.8.4). IdemCPUs is the IDEM_CPUS the job got or, in observe, would have
+	// got. WaitedFor is the last thing it waited for, or in observe would have: "mem", "heavy" or "lock".
+	// LaneDeclared says the lane came from the job's `heavy:`, not from its history.
+	Lane         string `json:"lane,omitempty"`
+	LaneDeclared bool   `json:"laneDeclared,omitempty"`
+	IdemCPUs     int    `json:"idemCpus,omitempty"`
+	WaitedFor    string `json:"waitedFor,omitempty"`
 
 	Outcome string `json:"outcome"` // pass | gate | load-affected | resource | cancelled-deadline | machine-busy | not-tested
 	QueueMs int64  `json:"queueMs"` // waiting for admission (0 in observe)
@@ -69,28 +90,31 @@ type Line struct {
 	// What the work used (container stats peak, or the process tree for native).
 	PeakCPU float64 `json:"peakCpu,omitempty"` // cores
 	PeakMem int64   `json:"peakMem,omitempty"` // bytes
-	// CPUMean and CPUP90 are the mean and p90 of the job's CPU samples (cores); CPUOverShare is the share of samples
-	// above 90% of GrantCPU (0 without a grant). The learned CPU ask uses them, not the peak.
-	CPUMean      float64 `json:"cpuMean,omitempty"`
-	CPUP90       float64 `json:"cpuP90,omitempty"`
-	CPUOverShare float64 `json:"cpuOver,omitempty"`
+	// CPUMean and CPUP90 are the mean and p90 of the job's CPU samples (cores).
+	CPUMean float64 `json:"cpuMean,omitempty"`
+	CPUP90  float64 `json:"cpuP90,omitempty"`
 	// WorkCPU is the CPU work the job did, in core-seconds: the mean of its CPU samples times its duration. 0 when it
 	// has no samples, and on lines older than this field.
 	WorkCPU float64 `json:"workCpu,omitempty"`
-	// What the job asked for. The names are older than grants and kept: an older idem's lines read the same.
-	WeightCPU float64 `json:"weightCpu,omitempty"`
-	WeightMem int64   `json:"weightMem,omitempty"`
-	// GrantCPU is the container's CPU limit (0 = none: observe, native, or a guessed weight). FloorCPU is the least
-	// CPU the job could start with. WouldGrantCPU is, in observe, what enforce would have granted.
-	GrantCPU      float64 `json:"grantCpu,omitempty"`
-	FloorCPU      float64 `json:"floorCpu,omitempty"`
-	WouldGrantCPU float64 `json:"wouldGrantCpu,omitempty"`
+	// WeightMem is the memory the job asked for. The name is older than 0.4 and kept: an older idem's lines read the
+	// same.
+	WeightMem int64 `json:"weightMem,omitempty"`
+	// GrantCPU is the CPU quota (`--cpus`) the job's container ran under, 0 for none: observe, a native job, a light
+	// one, or a quota of the whole VM. The name is kept from 0.3, which wrote the CPU it granted.
+	GrantCPU float64 `json:"grantCpu,omitempty"`
+	// Read only: lines from 0.3 hold a CPU ask (WeightCPU), the least CPU the job could start with (FloorCPU) and the
+	// share of its samples above 90% of its grant (CPUOverShare). 0.4 writes none of them and nothing reads them but
+	// the replay test, which decodes its fixture strictly.
+	WeightCPU    float64 `json:"weightCpu,omitempty"`
+	FloorCPU     float64 `json:"floorCpu,omitempty"`
+	CPUOverShare float64 `json:"cpuOver,omitempty"`
 	// The pools' capacities when the job was admitted.
 	HostCapCPU float64 `json:"hostCapCpu,omitempty"`
 	VMCapCPU   float64 `json:"vmCapCpu,omitempty"`
 	HostCapMem int64   `json:"hostCapMem,omitempty"`
 	VMCapMem   int64   `json:"vmCapMem,omitempty"`
-	// OtherBelowFloor says other load alone left less than the floor (or the memory ask) under the ceiling.
+	// OtherBelowFloor says other load alone left less than the job needs under the ceiling: on a 0.3 line its CPU
+	// floor or its memory ask, on a 0.4 line its memory ask. The key keeps its 0.3 name.
 	OtherBelowFloor bool `json:"otherBelowFloor,omitempty"`
 
 	// The machine when the job was admitted (or started, in observe): fractions of capacity, 0..1.
@@ -237,10 +261,6 @@ func readLine(br *bufio.Reader, max int) ([]byte, error) {
 		return bytes.TrimRight(line, "\r\n"), err
 	}
 }
-
-// BeforeP90 reports whether the line is from an idem older than the CPU p90: it recorded no p90, mean or grant, so
-// its peak is the best figure it has for how much CPU the job used.
-func (l Line) BeforeP90() bool { return l.CPUP90 == 0 && l.CPUMean == 0 && l.GrantCPU == 0 }
 
 // Work is the job's CPU work in core-seconds: WorkCPU, or for a line older than that field its CPU mean times its
 // duration. 0 when unknown.

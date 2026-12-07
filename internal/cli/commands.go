@@ -91,7 +91,8 @@ func newRun() *cobra.Command {
 				return &ExitError{Code: ExitRefused, Err: runErr} // the machine ended it: not a failed gate, nothing recorded
 			}
 			if runner.IsSlow(runErr) {
-				// A clock stopped a job and no job failed: too slow on this machine, not tested (design §7.1).
+				// A clock stopped a job or kept it from starting, and no job failed: too slow on this machine, or out of push
+				// time, not tested (design §4.8.5, §7.1).
 				var slow *runner.SlowError
 				errors.As(runErr, &slow)
 				return &ExitError{Code: ExitRefused, Err: fmt.Errorf("%w; nothing was recorded or posted%s", runErr, slow.HangHint())}
@@ -129,7 +130,9 @@ func newRun() *cobra.Command {
 				}
 			}
 			if runErr != nil {
-				return &ExitError{Code: ExitFailed, Err: runErr}
+				// FAILED first, whatever else ended the run (the run deadline, a queue limit after the failure), as the
+				// hook's footer says it: a reader must not take a failure for a time problem.
+				return &ExitError{Code: ExitFailed, Err: fmt.Errorf("FAILED (%w)", runErr)}
 			}
 			if !ok {
 				return &ExitError{Code: ExitFailed}
@@ -196,20 +199,27 @@ type statusReport struct {
 }
 
 // queuedLine is the status line of a queued job: which job and commit, then why it waits. Two commits can wait for
-// the same reason. The position is given unless the reason already says it ("queued behind ..., position 2").
+// the same reason. The position is given unless the reason already says it ("queued behind ..., position 2"). A
+// heavy job's position is its place in the heavy lane, not in the whole queue.
 func queuedLine(q load.WaiterView) string {
 	who := q.Repo
 	if q.Job != "" {
 		who += " " + q.Job
 	}
-	who += " @ " + short7(q.Sha)
+	if q.Sha != "" {
+		who += " @ " + short7(q.Sha)
+	}
+	pos := fmt.Sprintf("position %d", q.Position)
+	if q.Lane == string(sched.Heavy) && q.LanePosition > 0 {
+		pos = fmt.Sprintf("heavy lane position %d", q.LanePosition)
+	}
 	switch {
 	case q.Why == "":
-		return fmt.Sprintf("queued: %s is waiting for the machine, position %d (idem load shows who has it)", who, q.Position)
-	case strings.HasPrefix(q.Why, sched.QueuedPrefix):
+		return fmt.Sprintf("queued: %s is waiting for the machine, %s (idem load shows who has it)", who, pos)
+	case strings.Contains(q.Why, ", position "):
 		return fmt.Sprintf("queued: %s: %s (idem load shows who has it)", who, q.Why)
 	default:
-		return fmt.Sprintf("queued: %s, position %d: %s (idem load shows who has it)", who, q.Position, q.Why)
+		return fmt.Sprintf("queued: %s, %s: %s (idem load shows who has it)", who, pos, q.Why)
 	}
 }
 

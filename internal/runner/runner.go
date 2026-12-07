@@ -27,7 +27,9 @@ import (
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/plan"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/ui"
+	"github.com/koficodedat/idem/internal/userconfig"
 )
 
 // LabelInputs is the image label naming the inputs hash it was built from (design §8).
@@ -91,9 +93,6 @@ type Options struct {
 	// RunLimit replaces limits.run when positive. Negative means no run clock at all (a target has its own).
 	RunLimit time.Duration
 
-	// work marks a job as working on the run clock until the func it returns is called (enforce only). nil in off
-	// and observe, where the clock runs from Open as before.
-	work  func() (end func())
 	abort func(error) // ends the run with a cause
 	// ended reports whether the run has ended (its clock, a fatal job, Close); failures counts the jobs of the
 	// session that finished and failed. nil means never and none.
@@ -103,6 +102,11 @@ type Options struct {
 	// failing tells the session a job has failed as soon as its steps decide it, before idem has finished with the
 	// job (artifacts, outputs, its lease): a queue limit that runs out meanwhile must already count it.
 	failing func(job string)
+	// hang replaces the hang watcher's poll, reads and clock in tests; the zero value is production's (design §4.8.6).
+	hang hangHooks
+	// running counts the steps the run's jobs are inside, for the hang rule (runningSteps). Open makes one per session;
+	// nil counts nothing.
+	running *runningSteps
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -128,39 +132,90 @@ type JobResult struct {
 	Resource bool
 	Fatal    error
 	// NotTested says idem could not run or follow the job's command: no log file, a lock or queue error, Docker
-	// failing to start a container, outputs it could not hash. Such a job failed without testing anything.
+	// failing to start a container, outputs it could not hash. Such a job tested nothing: since 0.4 it is not tested,
+	// not failed, in every mode (sched.Judge), unless its own step had already failed.
 	NotTested bool
 	// NotStarted: the run ended while the job waited for a lock or the machine, or before its first step (design
 	// §4.8.5). It implies NotTested. Cancelled: another job's queue limit ended the run, after a job had failed,
-	// while this one worked. Neither is a failure of the job: Failed leaves both out. A job working when limits.run
-	// ends the run is a failure (a timeout), as before. Enforce and observe only; off is as before.
+	// while this one worked. Neither is a failure of the job: Failed leaves both out. Enforce and observe only; off is
+	// as before. Duration is then how long the job waited, and Waiting what for when the run ended: "the e2e lock, held
+	// by beta e2e @ 3f1c2ab", "the heavy lane behind …" or "memory: …"; empty when it waited for nothing, or for
+	// nothing it was told of.
 	NotStarted bool
 	Cancelled  bool
+	Waiting    string
 	// StartFailed: Docker could not start one of the job's containers (a *docker.StartError), in any mode. The step
 	// never ran, so NotStarted and NotTested are set too, and the job is not a failure (design §7.1).
 	StartFailed bool
-	// Stop: a clock stopped the job while it worked, in observe or enforce: StopTimeout (its own timeout) or
-	// StopRunDeadline (limits.run). The machine's speed is not the code's verdict, so the job is not tested, not a
-	// failure (design §7.1). Ran is how long its steps ran, and Usage the CPU it used then. Off is as before: a
-	// clock stop there is a failure.
+	// Stop: a clock stopped the job while it worked and left it not tested (observe or enforce): StopTimeout (its own
+	// timeout) or StopRunDeadline (limits.run). The machine's speed is not the code's verdict (design §7.1). Ran is
+	// how long its steps ran, Usage the CPU it used then, and Limit the clock's limit: its timeout, or limits.run. Off
+	// is as before: a clock stop there is a failure, and Stop stays empty.
 	Stop  string
 	Ran   time.Duration
 	Usage load.Usage
+	Limit time.Duration
+
+	// The facts its verdict is judged from (sched.Judge), also written to its metrics line (design §4.8.9). Mode is
+	// the scheduler mode it ran under: "off", "observe" or "enforce". Exit is the job's last step's own exit code
+	// when that step exited by itself; nil when something else ended the job (a stop, a memory kill, idem or Docker).
+	// Net: the job can reach the network. Hung: the hang rule stopped it (design §4.8.6). StoppedBy is what stopped
+	// it, in every mode: StopTimeout, StopRunDeadline or StopInterrupt.
+	Mode      string
+	Exit      *int
+	Net, Hung bool
+	StoppedBy string
 }
 
 // What stopped a job before it could give a verdict (JobResult.Stop, and the metrics line's stop).
 const (
 	StopTimeout     = "timeout"
 	StopRunDeadline = "run-deadline"
-	// StopInterrupt is for the metrics log only: a signal ended the run while the job worked. JobResult.Stop stays
-	// empty; the run is interrupted (ErrInterrupted), not too slow.
+	// StopInterrupt: a signal ended the run while the job worked. JobResult.Stop stays empty; the run is interrupted
+	// (ErrInterrupted), not too slow.
 	StopInterrupt = "interrupt"
 )
 
-// Failure reports whether the job failed by itself: not passed, not skipped, not started, not cancelled, and not
-// stopped by a clock.
+// Facts is what the job's verdict is judged from, with the scheduler in mode. Started is the not-started mark turned
+// around, as on the metrics line; IdemError is a job idem or Docker could not run or follow, which was not stopped
+// before it started.
+func (j JobResult) Facts(mode string) sched.JobFacts {
+	f := sched.JobFacts{Mode: mode, Started: !j.NotStarted, StartFailed: j.StartFailed, Stop: j.StoppedBy, Hung: j.Hung,
+		Net: j.Net, OOM: j.Resource, IdemError: j.NotTested && !j.NotStarted, Cancelled: j.Cancelled}
+	if j.Exit != nil {
+		code := *j.Exit
+		f.Exit = &code
+	}
+	return f
+}
+
+// Verdict is Judge of the job's facts, in the mode it ran under.
+func (j JobResult) Verdict() sched.Verdict {
+	return sched.Judge(j.Facts(j.Mode))
+}
+
+// Failure reports whether the job failed by itself (sched.Judge), or was killed for memory, which is a failure of the
+// run as before 0.4 (design §4.8.6). A skipped or cancelled job never is.
 func (j JobResult) Failure() bool {
-	return !j.OK && !j.Skipped && !j.NotStarted && !j.Cancelled && j.Stop == ""
+	if j.Skipped || j.Cancelled {
+		return false
+	}
+	v := j.Verdict()
+	return v == sched.VerdictFailure || v == sched.VerdictResource
+}
+
+// couldNotRun reports whether the job is not tested because Docker could not start its container or idem or Docker
+// failed, not the command (design §7.1). A job a clock, a signal or a queue limit stopped is not one.
+func (j JobResult) couldNotRun() bool {
+	f := j.Facts(j.Mode)
+	return !j.Skipped && f.Stop == "" && !f.Cancelled && (f.StartFailed || f.IdemError) && sched.Judge(f) == sched.VerdictNotTested
+}
+
+// IdemFailed reports whether idem or Docker failed the job, not its command, so it is not tested (sched.Judge). It
+// leaves out a job whose container Docker could not start, and one a stop or a queue limit ended. A post-deploy step
+// says such a job "could not run".
+func (j JobResult) IdemFailed() bool {
+	return j.couldNotRun() && !j.StartFailed
 }
 
 // Result is a run's outcome.
@@ -175,10 +230,14 @@ type Result struct {
 	Platform string
 	Digest   string
 	Index    string
+	// Deadline is limits.run when it ended the run, else 0. A post-deploy target has no run clock, so never.
+	Deadline time.Duration
 }
 
-// Failed lists the failed jobs in config order: not skipped, not started, not cancelled and not stopped by a clock.
-// With the scheduler off, a job working when the run deadline fell, or stopped by its timeout, is failed.
+// Failed lists the failed jobs in config order: those sched.Judge finds failed by their own step, or killed for
+// memory. Never a job skipped, not started, cancelled, stopped by a clock or a signal, or one idem or Docker failed
+// whose step did not fail (IdemFailed). With the scheduler off, a job working when the run deadline fell, or stopped
+// by its timeout, is failed.
 func (r *Result) Failed(order []string) []string {
 	return r.pick(order, JobResult.Failure)
 }
@@ -198,9 +257,16 @@ func (r *Result) Cancelled(order []string) []string {
 	return r.pick(order, func(j JobResult) bool { return j.Cancelled })
 }
 
-// NotTestedError is a run in which Docker could not start a container of some job, and no job failed by itself:
-// it tested nothing it could vouch for, so it is not tested, not failed. Nothing is recorded or posted, and it
-// exits 2 (design §7.1).
+// IdemFailed lists the jobs that are not tested because idem or Docker failed them after they started (no log file,
+// outputs it could not hash) and whose own step did not fail, in config order. Beside a failure they are named here,
+// not as failed; alone they make the run's NotTestedError.
+func (r *Result) IdemFailed(order []string) []string {
+	return r.pick(order, JobResult.IdemFailed)
+}
+
+// NotTestedError is a run in which Docker could not start a container of some job, or idem or Docker failed a job
+// (no log file, outputs it could not hash), and no job failed by itself: it tested nothing it could vouch for, so it
+// is not tested, not failed. Nothing is recorded or posted, and it exits 2 (design §7.1).
 type NotTestedError struct {
 	Jobs   []string
 	Reason string // the first job's
@@ -216,30 +282,70 @@ func IsNotTested(err error) bool {
 	return errors.As(err, &nt)
 }
 
-// SlowError is a run in which a clock stopped a job (its timeout, or limits.run) and no job failed by itself, in
-// observe or enforce. How fast the job ran says how busy or slow the machine was, not whether the code works, so the
-// run is not tested: nothing is recorded or posted, and it exits 3, as a machine that stayed busy does (design §7.1).
-// A job that hangs ends here too until idem can tell a hang from a slow job; the push is still blocked.
+// SlowError is a run in which a clock stopped a job (its timeout, or limits.run), limits.run kept a job from
+// starting, or a job with the network on made no progress for its hang window, and no job failed by itself, in observe
+// or enforce. How fast the job ran says how busy or slow the machine was, and a job that can reach the network may be
+// waiting on it; neither says whether the code works, so the run is not tested: nothing is recorded or posted, and it
+// exits 3, as a machine that stayed busy does (design §4.8.6, §7.1). The push is still blocked.
 type SlowError struct {
 	Jobs []JobResult // the stopped jobs, in config order
-	// NotStarted: limits.run fell while no job worked (idem finishing a passed job, a lock wait in observe) and kept
-	// these from starting. Set only when Jobs is empty.
-	NotStarted []string
+	// Waiting: the jobs limits.run kept from starting, in config order. They waited for a lock or the machine, or were
+	// still to come in a later phase.
+	Waiting []JobResult
+	Limit   time.Duration // limits.run, when it ended the run
 }
 
+// Error says what each unfinished job was doing (design §4.8.5, §4.8.6): too slow on this machine for one its own
+// timeout stopped, out of push time for one working or waiting when the run deadline fell, no progress for one the
+// hang rule stopped with the network on.
 func (e *SlowError) Error() string {
-	var parts []string
+	var slow, late, stuck []string
 	for _, j := range e.Jobs {
-		p := j.Name + " " + j.ranWith()
-		if j.Stop == StopRunDeadline {
-			p += " when the run reached limits.run"
+		switch j.Stop {
+		case StopTimeout:
+			p := j.Name + " "
+			if j.Limit > 0 {
+				p += "reached its " + j.Limit.String() + " timeout, "
+			}
+			slow = append(slow, p+j.ranWith())
+		case StopNoProgress:
+			stuck = append(stuck, j.Name+" made no progress for "+j.Limit.String()+" with the network on")
+		default:
+			late = append(late, j.Name+" "+j.ranWith())
+		}
+	}
+	for _, j := range e.Waiting {
+		late = append(late, j.Name+" "+j.waited())
+	}
+	var parts []string
+	if len(slow) > 0 {
+		parts = append(parts, "too slow on this machine: "+strings.Join(slow, "; "))
+	}
+	if len(late) > 0 || len(slow)+len(stuck) == 0 {
+		p := "out of push time (limits.run"
+		if e.Limit > 0 {
+			p += " " + e.Limit.String()
+		}
+		p += ")"
+		if len(late) > 0 {
+			p += ": " + strings.Join(late, "; ")
 		}
 		parts = append(parts, p)
 	}
-	if len(parts) == 0 {
-		parts = append(parts, "the run reached limits.run before "+strings.Join(e.NotStarted, ", ")+" started")
+	parts = append(parts, stuck...)
+	return "not tested: " + strings.Join(parts, "; ")
+}
+
+// waited says how long a job the run's end kept from starting waited, and for what: "waited 6m10s for the e2e lock,
+// held by beta e2e @ 3f1c2ab, and never started". A job of a later phase waited for nothing: "never started".
+func (j JobResult) waited() string {
+	switch {
+	case j.Waiting != "":
+		return "waited " + roundRan(j.Duration).String() + " for " + j.Waiting + ", and never started"
+	case j.Duration > 0:
+		return "waited " + roundRan(j.Duration).String() + " and never started"
 	}
-	return "not tested: too slow on this machine: " + strings.Join(parts, "; ")
+	return "never started"
 }
 
 // Names lists the stopped jobs.
@@ -251,26 +357,37 @@ func (e *SlowError) Names() []string {
 	return out
 }
 
-// HangHint is what to add to the message when a clock stopped a job: until idem can tell a hang from a slow job, the
-// job's log is how to tell. Empty when no job was stopped (limits.run kept them from starting).
+// HangHint is what to add to the message when a clock stopped a job: a job the hang rule did not catch may still wait
+// on something (the network, or work in bursts too small to see), and its log is how to tell. Empty when no clock
+// stopped a job (limits.run kept them from starting, or the hang rule stopped them).
 func (e *SlowError) HangHint() string {
-	if e == nil || len(e.Jobs) == 0 {
+	if e == nil {
 		return ""
 	}
-	return "; if it stops on a quiet machine too, it may be hung: see its log"
-}
-
-// Stop is the run's stop for the metrics log: StopRunDeadline when limits.run stopped a job, else StopTimeout.
-func (e *SlowError) Stop() string {
-	if len(e.Jobs) == 0 {
-		return StopRunDeadline
-	}
 	for _, j := range e.Jobs {
-		if j.Stop == StopRunDeadline {
-			return StopRunDeadline
+		if j.Stop == StopTimeout || j.Stop == StopRunDeadline {
+			return "; if it stops on a quiet machine too, it may be hung: see its log"
 		}
 	}
-	return StopTimeout
+	return ""
+}
+
+// Stop is the run's stop for the metrics log: StopRunDeadline when limits.run stopped a job or kept one from starting,
+// else StopTimeout when a job's timeout stopped one, else StopNoProgress (the hang rule, with the network on).
+func (e *SlowError) Stop() string {
+	if len(e.Jobs) == 0 || len(e.Waiting) > 0 {
+		return StopRunDeadline
+	}
+	stop := StopNoProgress
+	for _, j := range e.Jobs {
+		switch j.Stop {
+		case StopRunDeadline:
+			return StopRunDeadline
+		case StopTimeout:
+			stop = StopTimeout
+		}
+	}
+	return stop
 }
 
 // IsSlow reports whether err is a *SlowError.
@@ -282,11 +399,7 @@ func IsSlow(err error) bool {
 // ranWith says how long a clock-stopped job ran and with how much CPU, out of the cores of the pool it ran in: "ran
 // 8m0s with 5.9 of 12.0 cores". It says so when a figure is unknown.
 func (j JobResult) ranWith() string {
-	ran := j.Ran.Round(time.Second)
-	if j.Ran < time.Minute {
-		ran = j.Ran.Round(100 * time.Millisecond)
-	}
-	s := "ran " + ran.String()
+	s := "ran " + roundRan(j.Ran).String()
 	u := j.Usage
 	switch {
 	case u.Samples > 0 && u.Cores > 0:
@@ -301,14 +414,22 @@ func (j JobResult) ranWith() string {
 	return s
 }
 
+// roundRan rounds a duration for a message: to the second from a minute on, else to a tenth of a second.
+func roundRan(d time.Duration) time.Duration {
+	if d < time.Minute {
+		return d.Round(100 * time.Millisecond)
+	}
+	return d.Round(time.Second)
+}
+
 // Untested is why the run tested nothing when no job failed by itself, else nil: a *NotTestedError when a job's
-// container could not start, else a *SlowError when a clock stopped a job. A real failure beside either makes the run
-// a failed run, which names only the failed jobs.
+// container could not start or idem or Docker failed a job, else a *SlowError when a clock stopped a job or limits.run
+// kept one from starting. A real failure beside either makes the run a failed run, which names only the failed jobs.
 func (r *Result) Untested(order []string) error {
 	if len(r.Failed(order)) > 0 {
 		return nil
 	}
-	jobs := r.pick(order, func(j JobResult) bool { return j.StartFailed })
+	jobs := r.pick(order, JobResult.couldNotRun)
 	if len(jobs) == 0 {
 		return r.slow(order)
 	}
@@ -321,19 +442,27 @@ func (r *Result) Untested(order []string) error {
 	return e
 }
 
-// slow is the run's *SlowError when a clock stopped a job, else nil. The caller has checked that no job failed.
+// slow is the run's *SlowError when a clock stopped a job, or limits.run kept one from starting, else nil. The caller
+// has checked that no job failed.
 func (r *Result) slow(order []string) error {
 	names := r.Slow(order)
-	if len(names) == 0 {
+	var waiting []string
+	if r.Deadline > 0 {
+		waiting = r.NotStarted(order)
+	}
+	if len(names)+len(waiting) == 0 {
 		return nil
 	}
 	by := map[string]JobResult{}
 	for _, j := range append(append([]JobResult{}, r.Jobs...), r.Live...) {
 		by[j.Name] = j
 	}
-	e := &SlowError{}
+	e := &SlowError{Limit: r.Deadline}
 	for _, n := range names {
 		e.Jobs = append(e.Jobs, by[n])
+	}
+	for _, n := range waiting {
+		e.Waiting = append(e.Waiting, by[n])
 	}
 	return e
 }
@@ -387,7 +516,9 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 }
 
 func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobResult {
-	r := JobResult{Name: job.Name, Live: job.Live, LogPath: filepath.Join(o.LogDir, job.Name+".log")}
+	// A native step runs on the host, and so can reach the network.
+	r := JobResult{Name: job.Name, Live: job.Live, LogPath: filepath.Join(o.LogDir, job.Name+".log"), Mode: o.schedMode(),
+		Net: job.Network || o.Native}
 	logf, err := os.Create(r.LogPath)
 	if err != nil {
 		r.Reason, r.NotTested = err.Error(), true
@@ -395,8 +526,9 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		return r
 	}
 	defer logf.Close()
+	waitStart := time.Now() // a job the run's end keeps from starting waited from here
 	if job.Exclusive != "" {
-		me := lock.Holder{PID: os.Getpid(), RunID: o.RunID, Repo: filepath.Base(o.Repo.Dir), Sha: o.Sha}
+		me := lock.Holder{PID: os.Getpid(), RunID: o.RunID, Repo: filepath.Base(o.Repo.Dir), Sha: o.Sha, Job: job.Name}
 		lstart := time.Now()
 		var lwhy string
 		// No run clock (a target's session): its own clock leaves the wait out, so limits.queue bounds it in observe
@@ -417,8 +549,12 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			case errors.As(err, &busy):
 				o.refuse(&r, busy)
 			case ctx.Err() != nil && o.Monitor.Enabled():
-				// The run ended while the job waited for the lock.
+				// The run ended while the job waited for the lock: the message names who held it then.
 				r.Reason, r.NotStarted = "run stopped: "+context.Cause(ctx).Error(), true
+				r.Duration, r.Waiting = time.Since(waitStart), "the "+job.Exclusive+" lock"
+				if h := lock.Held(o.LockDir, job.Exclusive); h != nil {
+					r.Waiting += ", held by " + h.Name()
+				}
 			default:
 				r.Reason = "while waiting for the " + job.Exclusive + " lock: " + err.Error()
 			}
@@ -439,7 +575,11 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		// Observe and off never wait here. Enforce waits for room, and gives up with a *load.BusyError after
 		// limits.queue: the run is refused, not failed.
 		resume := o.pause()
-		slot, err := o.Monitor.Enter(ctx, job, o.Native, func(why string) { o.View.Waiting(job.Name, why) })
+		var waiting string // what the job last waited for, should the run end first
+		slot, err := o.Monitor.Enter(ctx, job, o.Native, func(why string) {
+			waiting = load.WaitingFor(waiting, why)
+			o.View.Waiting(job.Name, why)
+		})
 		resume()
 		if err != nil {
 			var busy *load.BusyError
@@ -450,6 +590,17 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				if errors.As(err, &busy) {
 					o.refuse(&r, busy)
 					r.NotStarted = false
+				} else {
+					// The run ended while the retry waited for the machine. In enforce one memory kill is never the
+					// verdict (design §4.8.6): the job is not tested, and its reason keeps the kill.
+					r.Resource, r.StoppedBy = false, runStop(ctx)
+					if r.StoppedBy == StopRunDeadline {
+						r.Stop = StopRunDeadline
+					}
+					// A queue limit reached after another job's failure cancels it (design §4.8.5), as it would a
+					// working job: it is listed, never failed.
+					r.Cancelled, _ = o.stoppedBy(ctx)
+					r.Reason += "; the retry never started: run stopped: " + context.Cause(ctx).Error()
 				}
 			case errors.As(err, &busy):
 				o.refuse(&r, busy)
@@ -457,21 +608,22 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			default:
 				// Enter fails only when the run ended while the job waited for the machine.
 				r.Reason, r.NotStarted, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), true, true
+				r.Waiting = waiting
 			}
 			r.Duration = time.Since(start)
+			if r.NotStarted {
+				r.Duration = time.Since(waitStart)
+			}
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
 			return r
 		}
-		// In enforce, on the run clock from here to the release of the lease (design §4.8.5); waits for the lock or
-		// the machine are not. A run that ended meanwhile, or whose time was already used up, never starts the job:
-		// it is not started, not cancelled after it started.
-		endWork := o.beginWork()
+		// A run that ended meanwhile (its deadline fell as the job was admitted) never starts the job: it is not
+		// started, not cancelled after it started.
 		if attempt == 0 && o.Monitor.Enabled() && o.hasEnded(ctx) {
-			endWork()
-			slot.Done(load.JobEnd{NotStarted: true})
+			slot.Done(load.JobEnd{NotStarted: true, Net: r.Net})
 			r.Reason, r.NotStarted, r.NotTested = "run stopped: "+o.endCause(ctx).Error(), true, true
-			r.Duration = time.Since(start)
+			r.Duration, r.Waiting = time.Since(waitStart), waiting
 			fmt.Fprintf(logf, "[idem] %s\n", r.Reason)
 			o.View.Done(viewJob(r, nil))
 			return r
@@ -480,30 +632,46 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			o.View.Started(job.Name)
 			started = true
 		}
-		if a, ok := o.Monitor.Admission(job.Name); ok && a.Reduced() {
-			o.View.Note(fmt.Sprintf("%s: started with %.1f of %.1f cores (other load %.1f cores)", job.Name, a.Grant.CPU, a.Ask.CPU, a.OtherCPU))
-		}
 		killed := r.Reason // on the retry: why the first attempt was killed
 		r.OK, r.Reason, r.Resource, r.Outputs, r.NotTested, r.Cancelled = false, "", false, nil, false, false
-		stopped, timedOut, ended := false, false, false // ended: the run's end stopped the job
-		r.Stop = ""
-		limitCPU, limitMem := o.Monitor.Limits(job.Name)
+		stopped, timedOut := false, false
+		r.Stop, r.StoppedBy, r.Exit, r.Hung = "", "", nil, false
+		_, _, limitMem := o.Monitor.Limits(job.Name)
 		ran := time.Now()
 		jctx, cancel := context.WithTimeout(ctx, timeout)
+		hang := o.startHang(jctx, ex, job)
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))
-			code, err := ex.step(jctx, job, attempt*1000+i, step, logf)
+			// Each step runs under its own sctx, which the hang rule ends with errHung (design §4.8.6).
+			sctx, stopStep := context.WithCancelCause(jctx)
+			hang.stepStarted(attempt*1000+i, step, stopStep)
+			o.running.start(job.Name)
+			code, err := ex.step(sctx, job, attempt*1000+i, step, hang.log(logf))
+			o.running.end(job.Name)
+			hang.stepEnded(logf)
+			// Hung only when idem's stop ended the step: a step whose own exit reached Run first ran to its end, and its
+			// exit is the verdict (Run returns an error only when its context ended first).
+			hung := err != nil && errors.Is(context.Cause(sctx), errHung)
+			stopStep(nil)
+			// Exit is the step's own code only when the step exited by itself. After a stop idem sent it says nothing:
+			// a runner that traps SIGTERM exits 0.
+			r.Exit = nil
 			var oom *oomError
 			switch {
+			case hung:
+				// No output, CPU or disk use for the window: a failure with the network off, not tested with it on.
+				r.Hung, r.Reason = true, hungReason(hang.window(), r.Net)
+				if r.Net {
+					r.StoppedBy = StopNoProgress
+				}
 			case jctx.Err() != nil && ctx.Err() == nil:
 				r.Reason, timedOut = fmt.Sprintf("timed out after %s", timeout), true
-				r.Stop = o.clockStop(StopTimeout)
+				r.StoppedBy = StopTimeout
 			case ctx.Err() != nil:
-				r.Reason, ended = "run stopped: "+context.Cause(ctx).Error(), true
+				r.Reason = "run stopped: " + context.Cause(ctx).Error()
 				r.Cancelled, stopped = o.stoppedBy(ctx)
-				if timedOut = errors.Is(context.Cause(ctx), ErrRunDeadline); timedOut {
-					r.Stop = o.clockStop(StopRunDeadline)
-				}
+				r.StoppedBy = runStop(ctx)
+				timedOut = r.StoppedBy == StopRunDeadline
 			case errors.As(err, &oom):
 				r.Reason, r.Resource = oom.Error(), true
 			case docker.IsStartError(err):
@@ -516,20 +684,23 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 				}
 			case err != nil: // idem or Docker failed, not the command
 				r.Reason, r.NotTested = err.Error(), true
-			case code != 0:
-				r.Reason = fmt.Sprintf("exit code %d", code)
+			default:
+				r.Exit = &code
+				if code != 0 {
+					r.Reason = fmt.Sprintf("exit code %d", code)
+				}
 			}
 			if r.Reason != "" {
 				break
 			}
 		}
 		cancel()
+		hang.wait()
 		r.Ran = time.Since(ran)
 		if r.Reason == "" {
 			r.OK = true
-		} else if ctx.Err() == nil && o.failing != nil && !r.StartFailed && r.Stop == "" && !(r.Resource && o.Monitor.Enforcing()) {
-			// A failure, final (a memory kill in enforce is retried or refused): it counts from now (design §4.8.5).
-			o.failing(job.Name)
+		} else if ctx.Err() == nil {
+			o.countFailing(r)
 		}
 		r.Duration = time.Since(start)
 		if r.Reason != "" {
@@ -538,41 +709,51 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if outs, err := ex.finish(ctx, job, r.OK); err != nil {
 			fmt.Fprintf(logf, "[idem] after the job: %v\n", err)
 			if r.OK {
+				// The steps exited 0, so their exit stands: idem failing after them is not tested (sched.Judge).
 				r.OK, r.Reason, r.NotTested = false, err.Error(), true
 				if ctx.Err() != nil {
 					// The run ended while idem finished with the job: the end stops it, as it stops a working step.
-					ended = true
 					if r.Cancelled, stopped = o.stoppedBy(ctx); r.Cancelled {
 						r.Reason, r.NotTested = "run stopped: "+context.Cause(ctx).Error(), false
-					} else if errors.Is(context.Cause(ctx), ErrRunDeadline) {
-						// The deadline fell while idem finished with a job whose steps passed: stopped by the clock.
-						r.Stop, timedOut = o.clockStop(StopRunDeadline), true
+					} else {
+						// The deadline that fell while idem finished with a job whose steps passed stopped it too.
+						r.StoppedBy = runStop(ctx)
+						timedOut = r.StoppedBy == StopRunDeadline
 					}
-				} else if o.failing != nil {
-					// A failure of the job's own, final: it counts from now, before the lease is released (§4.8.5).
-					o.failing(job.Name)
+				} else {
+					o.countFailing(r)
 				}
 			}
 		} else {
 			r.Outputs = outs
 		}
-		// A container that never started is not a run of the job: its metrics line is marked, like a job the run's end
-		// kept from starting, and the learned weight leaves it out.
-		// A job a signal stopped is not tested either (design §7.1): its line says so, so the report keeps its partial
-		// work out. Only the line: the run is interrupted, not too slow.
-		lineStop := r.Stop
-		if lineStop == "" && ended && interrupted(context.Cause(ctx)) {
-			lineStop = StopInterrupt
-		}
-		slot.Done(load.JobEnd{OK: r.OK, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut, NotStarted: r.StartFailed, Stop: lineStop})
-		endWork()
-		if r.Stop != "" {
-			r.Usage = o.Monitor.Usage(job.Name)
-			var rd runDeadline
-			if r.Stop == StopRunDeadline && errors.As(context.Cause(ctx), &rd) {
-				r.Reason = fmt.Sprintf("stopped at limits.run (%s)", rd.limit)
+		// A clock stop that leaves the job not tested (observe, enforce) is labeled: too slow for its own timeout, out of
+		// push time for limits.run (SlowError). With the scheduler off it is a failure, as before §4.8, and has no label.
+		// So is a hang with the network on: no progress (design §4.8.6).
+		switch r.StoppedBy {
+		case StopTimeout, StopRunDeadline, StopNoProgress:
+			if r.Verdict() == sched.VerdictNotTested {
+				r.Stop = r.StoppedBy
 			}
-			r.Reason = fmt.Sprintf("%s, not tested: %s", r.Reason, r.ranWith())
+		}
+		// A container that never started is not a run of the job: its metrics line is marked, like a job the run's end
+		// kept from starting, and the learned weight leaves it out. A job a signal stopped is not tested either (design
+		// §7.1): its line says so, so the report keeps its partial work out; the run is interrupted, not too slow.
+		f := r.Facts(r.Mode)
+		slot.Done(load.JobEnd{OK: r.OK, Exit: f.Exit, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut,
+			NotStarted: r.StartFailed, Stop: r.StoppedBy, Net: r.Net, Hung: r.Hung, IdemErr: f.IdemError,
+			CouldNotStart: r.StartFailed, Attempt: attempt})
+		if r.Stop != "" {
+			r.Usage, r.Limit = o.Monitor.Usage(job.Name), timeout
+			if r.Stop == StopNoProgress {
+				r.Limit = hang.window() // the reason says it all: its CPU is near none by definition
+			} else {
+				var rd runDeadline
+				if r.Stop == StopRunDeadline && errors.As(context.Cause(ctx), &rd) {
+					r.Reason, r.Limit = fmt.Sprintf("stopped at limits.run (%s)", rd.limit), rd.limit
+				}
+				r.Reason = fmt.Sprintf("%s, not tested: %s", r.Reason, r.ranWith())
+			}
 		}
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
@@ -585,7 +766,6 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		p := o.Monitor.Peak(job.Name)
 		r.Fatal = &load.ResourceError{Job: job.Name, PeakMem: p.Mem, PeakCPU: p.CPU, LimitMem: limitMem, Attempts: attempt + 1, Exhausted: "memory"}
-		_ = limitCPU
 		if o.abort != nil {
 			o.abort(r.Fatal)
 		}
@@ -672,20 +852,40 @@ func (o Options) failedJobs() int {
 	return o.failures()
 }
 
-// clockStop is stop when the scheduler is on (observe or enforce), where a clock that stops a job makes it not
-// tested; "" with the scheduler off, where it stays a failure as before.
-func (o Options) clockStop(stop string) string {
+// schedMode is the scheduler mode the run's jobs are judged in: "off" with no monitor.
+func (o Options) schedMode() string {
 	if !o.Monitor.Enabled() {
-		return ""
+		return string(userconfig.Off)
 	}
-	return stop
+	return string(o.Monitor.Mode)
+}
+
+// countFailing tells the session that r failed, when Judge says so, as soon as idem knows: before it has finished
+// with the job (design §4.8.5). A memory kill counts too, except in enforce, where it is retried or refused.
+func (o Options) countFailing(r JobResult) {
+	if o.failing == nil || !r.Failure() || (r.Verdict() == sched.VerdictResource && o.Monitor.Enforcing()) {
+		return
+	}
+	o.failing(r.Name)
+}
+
+// runStop is what the run's end, which has come, stopped a working job with: StopRunDeadline for limits.run,
+// StopInterrupt for a signal, and "" for a refusal or a queue limit (the job's cancelled mark says so).
+func runStop(ctx context.Context) string {
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, ErrRunDeadline):
+		return StopRunDeadline
+	case interrupted(cause):
+		return StopInterrupt
+	}
+	return ""
 }
 
 // stoppedBy says how the run's end, which has come, stops a job that was working. cancelled: another job's queue
-// limit ended the run after a job had failed, so this job is cancelled, not failed (design §4.8.5); the run deadline
-// is a real timeout of the working job, and a failure as before. stopped: the job's metrics line carries the
-// cancelled mark, for that or a refusal. A job a refusal stops stays failed in the result (the run exits 3 and
-// nothing is posted), but a cut-short run is not a sample.
+// limit ended the run after a job had failed, so this job is cancelled, not failed (design §4.8.5). stopped: the
+// job's metrics line carries the cancelled mark, for that or a refusal: a cut-short run is not a sample. A job a
+// refusal stops has no exit and no stop, so sched.Judge makes it not tested (the run exits 3 and nothing is posted).
+// The run deadline is neither: it is the job's stop (runStop), a failure only with the scheduler off.
 func (o Options) stoppedBy(ctx context.Context) (cancelled, stopped bool) {
 	cause := context.Cause(ctx)
 	cancelled = o.Monitor.Enabled() && errors.Is(cause, ErrQueueAfterFailure)
@@ -731,17 +931,6 @@ func (e *queueAfterFailure) Error() string {
 
 func (e *queueAfterFailure) Is(target error) bool { return target == ErrQueueAfterFailure }
 
-// beginWork puts a job on the run clock; the func it returns takes it off.
-func (o Options) beginWork() func() {
-	if o.work == nil {
-		return func() {}
-	}
-	if end := o.work(); end != nil {
-		return end
-	}
-	return func() {}
-}
-
 // pause starts a wait that a target's clock leaves out; the func it returns ends it.
 func (o Options) pause() func() {
 	if o.Pause == nil {
@@ -777,22 +966,17 @@ func (e *oomError) Error() string {
 	return "killed: out of memory"
 }
 
-// idemCPUs is the whole number of cores in a container job's grant, at least 1, exposed to its steps as IDEM_CPUS
-// so a test runner's worker count follows the grant (design §4.8.4). Empty unless the scheduler enforces (observe
-// changes nothing a job can see), and always empty for a native job, which has no grant (design §4.8.7).
+// idemCPUs is the IDEM_CPUS a container job's steps get: advice on how many workers to start, set at admission from
+// the cap less the other load (design §4.8.4), never a limit. Empty unless the scheduler enforces (observe changes
+// nothing a job can see), and always empty for a native job (design §4.8.7).
 func idemCPUs(m *load.Monitor, job string, native bool) string {
-	if native || !m.Enforcing() {
+	if native {
 		return ""
 	}
-	w := m.Grant(job).CPU
-	if w <= 0 {
-		return ""
+	if n := m.IdemCPUs(job); n > 0 {
+		return strconv.Itoa(n)
 	}
-	n := int(w)
-	if n < 1 {
-		n = 1
-	}
-	return strconv.Itoa(n)
+	return ""
 }
 
 // ---- native mode -------------------------------------------------------------------------------------------
@@ -826,7 +1010,7 @@ func (n *nativeExec) step(ctx context.Context, job *config.Job, _ int, s config.
 	for k, v := range jobEnv(n.o.Config, n.o.Env, job, s, n.o.Tree) {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	// No IDEM_CPUS: a native step has no grant and no CPU quota (design §4.8.7).
+	// No IDEM_CPUS: a native step has no CPU quota (design §4.8.7).
 	err := cmd.Run()
 	if cmd.Process != nil {
 		reapGroup(cmd.Process.Pid)
@@ -1002,7 +1186,7 @@ func (c *containerExec) step(ctx context.Context, job *config.Job, i int, s conf
 		spec.Env["NODE_EXTRA_CA_CERTS"] = "/etc/idem/ca.pem"
 		spec.Env["SSL_CERT_FILE"] = "/etc/idem/ca.pem"
 	}
-	spec.CPUs, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
+	spec.CPUs, spec.CPUShares, spec.MemoryBytes = c.o.Monitor.Limits(job.Name) // zero unless the scheduler enforces
 	if n := idemCPUs(c.o.Monitor, job.Name, false); n != "" {
 		spec.Env["IDEM_CPUS"] = n
 	}

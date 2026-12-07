@@ -133,6 +133,9 @@ func validateJob(c *Config, j *Job) error {
 	if j.Exclusive != "" && !jobName.MatchString(j.Exclusive) {
 		return fmt.Errorf("%s.exclusive: lock names use a-z, 0-9 and -", at)
 	}
+	if j.Hang > 0 && j.Hang < MinHang {
+		return fmt.Errorf("%s.hang: %s is shorter than %s; use %s or longer, or off", at, j.Hang, MinHang, MinHang)
+	}
 	if j.PostDeploy && j.Live {
 		return fmt.Errorf("%s: post-deploy and live can't be combined", at)
 	}

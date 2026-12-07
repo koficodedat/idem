@@ -48,7 +48,7 @@ func (e *env) stateDir() string {
 }
 
 // A machine that stays busy refuses the run with exit 3: nothing is recorded as a failed gate or a pass, so the
-// last good record and any status stay as they were (design §4.8.5, Review Focus 6).
+// last good record and any status stay as they were (design §4.8.5).
 func TestEnforceRefusesABusyMachineWithExit3AndNoRecord(t *testing.T) {
 	e := setupEnv(t, nil, true)
 	e.commit("limits.txt")
@@ -59,7 +59,7 @@ func TestEnforceRefusesABusyMachineWithExit3AndNoRecord(t *testing.T) {
 
 	// Another idem job (this test process stays alive) holds far more than the machine has.
 	st := sched.Store{Dir: filepath.Join(e.stateDir(), "sched")}
-	h, err := st.Register(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, sched.Pool{CPU: 100000, Mem: 1 << 50})
+	h, err := st.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef"}, sched.OnHost, sched.Light, 1<<50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,17 +152,23 @@ func TestQueueLimitAfterAFailedJobRecordsAFailure(t *testing.T) {
 
 // The last line names the jobs the run's end stopped, apart from the failed ones (design §4.8.5).
 func TestStoppedNamesNotStartedAndCancelledJobs(t *testing.T) {
+	zero, one := 0, 1
 	res := &runner.Result{Jobs: []runner.JobResult{
-		{Name: "a", Reason: "exit code 1"},
+		{Name: "a", Reason: "exit code 1", Exit: &one}, // its own exit: a failure (sched.Judge)
 		{Name: "c", Cancelled: true},
 		{Name: "b", NotStarted: true, NotTested: true},
+		{Name: "g", Stop: runner.StopTimeout, StoppedBy: runner.StopTimeout}, // its timeout stopped it: not tested (design §4.8.5)
 		{Name: "d", OK: true},
+		// Its step exited 0, then idem could not hash its outputs: not tested, and listed as such beside a's failure.
+		{Name: "e", Reason: "outputs not hashed", Exit: &zero, NotTested: true},
+		// Its step exited 1 before idem failed: its own failure stands.
+		{Name: "f", Reason: "exit code 1", Exit: &one, NotTested: true},
 	}}
-	order := []string{"a", "b", "c", "d"}
-	if got := Stopped(res, order); got != "not started: b; cancelled: c" {
+	order := []string{"a", "b", "c", "d", "e", "f", "g"}
+	if got := Stopped(res, order); got != "not tested: g, e (idem failed); not started: b; cancelled: c" {
 		t.Errorf("%q", got)
 	}
-	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a"}) {
+	if got := res.Failed(order); !reflect.DeepEqual(got, []string{"a", "f"}) {
 		t.Errorf("failed %v", got)
 	}
 	if got := Stopped(&runner.Result{Jobs: []runner.JobResult{{Name: "a"}}}, order); got != "" {

@@ -20,9 +20,11 @@ import (
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/lock"
 	"github.com/koficodedat/idem/internal/postdeploy"
 	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 // Post-deploy wiring tests: real git (a bare remote reached through url.insteadOf), GitHub as an httptest server,
@@ -505,6 +507,103 @@ func TestPostDeployPausedTimeIsNotCounted(t *testing.T) {
 	res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "brief"})
 	if err != nil || res.Outcome.Exit != 0 {
 		t.Fatalf("outcome %+v err %v, want exit 0: paused time counted", res, err)
+	}
+}
+
+// laneConfig has a limits.run far shorter than its heavy post-deploy job. Target late runs the job after the gate
+// point; target early runs it first, so it is the run's first admission and waits for nothing but the lane.
+const laneConfig = `version: 1
+image:
+  ref: ghcr.io/o/r-ci
+  index: DIGEST
+  platforms: {linux/arm64: DIGEST}
+limits: {run: 100ms, queue: 1s}
+jobs:
+  a: {steps: [{run: 'true'}]}
+  e2e: {post-deploy: true, heavy: true, steps: [{run: 'sleep 0.5'}]}
+post-deploy:
+  late:
+    on: push
+    url: https://example.dev
+    steps:
+      - match: {run: 'true'}
+      - jobs: [e2e]
+  early:
+    on: push
+    url: https://example.dev
+    steps:
+      - jobs: [e2e]
+      - match: {run: 'true'}
+`
+
+// nativeOpen opens the target's workspace as a real session whose jobs run on the host: the app's own options, no
+// Docker.
+func nativeOpen(ctx context.Context, o runner.Options) (jobSession, error) {
+	o.Native = true
+	s, err := runner.Open(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Design §4.8.5, §4.9: limits.run does not apply to a target. Its job runs five times past limits.run and passes; with
+// a run clock, the deadline would have ended the target at 100ms.
+func TestPostDeployHasNoRunLimit(t *testing.T) {
+	work, sha := targetRepo(t, laneConfig)
+	hub := newTargetHub(t, sha)
+	a, out := targetApp(t, work, hub, &fakeTarget{})
+	a.openSession = nativeOpen
+	res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "late"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"idem/late pending", "idem/late success"}
+	if got := hub.sent(); res.Outcome.Exit != 0 || !slices.Equal(got, want) {
+		t.Fatalf("outcome %+v posts %v, want exit 0 and %v\n%s", res.Outcome, got, want, out)
+	}
+}
+
+// Design §4.8.5, §4.9: in enforce a heavy target job waits in the heavy lane, and the repo's limits.queue bounds the
+// wait. Another repo's e2e holds the lane for good: the target posts error "not tested: machine busy" and exits 3.
+func TestPostDeployHeavyJobWaitsInTheLaneThenMachineBusy(t *testing.T) {
+	work, sha := targetRepo(t, laneConfig)
+	if err := os.WriteFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "idem", "config.yml"), []byte("scheduler: enforce\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hub := newTargetHub(t, sha)
+	a, out := targetApp(t, work, hub, &fakeTarget{})
+	a.openSession = nativeOpen
+	mem := int64(8 << 30)
+	a.sample = func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: mem}, VMCap: sched.Pool{CPU: 12, Mem: mem}, MemPressure: 2}, nil
+	}
+	h, err := sched.Store{Dir: filepath.Join(a.StateDir, "sched")}.RegisterLane(
+		lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef", Job: "e2e"}, sched.OnHost, sched.Heavy, 1<<30, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Release)
+	start := time.Now()
+	res, err := a.PostDeploy(context.Background(), PostDeployOptions{Target: "early"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"idem/early pending", "idem/early error"}
+	if got := hub.sent(); res.Outcome.Exit != 3 || !slices.Equal(got, want) {
+		t.Fatalf("outcome %+v posts %v, want exit 3 and %v\n%s", res.Outcome, got, want, out)
+	}
+	hub.mu.Lock()
+	desc := hub.posts[1]["description"]
+	hub.mu.Unlock()
+	if !strings.HasSuffix(desc, " post-deploy=early not tested: machine busy") {
+		t.Errorf("description %q", desc)
+	}
+	if took := time.Since(start); took < time.Second || !strings.Contains(res.Outcome.Reason, "heavy lane behind gamma e2e") {
+		t.Errorf("after %s: reason %q, want a wait of limits.queue (1s) for the heavy lane", took, res.Outcome.Reason)
+	}
+	if rec := onlyRun(t, a, sha); rec.OK || len(rec.Failed) != 0 {
+		t.Errorf("record %+v", rec)
 	}
 }
 

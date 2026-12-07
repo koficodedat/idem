@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -14,6 +16,63 @@ import (
 // Ported from beta scripts/local-ci/lock.test.ts.
 
 func pidAlive(h Holder) bool { return h.PID == os.Getpid() || h.PID == 1 }
+
+// AcquireEvery retries at its own interval: the scheduler's admit lock is held for a few file reads, so its waiters
+// retry every 50 ms instead of every second (a wait for admission counts against limits.run, design §4.8.5).
+func TestAcquireEveryRetriesAtItsInterval(t *testing.T) {
+	dir := t.TempDir()
+	rel, err := Acquire(context.Background(), dir, "admit", Holder{PID: os.Getpid(), RunID: "a"}, pidAlive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tried := make(chan struct{})
+	var once sync.Once
+	type got struct {
+		at  time.Time
+		err error
+	}
+	done := make(chan got, 1)
+	go func() {
+		rel2, err := AcquireEvery(context.Background(), dir, "admit", Holder{PID: os.Getpid(), RunID: "b"}, pidAlive,
+			func(string) { once.Do(func() { close(tried) }) }, 20*time.Millisecond)
+		done <- got{time.Now(), err}
+		if rel2 != nil {
+			rel2()
+		}
+	}()
+	<-tried // the waiter found the lock held and now sleeps its interval
+	released := time.Now()
+	rel()
+	g := <-done
+	if g.err != nil {
+		t.Fatal(g.err)
+	}
+	if d := g.at.Sub(released); d > 500*time.Millisecond {
+		t.Errorf("took the lock %s after it was released, want about 20 ms", d)
+	}
+}
+
+// Design §4.8.5: a job still waiting for a lock when the run ends names who holds it, as "beta e2e @ 3f1c2ab".
+func TestHeldNamesTheHolder(t *testing.T) {
+	dir := t.TempDir()
+	if h := Held(dir, "e2e"); h != nil {
+		t.Errorf("no lock: %+v", h)
+	}
+	rel, err := Acquire(context.Background(), dir, "e2e", Holder{PID: os.Getpid(), RunID: "R", Repo: "beta", Job: "e2e", Sha: "3f1c2ab9d0"}, pidAlive, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	h := Held(dir, "e2e")
+	if h == nil || h.Name() != "beta e2e @ 3f1c2ab" {
+		t.Errorf("holder %+v", h)
+	}
+	for want, h := range map[string]Holder{"another run": {}, "gamma": {Repo: "gamma"}, "gamma @ deadbee": {Repo: "gamma", Sha: "deadbeef"}} {
+		if got := h.Name(); got != want {
+			t.Errorf("%+v: %q, want %q", h, got, want)
+		}
+	}
+}
 
 func TestStaleReason(t *testing.T) {
 	now := time.Now()
@@ -113,6 +172,95 @@ func TestAcquireReplacesStaleLock(t *testing.T) {
 	defer release()
 	if len(notes) == 0 || !strings.Contains(notes[0], "removed a stale e2e lock") {
 		t.Errorf("notes %v", notes)
+	}
+}
+
+// sleepGroup starts `sleep 30` as the leader of its own process group, killed with the test.
+func sleepGroup(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); <-exited })
+	return cmd.Process.Pid
+}
+
+func groupLives(pgid int) bool { return syscall.Kill(-pgid, 0) == nil }
+
+// Design §4.8.7: an `idem lock --heavy` holder whose idem is gone is stale whatever its process group does: the
+// command's timeout died with idem. The next waiter for the lock stops the group, then takes the lock. A plain
+// holder's lock is held while its group lives, as before.
+func TestHeavyHolderGoneStopsItsGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts process groups")
+	}
+	old := groupGrace
+	groupGrace = 100 * time.Millisecond
+	t.Cleanup(func() { groupGrace = old })
+	// The holder rule `idem lock` uses: its pid, or a member of its command's process group.
+	alive := func(h Holder) bool { return pidAlive(h) || (h.PGID > 0 && groupLives(h.PGID)) }
+
+	plain := t.TempDir()
+	pg := sleepGroup(t)
+	writeHolder(t, plain, Holder{PID: 1 << 30, PGID: pg, RunID: "gone", Since: time.Now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if release, err := Acquire(ctx, plain, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, alive, nil); err == nil {
+		release()
+		t.Fatal("took a plain lock whose command still runs")
+	}
+	if !groupLives(pg) {
+		t.Error("stopped a plain holder's group")
+	}
+
+	heavy := t.TempDir()
+	hg := sleepGroup(t)
+	writeHolder(t, heavy, Holder{PID: 1 << 30, PGID: hg, PGIDAt: time.Now(), RunID: "gone", Heavy: true, Since: time.Now()})
+	var notes []string
+	hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer hcancel()
+	release, err := Acquire(hctx, heavy, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, alive, func(s string) { notes = append(notes, s) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if groupLives(hg) {
+		t.Error("the heavy holder's group still runs")
+	}
+	if len(notes) == 0 || !strings.Contains(notes[0], "removed a stale e2e lock (pid 1073741824 has exited; its command's process group was stopped)") {
+		t.Errorf("notes %q", notes)
+	}
+}
+
+// A heavy holder whose idem lives keeps its lock.
+func TestHeavyHolderAliveKeepsItsLock(t *testing.T) {
+	dir := t.TempDir()
+	writeHolder(t, dir, Holder{PID: os.Getpid(), PGID: 1 << 30, RunID: "other", Heavy: true, Since: time.Now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if release, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, pidAlive, nil); err == nil {
+		release()
+		t.Fatal("took a lock whose heavy holder lives")
+	}
+}
+
+// A holder with no commit (`idem lock`) is named without " @ ".
+func TestWaitNoteSkipsAnEmptySha(t *testing.T) {
+	dir := t.TempDir()
+	writeHolder(t, dir, Holder{PID: 1, RunID: "other", Repo: "alpha", Since: time.Now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	var notes []string
+	if release, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid(), RunID: "me"}, pidAlive, func(s string) { notes = append(notes, s) }); err == nil {
+		release()
+		t.Fatal("took a held lock")
+	}
+	if len(notes) == 0 || !strings.HasPrefix(notes[0], "waiting for e2e (alpha, pid 1, ") {
+		t.Errorf("notes %q", notes)
 	}
 }
 

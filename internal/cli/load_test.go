@@ -35,7 +35,7 @@ func TestReportReadsTheMetricsLog(t *testing.T) {
 			} `json:"jobs"`
 		} `json:"repos"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Version != 1 || len(r.Repos) != 1 || r.Repos[0].Jobs[0].Runs != 3 || r.Repos[0].Jobs[0].P50 != 500 {
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Version != 2 || len(r.Repos) != 1 || r.Repos[0].Jobs[0].Runs != 3 || r.Repos[0].Jobs[0].P50 != 500 {
 		t.Fatalf("%v: %s", err, out.String())
 	}
 	out.Reset()

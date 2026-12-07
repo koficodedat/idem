@@ -11,8 +11,6 @@ type Pool struct {
 	Mem int64
 }
 
-func (p Pool) add(q Pool) Pool { return Pool{CPU: p.CPU + q.CPU, Mem: p.Mem + q.Mem} }
-
 // sub is p − q, never below zero in either dimension.
 func (p Pool) sub(q Pool) Pool {
 	r := Pool{CPU: p.CPU - q.CPU, Mem: p.Mem - q.Mem}
@@ -57,9 +55,13 @@ const (
 type Lease struct {
 	ID, Repo, Sha, Job string
 	Place              Place
-	// Ask is what the job wanted and Grant what it was admitted for (design §4.8.3). Weight is kept in the file as
-	// the grant, so an older idem that reads only Weight counts the lease correctly; a lease with only a Weight
-	// is read as both ask and grant.
+	// Lane is the lane the job holds (design §4.8.1). A lease written before 0.4 has none; LaneOfLegacy reads it.
+	Lane Lane `json:",omitempty"`
+	// Quota is a heavy container job's CPU quota in cores; zero for any other lease.
+	Quota float64 `json:",omitempty"`
+	// Ask is what a 0.3 job wanted and Grant what it was admitted for. A 0.4 lease leaves both zero and writes Weight
+	// as {its quota, or 1 core; its memory ask}, so an idem 0.3, which reads Weight when Ask and Grant are zero,
+	// counts a heavy lease at the cap. A lease with only a Weight is read as both ask and grant.
 	Ask, Grant Pool
 	Weight     Pool
 	Admitted   time.Time // for the ramp window

@@ -41,7 +41,7 @@ func TestRealContainerPastItsTimeoutIsNotTested(t *testing.T) {
 	sha := e.mustGit("rev-parse", "HEAD")
 
 	code, out := e.idemRun("scheduler: observe\n")
-	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: sleepy ran 2") || strings.Contains(out, "FAILED") {
+	if code != 3 || !strings.Contains(out, "not tested: too slow on this machine: sleepy reached its 2s timeout, ran 2") || strings.Contains(out, "FAILED") {
 		t.Fatalf("idem run exited %d, want 3 and not tested\n%s", code, out)
 	}
 	if gh.count() != 0 {

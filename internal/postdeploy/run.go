@@ -51,7 +51,7 @@ type Input struct {
 
 // Outcome is how an attempt ended (design §4.9 Outcome and exit codes).
 type Outcome struct {
-	Exit int // 0 success, 1 failure, 2 not tested, 3 machine busy
+	Exit int // 0 success, 1 failure, 2 not tested, 3 machine busy, too slow on this machine or no progress
 	// State is the last status this attempt posted: success, failure or error, pending when the final post failed
 	// or was superseded, "" when nothing was posted.
 	State  string
@@ -82,10 +82,17 @@ type verdict struct {
 
 func notTested(reason string) verdict { return verdict{exit: 2, state: "error", reason: reason} }
 
-// tooSlow is a step a job's own timeout stopped, with no job failing by itself: error, not tested, exit 3, as a
-// machine that stayed busy (design §4.9). The machine's speed is not a verdict on the site.
-func tooSlow(se *runner.SlowError) verdict {
-	return verdict{exit: 3, state: "error", reason: "too slow on this machine", detail: se.Error()}
+// slowVerdict is a step that a job's own timeout, or the hang rule with the network on, stopped, with no job failing
+// by itself: error, not tested, exit 3, as a machine that stayed busy (design §4.9). A timeout says how fast the
+// machine was: "too slow on this machine". A hang with the network on may be a wait on something outside: "no
+// progress". With both, the timeout names it, as in the run's metrics stop (SlowError.Stop). Neither is a verdict on
+// the site.
+func slowVerdict(se *runner.SlowError) verdict {
+	reason := "too slow on this machine"
+	if se.Stop() == runner.StopNoProgress {
+		reason = "no progress"
+	}
+	return verdict{exit: 3, state: "error", reason: reason, detail: se.Error()}
 }
 
 func busy(err error) verdict {

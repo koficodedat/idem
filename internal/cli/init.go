@@ -36,12 +36,8 @@ func newInit() *cobra.Command {
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			minIdem := strings.TrimSuffix(version.Version, "-dev")
-			if minIdem == "0.0.0" {
-				minIdem = "0.1.0"
-			}
 			actionSha := resolveActionSha(cmd)
-			files, err := d.Files(minIdem, actionSha, strings.TrimSuffix(version.Version, "-dev"))
+			files, err := d.Files(initMinimum(version.Version), actionSha, strings.TrimSuffix(version.Version, "-dev"))
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
@@ -111,4 +107,14 @@ func resolveActionSha(cmd *cobra.Command) string {
 	}
 	fmt.Fprintln(cmd.ErrOrStderr(), "idem: warning: the workflows reference koficodedat/idem actions at main; pin them to a release commit")
 	return "main"
+}
+
+// initMinimum is the `idem:` minimum idem init writes for idem version v: v itself, or for an unversioned
+// development build 0.4.0, the first release that reads every key the template writes (`heavy:`).
+func initMinimum(v string) string {
+	m := strings.TrimSuffix(v, "-dev")
+	if m == "0.0.0" {
+		m = "0.4.0"
+	}
+	return m
 }

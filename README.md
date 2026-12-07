@@ -56,7 +56,7 @@ may start a job with fewer cores than it asked for). The hang rule below is new 
   heavy when its runs usually take at least 600 core-seconds of CPU (an e2e suite); `heavy: false` keeps it light. Heavy jobs from every repo and worktree wait in one FIFO. A heavy
   container gets a CPU quota at the ceiling (10.2 cores on a 12-CPU Docker VM at 85%) and a lower CPU weight.
 - **Light jobs never wait for CPU** (install, lint, typecheck, most unit suites). They do not wait for the heavy
-  lane; they start when their memory fits and the light jobs ahead of them have started. Under contention they have
+  lane (except while a job that needs the whole machine's memory is draining it); they start when their memory fits and the light jobs ahead of them have started. Under contention they have
   CPU priority: the heavy job runs at a lower CPU weight, so a light job that needs only a few cores gets them. That
   is a priority, not a share: a heavy job with many threads still uses more cores than a light job with few.
 - **Memory decides admission**, as before: no more than 85% of each pool, other programs' memory counted, a job whose
@@ -69,8 +69,9 @@ may start a job with fewer cores than it asked for). The hang rule below is new 
 In `observe` and `enforce` a job stopped by its own `timeout` or by `limits.run` is **not tested**, not failed: how
 long a job takes says how busy the machine was, not whether the code works. With no job failing by itself, the push
 is blocked with exit 3 ("not tested: too slow on this machine: e2e reached its 8m0s timeout, ran 8m0s with 5.9 of
-12.0 cores", or "not tested: out of push time: e2e waited 6m10s for the e2e lock"), nothing is recorded or posted,
-and an earlier status stands; push again when the machine is quieter. A job with no output and no CPU use for 3
+12.0 cores", or "not tested: out of push time (limits.run 9m0s): e2e waited 6m10s for the e2e lock, held by beta e2e
+@ 3f1c2ab, and never started"), nothing is recorded or posted,
+and an earlier status stands; push again when the machine is quieter. A job with no output, CPU or disk use for 3
 minutes (`hang:` per job, or `hang: off`) is **hung**: a failure when the job has no network, not tested when it has
 (it may be waiting on the network). A busy job with no output is not hung. A run interrupted by Ctrl-C, SIGTERM or
 SIGHUP is not tested either (exit 2, nothing recorded or posted). With `scheduler: off` a timeout is a failure, as
@@ -84,7 +85,8 @@ idem report --since 7d  # per repo and job: lane, durations, CPU work, not-teste
 `~/.config/idem/config.yml` (all optional): `scheduler: off|observe|enforce` (default `observe`), `ceiling: 85`,
 `queue: 15m`, `heavy-lane: 1`. In `.idem.yml` a job may set `heavy: true|false`, `hang: 3m|off` and
 `weight: {mem: 4g}` (the `cpu` part of `weight` is ignored since 0.4). `idem lock <name> --heavy --mem 4g -- cmd`
-does the same for a host command. Design §4.8.
+does the same for a host command, with a timeout (`--timeout`, default 5m, under 6h): at it idem stops the command's
+process group and exits 3. Design §4.8.
 
 ## Post-deploy targets
 
@@ -136,6 +138,10 @@ files, not git. While you try a new target, set a low `timeout`: `match` polls e
   commit. `expect: {ok: true}` adds that each listed top-level field equals its value, with its JSON type (`true`,
   not `"true"`; numbers by exact value). A health endpoint with no JSON shows nothing about the commit; check its
   status with `wait: {url: …}`.
+- **Silent steps (idem 0.4):** the hang rule applies in `observe` too. A job with no network that is silent for 3m on
+  purpose now fails: set `hang:` (which raises `idem:` to 0.4). A post-deploy `run:` step silent for 3m ends the
+  target as `not tested: no progress`; wait for a URL with `wait: {url: …}`, or move the step into a job with
+  `hang:`.
 
 - **Guards:** the working tree is clean. A `pull_request` target needs HEAD to be the head of one open PR into the
   default branch, the branch to contain `origin/<default>`, and a trusted `idem` success on HEAD. A `push` target needs

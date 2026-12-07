@@ -132,3 +132,16 @@ func TestParseDuration(t *testing.T) {
 		}
 	}
 }
+
+// Minimum reads `idem:` alone, so a config with keys this idem does not know still names the idem it needs.
+func TestMinimumReadsOnlyTheIdemKey(t *testing.T) {
+	for _, c := range []struct{ yaml, want string }{
+		{"version: 1\nidem: 99.0.0\njobs: {a: {later: true, steps: [{run: x}]}}\n", "99.0.0"},
+		{"version: 1\njobs: {a: {steps: [{run: x}]}}\n", ""},
+		{"idem: [", ""},
+	} {
+		if got := Minimum([]byte(c.yaml)); got != c.want {
+			t.Errorf("Minimum(%q) = %q, want %q", c.yaml, got, c.want)
+		}
+	}
+}

@@ -27,6 +27,12 @@ type Holder struct {
 	Sha   string    `json:"sha"`
 	Job   string    `json:"job,omitempty"` // the scheduler's lease and ticket holders name their job (design §4.8)
 	Since time.Time `json:"since"`
+	// Heavy marks an `idem lock --heavy` holder: its lock lives only while its idem does, since the command's
+	// timeout dies with idem, and a waiter stops the group it leaves (design §4.8.7). Set on lock files only.
+	Heavy bool `json:"heavy,omitempty"`
+	// PGIDAt is when PGID was recorded, after the group's leader started: a leader that started later is another
+	// process that reuses the number, and its group is never signaled (OwnsGroup).
+	PGIDAt time.Time `json:"pgidAt,omitzero"`
 }
 
 const (
@@ -54,7 +60,13 @@ func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) s
 	if !alive(*h) {
 		return fmt.Sprintf("pid %d has exited and none of its containers is running", h.PID)
 	}
-	if h.Since.IsZero() || now.Sub(h.Since) > PIDReuse {
+	// A holder's age counts from when its command started (PGIDAt, `idem lock`), when known: Since is stamped when the
+	// lock is taken, before any wait for the machine, and the command's timeout counts from its start.
+	at := h.Since
+	if !h.PGIDAt.IsZero() {
+		at = h.PGIDAt
+	}
+	if at.IsZero() || now.Sub(at) > PIDReuse {
 		return fmt.Sprintf("pid %d has held it for over 6 hours (its pid was probably reused)", h.PID)
 	}
 	return ""
@@ -64,8 +76,15 @@ func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) s
 func Path(dir, name string) string { return filepath.Join(dir, name+".lock") }
 
 // Acquire waits for the lock and takes it. It returns a release function, or ctx's error if ctx ends first.
-// note, when non-nil, receives progress lines ("waiting for e2e …", "removed a stale lock …").
+// note, when non-nil, receives progress lines ("waiting for e2e …", "removed a stale lock …"). While the lock is held
+// it tries again every second.
 func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note func(string)) (func(), error) {
+	return AcquireEvery(ctx, dir, name, me, alive, note, pollEvery)
+}
+
+// AcquireEvery is Acquire that tries again every poll while the lock is held: shorter for a lock held only briefly,
+// such as the scheduler's admit lock, whose waiters' time counts against limits.run (design §4.8.5).
+func AcquireEvery(ctx context.Context, dir, name string, me Holder, alive Alive, note func(string), poll time.Duration) (func(), error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -107,6 +126,24 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 		}
 		raw, _ := os.ReadFile(file)
 		holder := parse(raw)
+		if heavyGone(holder) {
+			// The holder's idem is gone and with it the command's timeout: the lock is stale whatever its group does.
+			// The group is stopped only while it is still the one the holder recorded; one that is not (gone, another
+			// user's, a reused number, this process's own) is left alone.
+			why := fmt.Sprintf("pid %d has exited", holder.PID)
+			if OwnsGroup(holder.PGID, holder.PGIDAt) {
+				ReapGroupCtx(ctx, holder.PGID, holder.PGIDAt, groupGrace)
+				if OwnsGroup(holder.PGID, holder.PGIDAt) {
+					sleep(ctx, retryEvery) // a member outlived the reap, or ctx ended; try again
+					continue
+				}
+				why += "; its command's process group was stopped"
+			}
+			if removeStale(file, inode(st), raw) {
+				note(fmt.Sprintf("removed a stale %s lock (%s)", name, why))
+			}
+			continue
+		}
 		if why := StaleReason(holder, time.Now(), alive, time.Since(st.ModTime())); why != "" {
 			if removeStale(file, inode(st), raw) {
 				note(fmt.Sprintf("removed a stale %s lock (%s)", name, why))
@@ -118,12 +155,16 @@ func Acquire(ctx context.Context, dir, name string, me Holder, alive Alive, note
 		if now := time.Now(); lastNote.IsZero() || now.Sub(lastNote) >= remindEvery {
 			who := "a run starting up"
 			if holder != nil {
-				who = fmt.Sprintf("%s @ %s, pid %d", holder.Repo, short(holder.Sha), holder.PID)
+				who = holder.Repo
+				if holder.Sha != "" {
+					who += " @ " + short(holder.Sha)
+				}
+				who += fmt.Sprintf(", pid %d", holder.PID)
 			}
 			note(fmt.Sprintf("waiting for %s (%s, %s so far)", name, who, time.Since(started).Round(time.Second)))
 			lastNote = now
 		}
-		sleep(ctx, pollEvery)
+		sleep(ctx, poll)
 	}
 }
 
@@ -133,6 +174,31 @@ func parse(raw []byte) *Holder {
 		return nil
 	}
 	return &h
+}
+
+// Held is the holder lock name under dir records now, or nil when it is free or its file can't be read. A job still
+// waiting for the lock when its run ends names it (design §4.8.5).
+func Held(dir, name string) *Holder {
+	raw, err := os.ReadFile(Path(dir, name))
+	if err != nil {
+		return nil
+	}
+	return parse(raw)
+}
+
+// Name names the holder for a message: "beta e2e @ 3f1c2ab", its repo, job and commit as far as it records them.
+func (h Holder) Name() string {
+	s := h.Repo
+	if s == "" {
+		s = "another run"
+	}
+	if h.Job != "" {
+		s += " " + h.Job
+	}
+	if h.Sha != "" {
+		s += " @ " + short(h.Sha)
+	}
+	return s
 }
 
 var lockName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
@@ -240,7 +306,8 @@ func short(sha string) string {
 	return sha
 }
 
-// SetPGID records a host command's process group in the lock this process holds (idem lock).
+// SetPGID records a host command's process group in the lock this process holds (idem lock), and when: call it only
+// after the command started, so its leader started before the record (OwnsGroup).
 func SetPGID(dir, name string, pgid int) error {
 	file := Path(dir, name)
 	unlock, err := guard(file)
@@ -256,7 +323,7 @@ func SetPGID(dir, name string, pgid int) error {
 	if h == nil || h.PID != os.Getpid() {
 		return errors.New("lock is not held by this process")
 	}
-	h.PGID = pgid
+	h.PGID, h.PGIDAt = pgid, time.Now().UTC()
 	b, _ := json.Marshal(h)
 	tmp := privateName(file, "pgid")
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
@@ -265,10 +332,106 @@ func SetPGID(dir, name string, pgid int) error {
 	return os.Rename(tmp, file)
 }
 
-// ReapGroup stops whatever is left of a process group: SIGTERM, SIGKILL after grace, and returns once no member
-// remains (or after grace+5s). A lock protecting the group's work is released only after this returns.
+// groupGrace is how long a gone heavy holder's group gets between SIGTERM and SIGKILL.
+var groupGrace = 10 * time.Second
+
+// heavyGone reports an `idem lock --heavy` holder whose idem process is gone while its command's process group
+// may live on: stale whatever the group does (design §4.8.7).
+func heavyGone(h *Holder) bool {
+	if h == nil || !h.Heavy || h.PGID <= 0 || h.PID <= 0 {
+		return false
+	}
+	err := syscall.Kill(h.PID, 0)
+	return err != nil && !errors.Is(err, syscall.EPERM)
+}
+
+// killFn sends signals to processes and groups; tests replace it to see what would be sent. startOf reads a process's
+// start time.
+var (
+	killFn  = syscall.Kill
+	startOf = procStart
+)
+
+// leaderMargin allows for the clocks a leader's start time and a record's time are read from.
+const leaderMargin = time.Second
+
+// StartedAfter reports whether live process pid started after at (beyond leaderMargin), and whether its start time
+// could be read at all. A record a process wrote at at names a reused pid when the pid's process started after it.
+// Both times are wall-clock, so a machine asleep in between changes nothing.
+func StartedAfter(pid int, at time.Time) (after, known bool) {
+	start, ok := startOf(pid)
+	if !ok {
+		return false, false
+	}
+	return start.After(at.Add(leaderMargin)), true
+}
+
+// OwnsGroup reports whether process group pgid is still the group idem recorded at recorded, so that idem may signal
+// it. Never: a pgid of 1 or less (kill(-1) signals every process the user owns), this process's own group or pid, the
+// parent's group (the shell or git running idem), a record with no time, a group with no member (ESRCH), a group
+// only another user's processes are in (EPERM: never ours, and it cannot be stopped), or a group whose leader started
+// after the record (the number was reused), or whose leader has exited where start times can be read (it cannot be
+// told from a reused number).
+func OwnsGroup(pgid int, recorded time.Time) bool {
+	if pgid <= 1 || recorded.IsZero() || pgid == syscall.Getpgrp() || pgid == os.Getpid() {
+		return false
+	}
+	if parent, err := syscall.Getpgid(os.Getppid()); err == nil && pgid == parent {
+		return false
+	}
+	if killFn(-pgid, 0) != nil {
+		return false
+	}
+	// Where a live process's start time can be read (startKnown), an unknown one means the leader has exited, and
+	// then the group may be a reused number whose new leader exited (`cat log | less` once cat is gone): never ours.
+	// The cost: a gone holder's own leftovers whose leader has exited are not stopped. Its lease and lock are still
+	// dropped and the slot freed: a leak, never a wrong kill.
+	start, ok := startOf(pgid)
+	if !ok {
+		return !startKnown
+	}
+	return !start.After(recorded.Add(leaderMargin))
+}
+
+// ReapGroupCtx stops a group idem recorded at recorded and that a holder left behind: SIGTERM, then SIGKILL after
+// grace or as soon as ctx ends, and returns once the group is no longer the recorded one (gone), or after grace+5s,
+// or once ctx has ended and SIGKILL was sent. Before each signal it checks OwnsGroup again, so it never signals a
+// group that is not the recorded one.
+func ReapGroupCtx(ctx context.Context, pgid int, recorded time.Time, grace time.Duration) {
+	if !OwnsGroup(pgid, recorded) {
+		return
+	}
+	_ = killFn(-pgid, syscall.SIGTERM)
+	killAt := time.Now().Add(grace)
+	giveUp := killAt.Add(5 * time.Second)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if !OwnsGroup(pgid, recorded) {
+			return
+		}
+		if ended := ctx.Err() != nil; ended || time.Now().After(killAt) {
+			_ = killFn(-pgid, syscall.SIGKILL)
+			if ended {
+				return
+			}
+		}
+		if time.Now().After(giveUp) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick.C:
+		}
+	}
+}
+
+// ReapGroup stops whatever is left of this process's own command's group (idem lock, after the command's leader
+// exited): SIGTERM, SIGKILL after grace, and returns once no member remains (or after grace+5s). A lock protecting
+// the group's work is released only after this returns. A group someone else recorded is stopped with
+// ReapGroupCtx, which checks it is still the recorded one.
 func ReapGroup(pgid int, grace time.Duration) {
-	if pgid <= 0 || syscall.Kill(-pgid, 0) != nil {
+	if pgid <= 1 || pgid == syscall.Getpgrp() || syscall.Kill(-pgid, 0) != nil {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)

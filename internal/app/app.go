@@ -93,9 +93,36 @@ func (a *App) Config(sha string) (*config.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
 	}
-	c, err := config.Parse(data)
+	c, err := ParseConfig(data, a.Version)
 	if err != nil {
 		return nil, fmt.Errorf("%s at %s: %w", config.FileName, short(sha), err)
+	}
+	return c, nil
+}
+
+// ParseConfig parses a .idem.yml for idem version v. When the strict decode fails it reads the `idem:` minimum
+// alone first: a config written for a newer idem may use keys this one does not know, so it asks for the upgrade
+// instead of naming the key (design §5).
+func ParseConfig(data []byte, v string) (*config.Config, error) {
+	c, err := config.Parse(data)
+	if err != nil {
+		if verr := checkMinimum(v, config.Minimum(data)); verr != nil {
+			return nil, verr
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// LoadConfig is ParseConfig of the file at path, for the commands that read the working tree's .idem.yml.
+func LoadConfig(path, v string) (*config.Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := ParseConfig(data, v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
 }
@@ -105,11 +132,16 @@ var ErrTooOld = errors.New("idem is too old for this commit")
 
 // CheckVersion refuses an idem older than the config's minimum (design §5). Development builds pass.
 func (a *App) CheckVersion(c *config.Config) error {
-	if c.Idem == "" || strings.HasSuffix(a.Version, "-dev") {
+	return checkMinimum(a.Version, c.Idem)
+}
+
+// checkMinimum refuses idem version v when it is older than minimum. Development builds and no minimum pass.
+func checkMinimum(v, minimum string) error {
+	if minimum == "" || strings.HasSuffix(v, "-dev") {
 		return nil
 	}
-	if semver.Compare("v"+a.Version, "v"+c.Idem) < 0 {
-		return fmt.Errorf("%w: it needs idem %s or newer, this is %s. Upgrade: brew upgrade koficodedat/tap/idem", ErrTooOld, c.Idem, a.Version)
+	if semver.Compare("v"+v, "v"+minimum) < 0 {
+		return fmt.Errorf("%w: it needs idem %s or newer, this is %s. Upgrade: brew upgrade koficodedat/tap/idem", ErrTooOld, minimum, v)
 	}
 	return nil
 }
@@ -207,7 +239,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	if runErr != nil && ctx.Err() != nil && !runner.IsPrecondition(runErr) {
 		// A signal ended the run (Ctrl-C, SIGTERM, SIGHUP): it tested nothing. Nothing is recorded or posted, so it
 		// never blocks attest for the sha and an earlier status stands (design §7.1). The metrics log hears of it.
-		mon.Finish(load.RunEnd{NotTested: true, Stop: runner.StopInterrupt, Passed: passed, Total: len(res.Jobs) + len(res.Live),
+		mon.Finish(load.RunEnd{Stop: runner.StopInterrupt, Passed: passed, Total: len(res.Jobs) + len(res.Live),
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, fmt.Errorf("%w (%v): not tested", runner.ErrInterrupted, context.Cause(ctx))
 	}
@@ -216,7 +248,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		// pass or another machine's status stands. Only the measurement log hears of it. A queue limit reached
 		// after a job had failed is not a refusal: that run is recorded and posted as the failure it is.
 		var resErr *load.ResourceError
-		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live),
+		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live),
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
@@ -224,10 +256,11 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		// No job failed by itself, and Docker could not start a job's container or a clock (a job's timeout, limits.run)
 		// stopped one: the run is not tested, not failed. Like a precondition, nothing is recorded or posted, so an
 		// earlier status stands (design §7.1).
+		// Untested names the jobs limits.run kept from starting, and what each waited for (design §4.8.5).
 		u := res.Untested(c.JobOrder)
 		if u == nil && errors.Is(runErr, runner.ErrRunDeadline) && mon.Enabled() && len(res.Failed(c.JobOrder)) == 0 {
-			// limits.run fell while no job worked (a lock wait in observe, a phase that never started): no job failed.
-			u = &runner.SlowError{NotStarted: notStarted}
+			// limits.run ended the run and no job failed, though none is listed as stopped or not started.
+			u = &runner.SlowError{Limit: res.Deadline}
 		}
 		if u != nil {
 			runErr = u
@@ -257,15 +290,11 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		if slow != nil {
 			stop = slow.Stop()
 		}
-		mon.Finish(load.RunEnd{NotTested: true, Stop: stop, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
+		mon.Finish(load.RunEnd{Stop: stop, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
 	if mon.Enabled() {
-		resource := false
-		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
-			resource = resource || j.Resource
-		}
-		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
+		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Passed: passed,
 			Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		rec.HostBusy = mon.HostBusy()
 	}
@@ -308,24 +337,27 @@ func withSched(j record.JobRec, mon *load.Monitor) record.JobRec {
 	p := mon.Peak(j.Name)
 	j.PeakCPU, j.PeakMem = p.CPU, p.Mem
 	if a, ok := mon.Admission(j.Name); ok {
-		j.AskCPU, j.OtherCPU, j.QueueMs = a.Ask.CPU, a.OtherCPU, a.QueueMs
-		if a.Limited {
-			j.GrantCPU = a.Grant.CPU
-		}
+		// QuotaCPU is the --cpus the container ran under: a heavy container's quota in enforce, else none.
+		j.Lane, j.QuotaCPU, j.IdemCPUs, j.OtherCPU, j.QueueMs = string(a.Lane), a.Quota, a.IdemCPUs, a.OtherCPU, a.QueueMs
 	}
 	return j
 }
 
 func jobRec(j runner.JobResult) record.JobRec {
-	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop}
+	return record.JobRec{Name: j.Name, Ms: j.Duration.Milliseconds(), OK: j.OK, Outputs: j.Outputs, NotStarted: j.NotStarted, Cancelled: j.Cancelled, Stop: j.Stop, Hung: j.Hung}
 }
 
-// Stopped names the jobs that are neither passed nor failed, for the last line: "too slow, not tested: e2e; not
-// started: b; cancelled: c", or "".
+// Stopped names the jobs that are neither passed nor failed, for the last line: "not tested: e2e, build (idem
+// failed); not started: b; cancelled: c", or "". A job a clock stopped is not tested (design §4.8.5): its timeout or
+// limits.run says how fast the machine was, and the message above it says which.
 func Stopped(res *runner.Result, order []string) string {
-	var parts []string
-	if s := res.Slow(order); len(s) > 0 {
-		parts = append(parts, "too slow, not tested: "+strings.Join(s, ", "))
+	var parts, untested []string
+	untested = append(untested, res.Slow(order)...)
+	for _, f := range res.IdemFailed(order) {
+		untested = append(untested, f+" (idem failed)")
+	}
+	if len(untested) > 0 {
+		parts = append(parts, "not tested: "+strings.Join(untested, ", "))
 	}
 	if ns := res.NotStarted(order); len(ns) > 0 {
 		parts = append(parts, "not started: "+strings.Join(ns, ", "))

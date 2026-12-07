@@ -15,6 +15,19 @@ line is clearly since boot (11/4/85 against 52/48/0 for the interval). The first
 (38.4% user, 61.6% sys, 0.0% idle), so under load it does not look like a since-boot figure; the parser still reads
 the last line, the one that surely covers the full second. Not captured yet: a snapshot taken during a real gate.
 
+`cgroup/` holds the output of one `docker exec <ctr> cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/io.stat
+/sys/fs/cgroup/io.pressure /sys/fs/cgroup/memory.pressure` (design §4.8.6), captured on 2026-12-07 from throwaway
+`busybox:1.37` containers on the same Mac (Docker Desktop 29.8.2, kernel 7.0.14-linuxkit, cgroup v2, private cgroup
+namespace). The files are concatenated with nothing between them, and `io.stat` is empty until the container's first
+block I/O, so the parser places lines by their shape and order.
+
+| File | Container |
+|---|---|
+| `cgroup/fresh-no-io.txt` | Just started, `sleep`: empty `io.stat`. |
+| `cgroup/wrote-20mib.txt` | After a 20 MiB `dd` and `sync`, then a busy loop. |
+| `cgroup/io-pressure.txt` | `--memory 24m`, writing and reading 200 MiB in a loop: `io.pressure` some avg60 4.65. |
+| `cgroup/two-devices.txt` | Not captured: `wrote-20mib.txt` with a second device line and a memory pressure of 12.50 added by hand, in the same format. The Docker Desktop VM shows one device. |
+
 Edits made by the capturing sessions: hostnames replaced with `<host>`, the local user with `<user>`, and an
 unrelated container's name with `<other-project-container>` in the delta set; in the loaded set the same container
 is named `other-local`. `top_header.txt` keeps only the

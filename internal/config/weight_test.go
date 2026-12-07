@@ -30,6 +30,17 @@ jobs:
 	}
 }
 
+// weight: {mem: 4g} alone is valid since 0.4 (design §4.8.4); the cpu part stays 0, which means "not declared".
+func TestWeightMemAlone(t *testing.T) {
+	c, err := Parse([]byte(head + "jobs: {a: {weight: {mem: 1g}, steps: [{run: x}]}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := c.Jobs["a"].Weight; w == nil || w.CPU != 0 || w.Mem != 1<<30 {
+		t.Errorf("weight = %+v, want cpu 0 mem 1g", w)
+	}
+}
+
 func TestQueueUnsetIsZero(t *testing.T) {
 	c, err := Parse([]byte(head + "jobs: {a: {steps: [{run: x}]}}\n"))
 	if err != nil {
@@ -47,8 +58,8 @@ func TestWeightErrors(t *testing.T) {
 		{"cpu too big", "jobs: {a: {weight: {cpu: 1000, mem: 1g}, steps: [{run: x}]}}\n", "jobs.a.weight.cpu"},
 		{"mem bad unit", "jobs: {a: {weight: {cpu: 1, mem: lots}, steps: [{run: x}]}}\n", `jobs.a.weight.mem: "lots" is not a size like 4g or 512m`},
 		{"mem zero", "jobs: {a: {weight: {cpu: 1, mem: 0}, steps: [{run: x}]}}\n", "jobs.a.weight.mem"},
-		{"mem missing", "jobs: {a: {weight: {cpu: 1}, steps: [{run: x}]}}\n", "jobs.a.weight: cpu and mem are both required"},
-		{"cpu missing", "jobs: {a: {weight: {mem: 1g}, steps: [{run: x}]}}\n", "jobs.a.weight: cpu and mem are both required"},
+		{"mem missing", "jobs: {a: {weight: {cpu: 1}, steps: [{run: x}]}}\n", "jobs.a.weight: mem is required"},
+		{"weight empty", "jobs: {a: {weight: {}, steps: [{run: x}]}}\n", "jobs.a.weight: mem is required"},
 		{"unknown key", "jobs: {a: {weight: {cpu: 1, mem: 1g, gpu: 1}, steps: [{run: x}]}}\n", "field gpu not found"},
 		{"bad queue", "limits: {queue: forever}\njobs: {a: {steps: [{run: x}]}}\n", `limits.queue: invalid duration "forever"`},
 	} {

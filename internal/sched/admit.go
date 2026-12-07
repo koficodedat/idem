@@ -7,7 +7,8 @@ import (
 
 // Proposed constants (design §4.8.3, §4.8.10): set from the first week of observe data.
 const (
-	// RampWindow is how long a new lease counts at its weight when it measures less: its load has not shown yet.
+	// RampWindow is how long a new lease counts at its memory ask when it measures less: its memory has not shown
+	// yet. A heavy lease counts so for its whole life. Proposed (design §4.8.3).
 	RampWindow = 30 * time.Second
 	// CriticalPressure is the kernel memory-pressure level that blocks admission. Level 2 (warning) does not: an
 	// idle Mac that has run for days sits there.
@@ -33,22 +34,29 @@ func Other(s Sample, leases []Lease) (host, vm Pool) {
 	return host, vm
 }
 
-// held is what a lease was granted and counts at during its ramp.
-func held(l Lease) Pool { return l.Grant }
-
-// inUse is what each pool carries for the admission decision: what is measured, plus, for leases still inside the
-// ramp window, the part of what they hold that has not shown up yet. A young lease so counts at
-// max(measured, held).
-func inUse(s Sample, leases []Lease, now time.Time) (host, vm Pool) {
-	host, vm = s.Host, s.VM
+// inUse is the memory each pool carries for the admission decision (design §4.8.3): what is measured, plus the part
+// of each lease's memory ask that has not shown up yet, for a lease inside the ramp window and for a heavy lease at
+// any age. Such a lease so counts at max(measured, memory ask); any other at what it measures. No CPU figure enters.
+// The ramp is judged when the sample started (s.At), when that is before now: memory a lease takes after that is
+// not in the sample, so a lease the sample cannot show yet still counts at its ask, however late the decision.
+func inUse(s Sample, leases []Lease, now time.Time) (host, vm int64) {
+	host, vm = s.Host.Mem, s.VM.Mem
+	cpus := laneCPUs(s)
+	at := now
+	if !s.At.IsZero() && s.At.Before(at) {
+		at = s.At
+	}
 	for _, l := range leases {
-		if now.Sub(l.Admitted) >= RampWindow {
+		if laneOf(l, cpus) != Heavy && at.Sub(l.Admitted) >= RampWindow {
 			continue
 		}
-		unseen := held(l).sub(l.Measured)
-		host = host.add(unseen)
+		unseen := memAskOf(l) - l.Measured.Mem
+		if unseen <= 0 {
+			continue
+		}
+		host += unseen
 		if l.Place == InVM {
-			vm = vm.add(unseen)
+			vm += unseen
 		}
 	}
 	return host, vm

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -33,14 +32,14 @@ type BusyError struct {
 	Holders []BusyHolder
 	// Estimate is when the soonest holder should finish, from its typical duration; 0 when unknown.
 	Estimate time.Duration
-	// What admission last saw for the job: its ask and floor, the other load in each pool, and whether other load
-	// alone leaves less than the floor. Zero when unknown (a wait for a lock).
+	// What admission last saw for the job (design §4.8.5): its memory ask and lane, the other memory in each pool, and
+	// whether other memory alone leaves less than the ask, so no idem job ending lets it in. Zero when unknown (a wait
+	// for a lock). Admission reads no CPU since 0.4, so the refusal names none.
 	Ask                sched.Pool
-	Floor              float64
+	Lane               sched.Lane
 	OtherHost, OtherVM sched.Pool
-	OtherBelowFloor    bool
-	inVM               bool // a container job: the VM's other load is named too
-	otherMem           bool // other load leaves too little memory, not too little CPU
+	OtherBelowMem      bool
+	inVM               bool // a container job: the VM's other memory is named too
 }
 
 func (e *BusyError) Error() string { return e.Facts() + ". Push again in a few minutes." }
@@ -53,24 +52,18 @@ func (e *BusyError) Facts() string {
 	if e.Why != "" {
 		fmt.Fprintf(&b, " (%s)", e.Why)
 	}
-	if e.Ask.CPU > 0 {
-		fmt.Fprintf(&b, "; other load: host %.1f cores %.1f GiB", e.OtherHost.CPU, gibs(e.OtherHost.Mem))
+	if e.Ask.Mem > 0 {
+		fmt.Fprintf(&b, "; other memory: host %.1f GiB", gibs(e.OtherHost.Mem))
 		if e.inVM {
-			fmt.Fprintf(&b, ", vm %.1f cores %.1f GiB", e.OtherVM.CPU, gibs(e.OtherVM.Mem))
+			fmt.Fprintf(&b, ", vm %.1f GiB", gibs(e.OtherVM.Mem))
 		}
-		switch {
-		case e.Floor <= 0: // admission refused before it worked out a floor (critical memory pressure, no reading)
-			fmt.Fprintf(&b, "; this job asks %.1f cores", e.Ask.CPU)
-		case e.Floor >= e.Ask.CPU-1e-9:
-			fmt.Fprintf(&b, "; this job needs %.1f cores", e.Ask.CPU)
-		default:
-			fmt.Fprintf(&b, "; this job needs at least %s cores (asks %.1f)", sched.ShowFloor(e.Floor, 0), e.Ask.CPU)
+		lane := sched.Light
+		if e.Lane == sched.Heavy {
+			lane = sched.Heavy
 		}
-		switch {
-		case e.OtherBelowFloor && e.otherMem:
-			fmt.Fprintf(&b, ", and other load alone leaves less than its %.1f GiB of memory, so no idem job ending lets it in", gibs(e.Ask.Mem))
-		case e.OtherBelowFloor:
-			b.WriteString(", and other load alone leaves less than that, so no idem job ending lets it in")
+		fmt.Fprintf(&b, "; this %s job needs %.1f GiB", lane, gibs(e.Ask.Mem))
+		if e.OtherBelowMem {
+			b.WriteString(", and other memory alone leaves less than that, so no idem job ending lets it in")
 		}
 	}
 	if len(e.Holders) > 0 {
@@ -119,36 +112,48 @@ func (m *Monitor) queueLimit() time.Duration {
 	return DefaultQueue
 }
 
-// admit waits for room for a job, up to the queue limit. wait receives why the job is waiting. It returns the
-// lease, how long the job queued, the Docker VM's size and the decision that admitted it.
-func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask sched.Pool, wait func(string)) (*sched.Handle, time.Duration, sched.Pool, sched.Decision, error) {
+// admission is how a job got the machine in enforce: its lease, how long it queued, the Docker VM's size and the
+// decision that admitted it, the IDEM_CPUS its steps get (a container job), and what it last waited for. On a refusal
+// only waitedFor is set.
+type admission struct {
+	h         *sched.Handle
+	queued    time.Duration
+	vm        sched.Pool
+	dec       sched.Decision
+	idemCPUs  int
+	waitedFor string
+}
+
+// admit waits for room for a job in its lane, up to the queue limit (design §4.8.3): memory and, for a heavy job, the
+// heavy slot; no CPU reading. wait receives why the job is waiting.
+func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, lane sched.Lane, ask sched.Pool, wait func(string)) (admission, error) {
 	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job}
 	started := m.now()
 	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
 	defer cancel()
-	// The free figure and the capped floor go through the store so the ticket, and so `idem status`, carries them too.
-	// Both take m.mu, and nothing holds m.mu while taking the admit lock, so the lock order is safe.
-	st := m.Store
-	st.Decorate = func(why string) string { return why + m.freeNote(why, place, ask) }
-	st.CapFloor = m.capFloor
-	tk, err := st.TicketFor(qctx, who, place, ask)
+	var a admission
+	tk, err := m.Store.TicketFor(qctx, who, place, lane, ask.Mem)
 	if err != nil {
-		return nil, 0, sched.Pool{}, sched.Decision{}, m.busyOrErr(ctx, qctx, err, started, "")
+		return a, m.busyOrErr(ctx, qctx, err, started, "")
 	}
 	var last string
-	var vm sched.Pool
-	var dec sched.Decision
 	var seen *seenAdmission // what the last decision saw, for a refusal's message
 	decide := func(sm sched.Sample, leases []sched.Lease) sched.Decision {
-		d := sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())
+		d := sched.Admission(sm, leases, ask.Mem, lane, place, m.ceiling()*100, m.heavyWidth(), m.now())
 		if d.OK {
-			vm, dec = sm.VMCap, d
+			a.vm, a.dec = sm.VMCap, d
+			if place == sched.InVM {
+				a.idemCPUs = sched.IdemCPUs(sm, leases, m.ceiling()*100)
+			}
 		}
 		seen = &seenAdmission{sm, leases, d}
 		return d
 	}
-	h, err := st.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
+	h, err := m.Store.AdmitAs(qctx, tk, place, ask, decide, func(why string) {
 		last = why
+		if w := waitedForNote(why); w != "" {
+			a.waitedFor = w
+		}
 		if wait != nil {
 			wait(why)
 		}
@@ -157,11 +162,12 @@ func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, ask 
 		err = m.busyOrErr(ctx, qctx, err, started, last)
 		var busy *BusyError
 		if errors.As(err, &busy) {
-			m.addFigures(busy, ask, place, seen)
+			m.addFigures(busy, ask, place, lane, seen)
 		}
-		return nil, 0, sched.Pool{}, sched.Decision{}, err
+		return admission{waitedFor: a.waitedFor}, err
 	}
-	return h, m.now().Sub(started), vm, dec, nil
+	a.h, a.queued = h, m.now().Sub(started)
+	return a, nil
 }
 
 // seenAdmission is a sample, the leases and the decision admission made from them.
@@ -171,10 +177,10 @@ type seenAdmission struct {
 	d      sched.Decision
 }
 
-// addFigures puts what admission last saw for the job into its refusal: the ask, the floor and the other load
-// (design §4.8.5). A job that never reached the head of the queue had no decision of its own: the monitor's last
+// addFigures puts what admission last saw for the job into its refusal: the memory ask, the lane and the other memory
+// (design §4.8.5). A job that never reached the head of its lane had no decision of its own: the monitor's last
 // cached sample stands in. With neither, the refusal says only what it said before.
-func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place, seen *seenAdmission) {
+func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place, lane sched.Lane, seen *seenAdmission) {
 	if seen == nil {
 		m.mu.Lock()
 		sm, have := m.last, m.haveLast
@@ -183,51 +189,13 @@ func (m *Monitor) addFigures(busy *BusyError, ask sched.Pool, place sched.Place,
 			return
 		}
 		leases := m.Store.Leases()
-		seen = &seenAdmission{sm, leases, sched.Admission(sm, leases, ask, place, m.ceiling()*100, m.now())}
+		seen = &seenAdmission{sm, leases, sched.Admission(sm, leases, ask.Mem, lane, place, m.ceiling()*100, m.heavyWidth(), m.now())}
 	}
-	busy.Ask, busy.Floor, busy.OtherBelowFloor, busy.inVM = ask, seen.d.Floor, seen.d.OtherBelowFloor, place == sched.InVM
-	busy.otherMem = seen.d.Kind == sched.KindOtherMem
+	busy.Ask, busy.Lane, busy.OtherBelowMem, busy.inVM = sched.Pool{Mem: ask.Mem}, lane, seen.d.OtherBelowMem, place == sched.InVM
 	busy.OtherHost, busy.OtherVM = sched.Other(seen.sm, seen.leases)
 }
 
-// capFloor caps a waiter's floor from the monitor's last cached sample, as `idem load` caps it (cappedFloor). It
-// never takes a new sample; before the first, the floor is left as it is.
-func (m *Monitor) capFloor(place sched.Place, floor float64) float64 {
-	m.mu.Lock()
-	sm, have := m.last, m.haveLast
-	m.mu.Unlock()
-	if !have {
-		return floor
-	}
-	return cappedFloor(sched.Waiter{Place: place, Floor: floor}, sm, m.ceiling()*100)
-}
-
 func gibs(b int64) float64 { return float64(b) / (1 << 30) }
-
-// freeNote is what a queued job adds to "queued behind ...": the CPU free under the ceiling now and what the job
-// needs. It reads the monitor's last cached sample and never takes a new one. Empty for any other reason, or
-// before the first sample.
-func (m *Monitor) freeNote(why string, place sched.Place, ask sched.Pool) string {
-	if !strings.HasPrefix(why, sched.QueuedPrefix) {
-		return ""
-	}
-	m.mu.Lock()
-	sm, have := m.last, m.haveLast
-	m.mu.Unlock()
-	if !have || sm.HostCap.CPU <= 0 {
-		return ""
-	}
-	free := sched.FreeCPU(sm, m.Store.Leases(), place, m.ceiling()*100, m.now())
-	free = math.Floor(free*10+1e-6) / 10
-	if place == sched.OnHost {
-		return fmt.Sprintf("; %.1f cores free, needs %.1f", free, ask.CPU)
-	}
-	limit := sm.HostCap.CPU
-	if sm.VMCap.CPU > 0 {
-		limit = math.Min(limit, sm.VMCap.CPU)
-	}
-	return fmt.Sprintf("; %.1f cores free, needs at least %s", free, sched.ShowFloor(sched.Floor(ask.CPU, limit*m.ceiling()), 0))
-}
 
 // BoundLockWait limits how long a job may wait for an exclusive lock: the queue limit, in enforce. In observe too
 // when unclocked: no clock counts the wait, as for a post-deploy target, whose own clock leaves lock waits out
@@ -301,44 +269,60 @@ func (m *Monitor) Boost(job string, factor float64) {
 	m.boost[job] *= factor
 }
 
-// Limits are the container limits for a job: cpus from its grant and memory at 125% of the memory ask, each
-// clamped to what the Docker VM has. Zero (no limit) unless enforcing, and for a guessed weight.
-func (m *Monitor) Limits(job string) (cpus float64, mem int64) {
+// Limits are a container job's limits (design §4.8.4): for a heavy job, --cpus at its quota (left out, 0, when the
+// quota is the whole VM) and --cpu-shares sched.HeavyShares; for a light one neither; for both, --memory at 125% of a
+// known memory ask, clamped to the Docker VM (0 for a guessed ask). All zero unless enforcing: observe sets no limit.
+func (m *Monitor) Limits(job string) (cpus float64, shares int, mem int64) {
 	if !m.Enforcing() {
-		return 0, 0
+		return 0, 0, 0
 	}
-	m.mu.Lock()
-	s := m.slots[job]
-	m.mu.Unlock()
-	if s == nil || s.guessed {
-		return 0, 0
+	s := m.slot(job)
+	if s == nil || s.native {
+		return 0, 0, 0
 	}
-	cpus, mem = s.grant.CPU, s.ask.Mem+s.ask.Mem/4
-	if c := s.vmCap.CPU; c > 0 && cpus > c {
-		cpus = c
+	if s.lane == sched.Heavy {
+		cpus, shares = s.cpuLimit(), sched.HeavyShares
 	}
+	if s.guessed {
+		return cpus, shares, 0
+	}
+	mem = s.ask.Mem + s.ask.Mem/4
 	if c := s.vmCap.Mem; c > 0 && mem > c {
 		mem = c
 	}
 	if mem < minContainerMem {
 		mem = minContainerMem // docker refuses less than 6 MiB
 	}
-	return cpus, mem
+	return cpus, shares, mem
 }
 
 const minContainerMem = 6 << 20
 
-// Grant is what a job was admitted for (zero when it has no slot). In observe it is the ask: nothing is reduced.
-func (m *Monitor) Grant(job string) sched.Pool {
-	if m == nil {
-		return sched.Pool{}
+// cpuLimit is the --cpus value of an admitted heavy container: its quota, or 0 when that is the whole VM.
+func (s *Slot) cpuLimit() float64 {
+	q := s.dec.Quota
+	if q <= 0 || (s.vmCap.CPU > 0 && q >= s.vmCap.CPU-1e-9) {
+		return 0
 	}
+	return q
+}
+
+// IdemCPUs is the IDEM_CPUS a job's steps get (design §4.8.4): set at admission in enforce for a container job, else
+// 0 (observe, a native job, no slot). Safe on a nil Monitor.
+func (m *Monitor) IdemCPUs(job string) int {
+	if !m.Enforcing() {
+		return 0
+	}
+	if s := m.slot(job); s != nil && !s.native {
+		return s.idemCPUs
+	}
+	return 0
+}
+
+func (m *Monitor) slot(job string) *Slot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s := m.slots[job]; s != nil {
-		return s.grant
-	}
-	return sched.Pool{}
+	return m.slots[job]
 }
 
 // IsRefusal reports whether err ends a run for the machine's sake (busy past limits.queue, or a repeated memory

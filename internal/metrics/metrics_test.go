@@ -150,7 +150,7 @@ func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := Line{Kind: KindJob, Repo: "gamma", Run: "r1", Job: "e2e", Mode: "enforce", Outcome: "pass", At: t0, WeightCPU: 9, WeightMem: 4 << 30,
-		GrantCPU: 4.2, FloorCPU: 2.25, WouldGrantCPU: 4.2, HostCapCPU: 12, VMCapCPU: 12, HostCapMem: 32 << 30, VMCapMem: 17 << 30, OtherBelowFloor: true,
+		GrantCPU: 4.2, FloorCPU: 2.25, HostCapCPU: 12, VMCapCPU: 12, HostCapMem: 32 << 30, VMCapMem: 17 << 30, OtherBelowFloor: true,
 		WouldDelay: strings.Repeat("x", 300)}
 	if err := Append(dir, full, t0); err != nil {
 		t.Fatal(err)
@@ -159,11 +159,20 @@ func TestOldLinesReadAndNewFieldsFit(t *testing.T) {
 	if err != nil || len(got) != 2 {
 		t.Fatalf("%v %v", got, err)
 	}
-	if o := got[0]; o.Run != "r0" || o.WeightCPU != 9 || o.GrantCPU != 0 || o.WouldGrantCPU != 0 || o.FloorCPU != 0 {
+	if o := got[0]; o.Run != "r0" || o.WeightCPU != 9 || o.GrantCPU != 0 || o.FloorCPU != 0 {
 		t.Errorf("old line: %+v", o)
 	}
-	if n := got[1]; n.GrantCPU != 4.2 || n.FloorCPU != 2.25 || n.WouldGrantCPU != 4.2 || n.VMCapMem != 17<<30 || !n.OtherBelowFloor {
+	if n := got[1]; n.GrantCPU != 4.2 || n.FloorCPU != 2.25 || n.VMCapMem != 17<<30 || !n.OtherBelowFloor {
 		t.Errorf("new line: %+v", n)
+	}
+	// A raw 0.3.1 observe line, with the fields 0.4 no longer writes.
+	raw := `{"v":1,"at":"2026-12-03T13:00:00Z","kind":"job","repo":"gamma","run":"r2","job":"e2e","mode":"observe","outcome":"pass","queueMs":0,"durMs":5,"weightCpu":9,"weightMem":4294967296,"wouldGrantCpu":4.2,"floorCpu":2.25,"cpuOver":0.4,"cpuP90":4.1}` + "\n"
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "2026-12.jsonl"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := Read(dir2, t0.Add(-24*time.Hour)); err != nil || len(ls) != 1 || ls[0].Run != "r2" || ls[0].FloorCPU != 2.25 || ls[0].CPUOverShare != 0.4 || ls[0].CPUP90 != 4.1 || ls[0].WeightCPU != 9 {
+		t.Errorf("0.3.1 observe line: %+v %v", ls, err)
 	}
 	b, _ := json.Marshal(Line{Kind: KindJob})
 	if strings.Contains(string(b), "grantCpu") || strings.Contains(string(b), "otherBelowFloor") || strings.Contains(string(b), "jobsNotStarted") {
@@ -206,5 +215,39 @@ func TestStopAndWorkRoundTripAndOldLinesRead(t *testing.T) {
 	b, _ := json.Marshal(Line{Kind: KindJob})
 	if strings.Contains(string(b), `"stop"`) || strings.Contains(string(b), "workCpu") {
 		t.Errorf("empty new fields must be omitted: %s", b)
+	}
+}
+
+// 0.4 adds the facts a verdict is judged from (design §4.8.9) and the lane figures. Each has its short name, is
+// omitted when empty, and an exit of 0 is kept: it is the fact that the step passed.
+func TestVerdictFactsRoundTrip(t *testing.T) {
+	zero, one := 0, 1
+	l := Line{Kind: KindJob, Repo: "alpha", Run: "r1", Job: "e2e", Mode: "enforce", Outcome: "gate", At: t0,
+		Exit: &one, Net: true, Hung: true, Lane: "heavy", IdemCPUs: 10, WaitedFor: "heavy", OOM: true, Attempt: 1,
+		IdemErr: true, CouldNotStart: true, Stop: "no-progress"}
+	b, err := json.Marshal(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"exit":1`, `"net":true`, `"hung":true`, `"lane":"heavy"`, `"idemCpus":10`, `"waitedFor":"heavy"`,
+		`"oom":true`, `"attempt":1`, `"idemErr":true`, `"couldNotStart":true`, `"stop":"no-progress"`} {
+		if !strings.Contains(string(b), k) {
+			t.Errorf("%s missing from %s", k, b)
+		}
+	}
+	var back Line
+	if err := json.Unmarshal(b, &back); err != nil || back.Exit == nil || *back.Exit != 1 || !back.Net || !back.Hung || back.Lane != "heavy" ||
+		back.IdemCPUs != 10 || back.WaitedFor != "heavy" || !back.OOM || back.Attempt != 1 || !back.IdemErr || !back.CouldNotStart {
+		t.Errorf("%v %+v", err, back)
+	}
+	empty, _ := json.Marshal(Line{Kind: KindJob})
+	for _, k := range []string{`"exit"`, `"net"`, `"hung"`, `"lane"`, `"idemCpus"`, `"waitedFor"`, `"oom"`, `"attempt"`, `"idemErr"`, `"couldNotStart"`} {
+		if strings.Contains(string(empty), k) {
+			t.Errorf("empty %s must be omitted: %s", k, empty)
+		}
+	}
+	passed, _ := json.Marshal(Line{Kind: KindJob, Exit: &zero})
+	if !strings.Contains(string(passed), `"exit":0`) {
+		t.Errorf("exit 0 must be kept: %s", passed)
 	}
 }

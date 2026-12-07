@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -12,10 +15,16 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/load"
+	"github.com/koficodedat/idem/internal/lock"
+	"github.com/koficodedat/idem/internal/plan"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/status"
+	"github.com/koficodedat/idem/internal/ui"
+	"github.com/koficodedat/idem/internal/userconfig"
 )
 
 // fakeJobs is a Jobber. Jobs named in failing fail; script decides each RunScript call (nil: exit 0).
@@ -40,15 +49,18 @@ func (f *fakeJobs) RunJobs(_ context.Context, names []string) (*runner.Result, e
 	}
 	res := &runner.Result{OK: true}
 	for _, n := range names {
-		r := runner.JobResult{Name: n, OK: !f.failing[n]}
+		r := runner.JobResult{Name: n, OK: !f.failing[n], Exit: exitCode(0)}
 		if !r.OK {
-			r.Reason = "exit 1"
+			r.Reason, r.Exit = "exit 1", exitCode(1)
 			res.OK = false
 		}
 		res.Jobs = append(res.Jobs, r)
 	}
 	return res, nil
 }
+
+// exitCode is a job's own exit code. A job fails by itself only with a non-zero one (sched.Judge).
+func exitCode(n int) *int { return &n }
 
 func (f *fakeJobs) RunScript(_ context.Context, name, _ string) runner.JobResult {
 	f.mu.Lock()
@@ -418,7 +430,7 @@ func TestRunPulledInJobAfterGateIsError(t *testing.T) {
 			return &runner.Result{OK: true}, nil
 		}
 		return &runner.Result{Jobs: []runner.JobResult{
-			{Name: "build", Reason: "exit 1"},
+			{Name: "build", Reason: "exit 1", Exit: exitCode(1)},
 			{Name: "e2e-hosted", Skipped: true, Reason: "needs build"},
 		}}, nil
 	}
@@ -456,7 +468,7 @@ func TestRunJobThatCouldNotRunIsNotTested(t *testing.T) {
 				if !slices.Contains(names, "e2e-hosted") {
 					return &runner.Result{OK: true}, nil
 				}
-				return &runner.Result{Jobs: []runner.JobResult{notRun, {Name: "smoke", Reason: "exit 1"}}}, nil
+				return &runner.Result{Jobs: []runner.JobResult{notRun, {Name: "smoke", Reason: "exit 1", Exit: exitCode(1)}}}, nil
 			}
 		}, 1, "failure", []string{"smoke"}},
 		{"run step", func(r *rig) {
@@ -488,8 +500,8 @@ func TestRunFailureListsOnlyNamedJobs(t *testing.T) {
 			return &runner.Result{OK: true}, nil
 		}
 		return &runner.Result{Jobs: []runner.JobResult{
-			{Name: "build", Reason: "exit 1"},
-			{Name: "e2e-hosted", Reason: "exit 1"},
+			{Name: "build", Reason: "exit 1", Exit: exitCode(1)},
+			{Name: "e2e-hosted", Reason: "exit 1", Exit: exitCode(1)},
 		}}, nil
 	}
 	o := Run(context.Background(), r.in)
@@ -513,7 +525,7 @@ func TestRunRunStepFailures(t *testing.T) {
 			tg.Steps = slices.Insert(tg.Steps, c.at, config.TargetStep{Kind: config.KindRun, Run: "./smoke.sh"})
 			r := newRig(tg)
 			r.jobs.script = func(name string, _ int) runner.JobResult {
-				return runner.JobResult{Name: name + "-2", Reason: "exit 1"}
+				return runner.JobResult{Name: name + "-2", Reason: "exit 1", Exit: exitCode(1)}
 			}
 			o := Run(context.Background(), r.in)
 			if o.Exit != c.exit || o.State != c.state {
@@ -613,7 +625,7 @@ func TestRunMatchRunRetries(t *testing.T) {
 	tg.Steps[2].Match = &config.Match{Run: "./check.sh"}
 	r := newRig(tg)
 	r.jobs.script = func(name string, n int) runner.JobResult {
-		return runner.JobResult{Name: name, OK: n >= 3, Reason: "exit 1"}
+		return runner.JobResult{Name: name, OK: n >= 3, Reason: "exit 1", Exit: exitCode(1)}
 	}
 	o := Run(context.Background(), r.in)
 	if o.Exit != 0 {
@@ -690,7 +702,7 @@ func TestRunPolledScriptsShowOnlyTheLastAttempt(t *testing.T) {
 			}
 			r := newRig(tg)
 			r.jobs.script = func(name string, n int) runner.JobResult {
-				return runner.JobResult{Name: name, OK: n >= 5, Reason: "exit 1"}
+				return runner.JobResult{Name: name, OK: n >= 5, Reason: "exit 1", Exit: exitCode(1)}
 			}
 			if o := Run(context.Background(), r.in); o.Exit != 0 {
 				t.Fatalf("outcome %+v", o)
@@ -708,7 +720,7 @@ func TestRunPolledScriptShowsTheFailureThatEndsTheStep(t *testing.T) {
 	r := newRig(tg)
 	r.realSleeps(50 * time.Millisecond)
 	r.jobs.script = func(name string, n int) runner.JobResult {
-		return runner.JobResult{Name: name, Reason: "exit 1"}
+		return runner.JobResult{Name: name, Reason: "exit 1", Exit: exitCode(1)}
 	}
 	if o := Run(context.Background(), r.in); o.Exit != 2 {
 		t.Fatalf("outcome %+v", o)
@@ -728,7 +740,7 @@ func TestRunMatchEndsAtEntryWithoutStaleRunAttempt(t *testing.T) {
 			// The first poll's run fails, and then the hosted page stops naming this commit's entry asset.
 			r.site.pages["https://example.dev/"] = `<script src="/assets/index-zz99.js"></script>`
 		}
-		return runner.JobResult{Name: name, Reason: "exit 1"}
+		return runner.JobResult{Name: name, Reason: "exit 1", Exit: exitCode(1)}
 	}
 	if o := Run(context.Background(), r.in); o.Exit != 2 {
 		t.Fatalf("outcome %+v", o)
@@ -819,7 +831,7 @@ func TestRunQueueLimitAfterAFailedJobIsAFailure(t *testing.T) {
 			return &runner.Result{OK: true, Jobs: []runner.JobResult{{Name: names[0], OK: true}}}, nil
 		}
 		return &runner.Result{Jobs: []runner.JobResult{
-			{Name: "e2e-hosted", Reason: "exit code 1"},
+			{Name: "e2e-hosted", Reason: "exit code 1", Exit: exitCode(1)},
 			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "machine busy"},
 		}}, fmt.Errorf("1 job(s) failed; smoke never started: %w", runner.ErrQueueAfterFailure)
 	}
@@ -1176,7 +1188,7 @@ func TestRunOnlyNotStartedJobsDidNotStart(t *testing.T) {
 			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: 1 job(s) failed; smoke never started: machine busy"},
 		}, "smoke did not start"},
 		{"a failed job too", []runner.JobResult{
-			{Name: "build", Reason: "exit code 1"},
+			{Name: "build", Reason: "exit code 1", Exit: exitCode(1)},
 			{Name: "smoke", NotStarted: true, NotTested: true, Reason: "run stopped: 1 job(s) failed; smoke never started: machine busy"},
 		}, "build failed"},
 	}
@@ -1213,9 +1225,379 @@ func TestCouldNotRunLeavesOutStoppedJobs(t *testing.T) {
 		t.Errorf("firstReason = %q", got)
 	}
 	// A job that failed by itself still means nil: the step failed, it was not that idem could not run it.
-	res.Jobs = append(res.Jobs, runner.JobResult{Name: "unit", Reason: "exit code 1"})
+	res.Jobs = append(res.Jobs, runner.JobResult{Name: "unit", Reason: "exit code 1", Exit: exitCode(1)})
 	if got := couldNotRun(res); got != nil {
 		t.Errorf("couldNotRun = %v, want nil", got)
+	}
+}
+
+// hungOff is a job the hang rule stopped with the network off: a failure of its own (sched.Judge).
+func hungOff(name string) runner.JobResult {
+	return runner.JobResult{Name: name, Mode: "enforce", Hung: true,
+		Reason: "hung: no output, CPU or disk use for 3m0s; if it waits on purpose, raise or turn off `hang:` in .idem.yml"}
+}
+
+// hungOn is a job or run step the hang rule stopped with the network on: not tested, stop no-progress.
+func hungOn(name string) runner.JobResult {
+	return runner.JobResult{Name: name, Mode: "enforce", Net: true, Hung: true, StoppedBy: runner.StopNoProgress,
+		Stop: runner.StopNoProgress, Limit: 3 * time.Minute, Reason: "no output, CPU or disk use for 3m0s with the network on, not tested"}
+}
+
+// Design §4.8.6, §4.9: a hang in a target. With the network off, a job a jobs step named that hangs after the gate
+// point is a failure naming it; before the gate point, or pulled in through needs, it says nothing about the site:
+// error, exit 2. With the network on, a hang is never a failure: error, "not tested: no progress", exit 3, before the
+// gate point or after it, for a job or a run step. A job that failed by itself beside it after the gate point is still
+// a failure naming only that job. Each attempt posts pending and its final status, nothing else.
+func TestRunHungJobs(t *testing.T) {
+	smokeFailed := runner.JobResult{Name: "smoke", Mode: "enforce", Reason: "exit code 1", Exit: exitCode(1)}
+	slow := runner.JobResult{Name: "smoke", Mode: "enforce", Reason: "timed out after 8m0s, not tested: ran 8m0s with 5.9 of 12.0 cores",
+		StoppedBy: runner.StopTimeout, Stop: runner.StopTimeout, Ran: 8 * time.Minute, Limit: 8 * time.Minute}
+	// step answers the jobs step that names e2e-hosted (after the gate point) with jobs; others pass.
+	step := func(jobs ...runner.JobResult) func(*rig) {
+		return func(r *rig) {
+			r.in.Target.Steps[4].Jobs = []string{"e2e-hosted", "smoke"}
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				if !slices.Contains(names, "e2e-hosted") {
+					return &runner.Result{OK: true}, nil
+				}
+				return &runner.Result{Jobs: jobs}, nil
+			}
+		}
+	}
+	build := func(j runner.JobResult) func(*rig) {
+		return func(r *rig) {
+			r.jobs.result = func([]string) (*runner.Result, error) { return &runner.Result{Jobs: []runner.JobResult{j}}, nil }
+		}
+	}
+	runStep := func(at int) func(*rig) {
+		return func(r *rig) {
+			r.in.Target.Steps = slices.Insert(r.in.Target.Steps, at, config.TargetStep{Kind: config.KindRun, Run: "./smoke.sh"})
+			r.jobs.script = func(name string, _ int) runner.JobResult { return hungOn(name) }
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		setup  func(*rig)
+		exit   int
+		state  string
+		failed []string // failure
+		reason string   // error: the status reason
+		says   []string // in the reason for the person
+	}{
+		{"network off, named, after the gate", step(hungOff("e2e-hosted")), 1, "failure", []string{"e2e-hosted"}, "", nil},
+		{"network off, before the gate", build(hungOff("build")), 2, "error", nil, "build failed", nil},
+		{"network off, pulled in after the gate", step(hungOff("build"), runner.JobResult{Name: "e2e-hosted", Skipped: true, Reason: "needs build"}),
+			2, "error", nil, "build failed", nil},
+		{"network on, named, after the gate", step(hungOn("e2e-hosted")), 3, "error", nil, "no progress",
+			[]string{"not tested: e2e-hosted made no progress for 3m0s with the network on"}},
+		{"network on, before the gate", build(hungOn("build")), 3, "error", nil, "no progress",
+			[]string{"build made no progress for 3m0s with the network on"}},
+		{"network on, run step after the gate", runStep(5), 3, "error", nil, "no progress",
+			[]string{"run-6 made no progress for 3m0s with the network on"}},
+		{"network on, run step before the gate", runStep(0), 3, "error", nil, "no progress",
+			[]string{"run-1 made no progress for 3m0s with the network on"}},
+		{"network on, beside a job that failed", step(hungOn("e2e-hosted"), smokeFailed), 1, "failure", []string{"smoke"}, "", nil},
+		{"network on, beside a network-off hang", step(hungOn("e2e-hosted"), hungOff("smoke")), 1, "failure", []string{"smoke"}, "", nil},
+		// Both are not tested; the timeout outranks no progress, as in the run's metrics stop (SlowError.Stop).
+		{"network on, beside a timeout", step(hungOn("e2e-hosted"), slow), 3, "error", nil, "too slow on this machine",
+			[]string{"too slow on this machine: smoke reached its 8m0s timeout", "e2e-hosted made no progress for 3m0s"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(previewTarget())
+			c.setup(r)
+			o := Run(context.Background(), r.in)
+			if o.Exit != c.exit || o.State != c.state || !slices.Equal(o.Failed, c.failed) {
+				t.Fatalf("outcome %+v", o)
+			}
+			wantStates(t, r.log, "pending", c.state)
+			st := lastDesc(t, r.log)
+			switch c.state {
+			case "failure":
+				if !slices.Equal(st.Failed, c.failed) {
+					t.Errorf("status names %v, want %v", st.Failed, c.failed)
+				}
+			case "error":
+				if st.Reason != c.reason {
+					t.Errorf("status reason %q, want %q", st.Reason, c.reason)
+				}
+			}
+			for _, s := range c.says {
+				if !strings.Contains(o.Reason, s) {
+					t.Errorf("reason %q lacks %q", o.Reason, s)
+				}
+			}
+			if c.reason == "no progress" && strings.Contains(o.Reason, "too slow") {
+				t.Errorf("a hang is not slowness: %q", o.Reason)
+			}
+		})
+	}
+}
+
+// Design §4.9: with the scheduler on, a memory kill (a resource failure, §4.8.6) is error "not tested: machine busy",
+// exit 3, before the gate point or after it, for a job or a run step: in observe the container has no memory limit, so
+// a kill means the Docker VM ran out. Observe does not retry it, so the job's own result carries it. A job that failed
+// by itself beside it is still the failure, and the killed job is never named. Off is as before: a failure. Enforce is
+// unchanged: its second kill is the job's Fatal, and the refusal names the kills.
+func TestRunMemoryKillIsMachineBusy(t *testing.T) {
+	oom := func(name, mode string) runner.JobResult {
+		return runner.JobResult{Name: name, Mode: mode, Resource: true, Reason: "killed: out of memory (limit 0 B)"}
+	}
+	fatal := func(name string) runner.JobResult {
+		j := oom(name, "enforce")
+		j.Fatal = &load.ResourceError{Job: name, Attempts: 2, Exhausted: "memory"}
+		return j
+	}
+	smokeFailed := runner.JobResult{Name: "smoke", Mode: "observe", Reason: "exit code 1", Exit: exitCode(1)}
+	step := func(jobs ...runner.JobResult) func(*rig) {
+		return func(r *rig) {
+			r.in.Target.Steps[4].Jobs = []string{"e2e-hosted", "smoke"}
+			r.jobs.result = func(names []string) (*runner.Result, error) {
+				if !slices.Contains(names, "e2e-hosted") {
+					return &runner.Result{OK: true}, nil
+				}
+				return &runner.Result{Jobs: jobs}, nil
+			}
+		}
+	}
+	build := func(jobs ...runner.JobResult) func(*rig) {
+		return func(r *rig) {
+			r.jobs.result = func([]string) (*runner.Result, error) { return &runner.Result{Jobs: jobs}, nil }
+		}
+	}
+	runStep := func(j func(name string) runner.JobResult) func(*rig) {
+		return func(r *rig) {
+			r.in.Target.Steps = append(r.in.Target.Steps, config.TargetStep{Kind: config.KindRun, Run: "./smoke.sh"})
+			r.jobs.script = func(name string, _ int) runner.JobResult { return j(name) }
+		}
+	}
+	const killed = "out of memory"
+	const refused = "was killed for memory 2 times"
+	for _, c := range []struct {
+		name   string
+		setup  func(*rig)
+		exit   int
+		state  string
+		failed []string // failure
+		reason string   // error: the status reason
+		says   string   // error: in the reason for the person
+	}{
+		{"observe, named, after the gate", step(oom("e2e-hosted", "observe")), 3, "error", nil, "machine busy", killed},
+		{"observe, before the gate", build(oom("build", "observe")), 3, "error", nil, "machine busy", killed},
+		{"observe, run step after the gate", runStep(func(n string) runner.JobResult { return oom(n, "observe") }), 3, "error", nil, "machine busy", killed},
+		{"observe, beside a job that failed", step(oom("e2e-hosted", "observe"), smokeFailed), 1, "failure", []string{"smoke"}, "", ""},
+		{"observe, beside a job that failed, before the gate", build(oom("install", "observe"), smokeFailed), 2, "error", nil, "smoke failed", ""},
+		{"off, named, after the gate", step(oom("e2e-hosted", "off")), 1, "failure", []string{"e2e-hosted"}, "", ""},
+		{"enforce, named, after the gate", step(fatal("e2e-hosted")), 3, "error", nil, "machine busy", refused},
+		{"enforce, run step after the gate", runStep(fatal), 3, "error", nil, "machine busy", refused},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(previewTarget())
+			c.setup(r)
+			o := Run(context.Background(), r.in)
+			if o.Exit != c.exit || o.State != c.state || !slices.Equal(o.Failed, c.failed) {
+				t.Fatalf("outcome %+v", o)
+			}
+			wantStates(t, r.log, "pending", c.state)
+			st := lastDesc(t, r.log)
+			switch c.state {
+			case "failure":
+				if !slices.Equal(st.Failed, c.failed) {
+					t.Errorf("status names %v, want %v", st.Failed, c.failed)
+				}
+			case "error":
+				if st.Reason != c.reason || !strings.Contains(o.Reason, c.says) {
+					t.Errorf("status reason %q, want %q; person's %q, want it to say %q", st.Reason, c.reason, o.Reason, c.says)
+				}
+			}
+		})
+	}
+}
+
+// A polled check that times out after a last attempt the hang rule or its own timeout stopped says what that attempt
+// was stopped by, once: the attempt's own "not tested" is left out, since the target says it.
+func TestRunPolledAttemptReasonSaysNotTestedOnce(t *testing.T) {
+	timedOut := func(name string) runner.JobResult {
+		return runner.JobResult{Name: name, Mode: "enforce", Net: true, StoppedBy: runner.StopTimeout, Stop: runner.StopTimeout,
+			Reason: "timed out after 5m0s, not tested: ran 5m0s with 0.1 of 12.0 cores"}
+	}
+	for _, c := range []struct {
+		name    string
+		kind    config.StepKind
+		attempt func(string) runner.JobResult
+		want    string
+	}{
+		{"wait, hung", config.KindWait, hungOn,
+			"target timeout (50ms), last try no output, CPU or disk use for 3m0s with the network on"},
+		{"wait, timed out", config.KindWait, timedOut, "target timeout (50ms), last try timed out after 5m0s"},
+		{"match, hung", config.KindMatch, hungOn,
+			"match run: no output, CPU or disk use for 3m0s with the network on; target timeout (50ms)"},
+		{"match, timed out", config.KindMatch, timedOut, "match run: timed out after 5m0s; target timeout (50ms)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tg := previewTarget()
+			if c.kind == config.KindWait {
+				tg.Steps[1] = config.TargetStep{Kind: config.KindWait, Wait: &config.Wait{Run: "./ready.sh"}}
+			} else {
+				tg.Steps[3] = config.TargetStep{Kind: config.KindMatch, Match: &config.Match{Run: "./same.sh"}}
+			}
+			r := newRig(tg)
+			r.realSleeps(50 * time.Millisecond)
+			r.jobs.script = func(name string, _ int) runner.JobResult { return c.attempt(name) }
+			o := Run(context.Background(), r.in)
+			if o.Exit != 2 || o.State != "error" || o.Reason != c.want {
+				t.Fatalf("outcome %+v, want the reason %q", o, c.want)
+			}
+		})
+	}
+}
+
+// laneTarget waits for a workflow, matches /api/health, then runs e2e: a target whose jobs come after the gate point
+// and that needs no workspace file, so a native session can serve it.
+func laneTarget(timeout time.Duration) *rig {
+	tg := &config.Target{Name: "production", On: "push", URL: "https://example.dev", Timeout: timeout,
+		Steps: []config.TargetStep{
+			{Kind: config.KindWait, Wait: &config.Wait{Workflow: "deploy.yml"}},
+			{Kind: config.KindMatch, Match: &config.Match{Health: &config.Health{Path: "/api/health"}}},
+			{Kind: config.KindJobs, Jobs: []string{"e2e"}},
+		}}
+	r := newRig(tg)
+	r.site.pages["https://example.dev/api/health"] = `{"sha":"aaaaaaa"}`
+	return r
+}
+
+// targetSession opens a real session whose jobs run on the host, as the app opens one for a target: no run clock
+// (RunLimit -1), and the target's clock paused around each wait.
+func targetSession(t *testing.T, yaml string, mon *load.Monitor, clock *Clock) *runner.Session {
+	t.Helper()
+	cfg, err := config.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := runner.Open(context.Background(), runner.Options{
+		Repo: &git.Repo{Dir: t.TempDir()}, Config: cfg, Sha: shaA, Tree: tree, Mode: plan.Full, Native: true, Parallel: 2,
+		View: &ui.Plain{W: io.Discard}, RunID: "R", LockDir: t.TempDir(), LogDir: filepath.Join(t.TempDir(), "logs"),
+		Monitor: mon, Alive: func(lock.Holder) bool { return true }, RunLimit: -1, Pause: clock.Pause,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+// laneMonitor is a scheduler in mode with room for four default jobs on the host and fast polls, waiting at most
+// queue for the machine.
+func laneMonitor(t *testing.T, mode userconfig.Mode, queue time.Duration) *load.Monitor {
+	t.Helper()
+	mem := int64(5<<30) + 1<<20 // over four 1 GiB asks at the 85% ceiling
+	take := func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: mem}, VMCap: sched.Pool{CPU: 12, Mem: mem}, MemPressure: 2}, nil
+	}
+	dir := t.TempDir()
+	mon := &load.Monitor{Mode: mode, Store: sched.Store{Dir: dir + "/sched", Sample: take, Spacing: time.Millisecond,
+		PollMin: 5 * time.Millisecond, PollMax: 20 * time.Millisecond, Heartbeat: 20 * time.Millisecond},
+		MetricsDir: dir + "/metrics", Repo: "r", Sha: shaA, RunID: "R", Poll: 10 * time.Millisecond, Take: take, Queue: queue,
+		Ceiling: 0.85, Now: time.Now}
+	t.Cleanup(func() { mon.Finish(load.RunEnd{}) })
+	return mon
+}
+
+// holdHeavyLane makes another repo's e2e hold the heavy lane until the test ends.
+func holdHeavyLane(t *testing.T, mon *load.Monitor) {
+	t.Helper()
+	h, err := mon.Store.RegisterLane(lock.Holder{PID: os.Getpid(), RunID: "other", Repo: "gamma", Sha: "deadbeef", Job: "e2e"},
+		sched.OnHost, sched.Heavy, 1<<30, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Release) // before the temp dir goes: the heartbeat writes until Release returns
+}
+
+// Design §4.8.5, §4.9: in enforce a heavy target job waits in the heavy lane, off the target's clock, and limits.queue
+// bounds the wait: then the target ends as the scheduler's refusal, error "not tested: machine busy", exit 3. A light
+// job beside the same holder, and a heavy one in observe, never wait.
+func TestRunHeavyTargetJobWaitsInTheLane(t *testing.T) {
+	const heavy = "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {heavy: true, steps: [{run: 'true'}]}}\n"
+	const light = "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: {e2e: {heavy: false, steps: [{run: 'true'}]}}\n"
+	t.Run("enforce, heavy", func(t *testing.T) {
+		const queue = 500 * time.Millisecond
+		mon := laneMonitor(t, userconfig.Enforce, queue)
+		holdHeavyLane(t, mon)
+		// The target's own timeout is shorter than the wait: the wait must be off its clock.
+		r := laneTarget(200 * time.Millisecond)
+		r.in.Jobs = targetSession(t, heavy, mon, r.in.Clock)
+		start := time.Now()
+		o := Run(context.Background(), r.in)
+		took := time.Since(start)
+		if o.Exit != 3 || o.State != "error" {
+			t.Fatalf("outcome %+v", o)
+		}
+		wantStates(t, r.log, "pending", "error")
+		if st := lastDesc(t, r.log); st.Reason != "machine busy" {
+			t.Errorf("status reason %q", st.Reason)
+		}
+		if !strings.Contains(o.Reason, "heavy lane behind gamma e2e") || took < queue {
+			t.Errorf("after %s: reason %q, want a wait of limits.queue (%s) for the heavy lane", took, o.Reason, queue)
+		}
+	})
+	for _, c := range []struct {
+		name, yaml string
+		mode       userconfig.Mode
+	}{
+		{"enforce, light", light, userconfig.Enforce},
+		{"observe, heavy", heavy, userconfig.Observe},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mon := laneMonitor(t, c.mode, 5*time.Second)
+			holdHeavyLane(t, mon)
+			r := laneTarget(time.Hour)
+			r.in.Jobs = targetSession(t, c.yaml, mon, r.in.Clock)
+			if o := Run(context.Background(), r.in); o.Exit != 0 || o.State != "success" {
+				t.Fatalf("outcome %+v", o)
+			}
+		})
+	}
+}
+
+// Design §4.8.5, §4.9: limits.run does not apply to a target. A job that runs past it passes; the target's own timeout
+// is what bounds it.
+func TestRunTargetHasNoRunLimit(t *testing.T) {
+	const yaml = "version: 1\nimage: {ref: ghcr.io/o/r-ci}\nlimits: {run: 50ms}\njobs: {e2e: {steps: [{run: 'sleep 0.4'}]}}\n"
+	for name, mode := range map[string]userconfig.Mode{"off": userconfig.Off, "observe": userconfig.Observe, "enforce": userconfig.Enforce} {
+		t.Run(name, func(t *testing.T) {
+			r := laneTarget(time.Hour)
+			r.in.Jobs = targetSession(t, yaml, laneMonitor(t, mode, 5*time.Second), r.in.Clock)
+			if o := Run(context.Background(), r.in); o.Exit != 0 || o.State != "success" {
+				t.Fatalf("a job past limits.run (50ms) in a target: outcome %+v", o)
+			}
+		})
+	}
+	t.Run("the target's timeout", func(t *testing.T) {
+		r := laneTarget(150 * time.Millisecond)
+		r.in.Jobs = targetSession(t, strings.Replace(yaml, "sleep 0.4", "sleep 5", 1), laneMonitor(t, userconfig.Observe, 5*time.Second), r.in.Clock)
+		start := time.Now()
+		o := Run(context.Background(), r.in)
+		if o.Exit != 2 || o.State != "error" || lastDesc(t, r.log).Reason != "target timeout (150ms)" || time.Since(start) > 3*time.Second {
+			t.Fatalf("outcome %+v after %s", o, time.Since(start))
+		}
+	})
+}
+
+// A polled check (a wait or match run line) whose attempt hangs with the network on is not ready yet, as one that
+// exits non-zero or reaches its timeout: the step tries again, and the hang alone never ends it.
+func TestRunPolledScriptThatHangsIsRetried(t *testing.T) {
+	tg := productionTarget()
+	tg.Steps[0] = config.TargetStep{Kind: config.KindWait, Wait: &config.Wait{Run: "./ready.sh"}}
+	r := newRig(tg)
+	r.jobs.script = func(name string, n int) runner.JobResult {
+		if n == 1 {
+			return hungOn(name)
+		}
+		return runner.JobResult{Name: name, OK: true}
+	}
+	o := Run(context.Background(), r.in)
+	if o.Exit != 0 || o.State != "success" || len(r.jobs.scripts) != 2 {
+		t.Fatalf("outcome %+v after %d tries", o, len(r.jobs.scripts))
 	}
 }
 
@@ -1253,7 +1635,7 @@ func TestRunTimeoutStopIsNotTested(t *testing.T) {
 				if !slices.Contains(names, "e2e-hosted") {
 					return &runner.Result{OK: true}, nil
 				}
-				return &runner.Result{Jobs: []runner.JobResult{slow, {Name: "smoke", Reason: "exit code 1"}}}, nil
+				return &runner.Result{Jobs: []runner.JobResult{slow, {Name: "smoke", Reason: "exit code 1", Exit: exitCode(1)}}}, nil
 			}
 		}, 1, "failure", []string{"smoke"}},
 		{"run step after the gate", func(r *rig) {

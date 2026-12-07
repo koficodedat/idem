@@ -9,7 +9,7 @@ import (
 )
 
 func TestDefaults(t *testing.T) {
-	want := Config{Scheduler: Observe, Ceiling: 85, Queue: 15 * time.Minute}
+	want := Config{Scheduler: Observe, Ceiling: 85, Queue: 15 * time.Minute, HeavyLane: 1}
 	if got := Defaults(); got != want {
 		t.Errorf("Defaults() = %+v, want %+v", got, want)
 	}
@@ -22,12 +22,14 @@ func TestParse(t *testing.T) {
 	}{
 		{"empty file is the defaults", "", Defaults()},
 		{"comment only", "# nothing yet\n", Defaults()},
-		{"scheduler only", "scheduler: enforce\n", Config{Scheduler: Enforce, Ceiling: 85, Queue: 15 * time.Minute}},
-		{"off", "scheduler: off\n", Config{Scheduler: Off, Ceiling: 85, Queue: 15 * time.Minute}},
-		{"all keys", "scheduler: observe\nceiling: 70\nqueue: 30m\n", Config{Scheduler: Observe, Ceiling: 70, Queue: 30 * time.Minute}},
-		{"fractional ceiling and days", "ceiling: 92.5\nqueue: 1d\n", Config{Scheduler: Observe, Ceiling: 92.5, Queue: 24 * time.Hour}},
-		{"ceiling bounds", "ceiling: 50\n", Config{Scheduler: Observe, Ceiling: 50, Queue: 15 * time.Minute}},
-		{"ceiling at 100", "ceiling: 100\n", Config{Scheduler: Observe, Ceiling: 100, Queue: 15 * time.Minute}},
+		{"scheduler only", "scheduler: enforce\n", Config{Scheduler: Enforce, Ceiling: 85, Queue: 15 * time.Minute, HeavyLane: 1}},
+		{"off", "scheduler: off\n", Config{Scheduler: Off, Ceiling: 85, Queue: 15 * time.Minute, HeavyLane: 1}},
+		{"all keys", "scheduler: observe\nceiling: 70\nqueue: 30m\n", Config{Scheduler: Observe, Ceiling: 70, Queue: 30 * time.Minute, HeavyLane: 1}},
+		{"fractional ceiling and days", "ceiling: 92.5\nqueue: 1d\n", Config{Scheduler: Observe, Ceiling: 92.5, Queue: 24 * time.Hour, HeavyLane: 1}},
+		{"ceiling bounds", "ceiling: 50\n", Config{Scheduler: Observe, Ceiling: 50, Queue: 15 * time.Minute, HeavyLane: 1}},
+		{"ceiling at 100", "ceiling: 100\n", Config{Scheduler: Observe, Ceiling: 100, Queue: 15 * time.Minute, HeavyLane: 1}},
+		{"heavy-lane 2", "heavy-lane: 2\n", Config{Scheduler: Observe, Ceiling: 85, Queue: 15 * time.Minute, HeavyLane: 2}},
+		{"heavy-lane bounds", "heavy-lane: 8\n", Config{Scheduler: Observe, Ceiling: 85, Queue: 15 * time.Minute, HeavyLane: 8}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Parse([]byte(tc.yaml))
@@ -49,6 +51,10 @@ func TestParseErrors(t *testing.T) {
 		{"ceiling high", "ceiling: 101\n", "ceiling: 101 is not between 50 and 100"},
 		{"ceiling zero", "ceiling: 0\n", "ceiling: 0 is not between 50 and 100"},
 		{"ceiling text", "ceiling: high\n", "ceiling"},
+		{"heavy-lane zero", "heavy-lane: 0\n", "heavy-lane: 0 is not between 1 and 8; use 1 on a workstation"},
+		{"heavy-lane nine", "heavy-lane: 9\n", "heavy-lane: 9 is not between 1 and 8"},
+		{"heavy-lane text", "heavy-lane: many\n", "heavy-lane: \"many\" is not a whole number"},
+		{"heavy-lane fraction", "heavy-lane: 1.5\n", "heavy-lane"},
 		{"queue bad", "queue: forever\n", `queue: invalid duration "forever"`},
 		{"queue zero", "queue: 0s\n", "queue: invalid duration"},
 		{"second document", "scheduler: off\n---\nceiling: 60\n", "only one YAML document"},

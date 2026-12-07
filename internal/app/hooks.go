@@ -20,13 +20,25 @@ const (
 	HookFailed  = 1
 	HookRefused = 2
 	// HookBusy: the machine had no room within limits.queue, a job was killed for memory twice, or a clock stopped a
-	// job (too slow on this machine), with no job failing by itself (design §4.8.5, §7.1).
+	// job or kept it from starting (too slow on this machine, out of push time), with no job failing by itself (design
+	// §4.8.5, §7.1).
 	// Distinct from HookRefused so a script can tell "try again later" from "fix something".
 	HookBusy = 3
 )
 
 // PrePush is the pre-push hook: run the gates on the pushed commit before git sends it (design §2).
 // remote is git's first argument (a remote name, or the URL for a bare-URL push).
+// slowFooter is the pre-push footer for a run that tested nothing because a clock or the hang rule stopped a job
+// (design §4.8.5, §4.8.6), and what to do next: push again on a quieter machine, or, when only the hang rule stopped
+// a job with the network on, raise `hang:` if the job waits on purpose.
+func slowFooter(slow *runner.SlowError) string {
+	next := " Push again when the machine is quieter" + slow.HangHint()
+	if slow.Stop() == runner.StopNoProgress {
+		next = " If the job waits on purpose, raise or turn off `hang:` in .idem.yml; else push again"
+	}
+	return "idem: " + slow.Error() + "; nothing was recorded or posted, and the push is cancelled." + next
+}
+
 func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	data, err := io.ReadAll(stdin)
 	if err != nil {
@@ -72,10 +84,11 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 		a.View.Footer("idem: " + err.Error() + " The push is cancelled; nothing was recorded or posted.")
 		return HookBusy
 	case runner.IsSlow(err):
-		// A clock stopped a job and no job failed by itself: the machine's speed, not the code's verdict (design §7.1).
+		// A clock stopped a job or kept it from starting, and no job failed by itself: the machine's speed or the push's
+		// time budget, not the code's verdict (design §4.8.5, §7.1).
 		var slow *runner.SlowError
 		errors.As(err, &slow)
-		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled. Push again when the machine is quieter" + slow.HangHint())
+		a.View.Footer(slowFooter(slow))
 		return HookBusy
 	case errors.Is(err, runner.ErrInterrupted):
 		a.View.Footer("idem: " + err.Error() + "; nothing was recorded or posted, and the push is cancelled")
@@ -99,9 +112,11 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 				a.View.Note("idem: could not post the failure status: " + perr.Error())
 			}
 		}
+		// FAILED first, whatever else ended the run (the run deadline, a queue limit after the failure): a reader, often
+		// an agent, must not take a failed gate for a time problem.
 		msg := "idem: FAILED in " + res.Duration.Round(100*time.Millisecond).String()
 		if err != nil {
-			msg = "idem: " + err.Error()
+			msg += " (" + err.Error() + ")"
 		}
 		if s := Stopped(res, out.Config.JobOrder); s != "" {
 			msg += "; " + s

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/metrics"
 	"github.com/koficodedat/idem/internal/runner"
 	"github.com/koficodedat/idem/internal/sched"
@@ -40,8 +41,14 @@ exit 0
 // user config says (in the directory idemRun uses, so the hooks read it too).
 func withFakeDocker(t *testing.T, e *env) {
 	t.Helper()
+	withDockerScript(t, e, fakeDockerScript)
+}
+
+// withDockerScript is withFakeDocker with script as docker.
+func withDockerScript(t *testing.T, e *env, script string) {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDockerScript), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(filepath.Dir(e.work), "config")
@@ -103,6 +110,28 @@ func TestDockerStartFailureIsNotTested(t *testing.T) {
 	}
 }
 
+// An idem error after the steps exited 0 (outputs it could not hash) is not tested in every mode, also with the
+// scheduler off: exit 2, nothing posted, no run or pass record (sched.Judge, design §7.1).
+func TestOutputsNotHashedIsNotTested(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e := setupEnv(t, gh, true)
+	withDockerScript(t, e, strings.Replace(fakeDockerScript, "    case \"$*\" in\n      *--detach*) ;;",
+		"    case \"$*\" in\n      *--detach*) ;;\n      *-build-outputs*) echo 'no such file' >&2; exit 1 ;;", 1))
+	e.useJobs("  build: {outputs: [dist/], steps: [{run: 'true'}]}\n")
+	sha := e.mustGit("rev-parse", "HEAD")
+
+	code, out := e.idemRun(schedulerOff)
+	if code != 2 || !strings.Contains(out, "not tested: build") || !strings.Contains(out, "hashing outputs failed") {
+		t.Fatalf("idem run exited %d, want 2 and not tested: build\n%s", code, out)
+	}
+	if gh.count() != 0 {
+		t.Errorf("posted %v for a run that tested nothing", gh.posts)
+	}
+	if runs, _ := e.store().Runs(sha); len(runs) != 0 {
+		t.Errorf("run records written: %+v", runs)
+	}
+}
+
 // A step that exits 127 in a container that started is the job's own failure, posted as before, even beside a job
 // whose container never started; only the failed job is named.
 func TestStepExit127BesideAStartFailureIsAFailure(t *testing.T) {
@@ -122,6 +151,70 @@ func TestStepExit127BesideAStartFailureIsAFailure(t *testing.T) {
 	runs, _ := e.store().Runs(sha)
 	if len(runs) != 1 || runs[0].OK || strings.Join(runs[0].Failed, ",") != "step" || strings.Join(runs[0].NotStarted, ",") != "boot" {
 		t.Errorf("run records %+v", runs)
+	}
+}
+
+// The lines a real run writes replay (design §4.8.9). Each job line records its facts and its lane, and
+// its outcome is Judge of those facts; the run line's outcome is the fold of its jobs: step's own exit 127 fails the
+// run beside boot, whose container never started (not tested), and lint, which passed.
+func TestRunLinesReplay(t *testing.T) {
+	e := setupEnv(t, nil, true)
+	e.useJobs("  boot: {steps: [{run: 'true'}]}\n  step: {steps: [{run: nosuch}]}\n  lint: {steps: [{run: 'true'}]}\n")
+	head := e.mustGit("rev-parse", "HEAD")
+	bin := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(bin, []byte(fakeDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(filepath.Dir(e.work), "config")
+	_ = os.MkdirAll(filepath.Join(cfgDir, "idem"), 0o755)
+	if err := os.WriteFile(filepath.Join(cfgDir, "idem", "config.yml"), []byte("scheduler: observe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Dir(e.stateDir()))
+	var out strings.Builder
+	a, err := Open(e.work, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Docker.Bin = bin
+	a.sample = func(context.Context) (sched.Sample, error) {
+		return sched.Sample{HostCap: sched.Pool{CPU: 12, Mem: 32 << 30}, Host: sched.Pool{CPU: 1, Mem: 4 << 30}}, nil
+	}
+	res, err := a.Run(context.Background(), RunOptions{Sha: head, Parallel: 1})
+	if err != nil || res.Run.OK {
+		t.Fatalf("err %v, run %+v: want a failed run\n%s", err, res.Run, out.String())
+	}
+	ls, _ := metrics.Read(filepath.Join(e.stateDir(), "metrics"), time.Now().Add(-time.Hour))
+	want := map[string]string{"boot": sched.OutcomeNotTested, "step": sched.OutcomeGate, "lint": sched.OutcomePass, "": sched.OutcomeGate}
+	judged := map[string]sched.Verdict{"boot": sched.VerdictNotTested, "step": sched.VerdictFailure, "lint": sched.VerdictPass}
+	seen := map[string]bool{}
+	for _, l := range ls {
+		seen[l.Job] = true
+		if l.Outcome != want[l.Job] {
+			t.Errorf("%s %s line: outcome %q, want %q", l.Kind, l.Job, l.Outcome, want[l.Job])
+		}
+		if l.Kind != metrics.KindJob {
+			continue
+		}
+		if got := sched.Judge(load.FactsFromLine(l)); got != judged[l.Job] || l.Lane == "" || l.Mode != "observe" {
+			t.Errorf("%s line: judged %s, want %s; lane %q, mode %q", l.Job, got, judged[l.Job], l.Lane, l.Mode)
+		}
+	}
+	if len(seen) != len(want) {
+		t.Errorf("lines for %v, want %v", seen, want)
+	}
+	for _, l := range ls {
+		switch l.Job {
+		case "boot":
+			if !l.CouldNotStart || !l.NotStarted || l.Exit != nil {
+				t.Errorf("boot line %+v: want could not start, no exit", l)
+			}
+		case "step":
+			if l.Exit == nil || *l.Exit != 127 || l.Net {
+				t.Errorf("step line %+v: want exit 127, network off", l)
+			}
+		}
 	}
 }
 

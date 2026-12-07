@@ -2,7 +2,6 @@ package load
 
 import (
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -10,8 +9,9 @@ import (
 	"github.com/koficodedat/idem/internal/sched"
 )
 
-// SnapshotVersion is the JSON schema version of Snapshot. Fields are only added within a version.
-const SnapshotVersion = 1
+// SnapshotVersion is the JSON schema version of Snapshot. Fields are only added within a version. Version 2 (0.4)
+// drops the CPU ask, grant and floor of 0.3.
+const SnapshotVersion = 2
 
 // Snapshot is the live view `idem load` prints (design §4.8.9): each pool's capacity and what is in use, split
 // into idem's share and everything else, the ceiling, the leases and the queue.
@@ -46,31 +46,37 @@ type PoolView struct {
 
 // LeaseView is a running job.
 type LeaseView struct {
-	Repo  string    `json:"repo"`
-	Sha   string    `json:"sha,omitempty"`
-	Job   string    `json:"job,omitempty"`
-	Place string    `json:"place"` // vm | host
+	Repo  string `json:"repo"`
+	Sha   string `json:"sha,omitempty"`
+	Job   string `json:"job,omitempty"`
+	Place string `json:"place"` // vm | host
+	// Lane is heavy or light; a lease from before 0.4 has none recorded and is read from its CPU figures.
+	Lane  string    `json:"lane"`
 	Since time.Time `json:"since"`
-	// WeightCPU and WeightMem are the grant, as they were before grants; AskCPU and GrantCPU say it outright.
+	// QuotaCPU is a heavy container's CPU quota in cores; 0 for none.
+	QuotaCPU float64 `json:"quotaCpu"`
+	// WeightCPU and WeightMem are the lease's weight: for a heavy lease the cap, else 1 core, and its memory ask. A
+	// lease from before 0.4 gives its grant.
 	WeightCPU float64 `json:"weightCpu"`
 	WeightMem int64   `json:"weightMem"`
-	AskCPU    float64 `json:"askCpu"`
-	GrantCPU  float64 `json:"grantCpu"`
 	UseCPU    float64 `json:"useCpu"`
 	UseMem    int64   `json:"useMem"`
 }
 
 // WaiterView is a queued run.
 type WaiterView struct {
-	Position int       `json:"position"`
-	Repo     string    `json:"repo"`
-	Sha      string    `json:"sha,omitempty"`
-	Job      string    `json:"job,omitempty"`
-	Since    time.Time `json:"since"`
-	// AskCPU is the CPU the job asks for, FloorCPU the least it may start with and Why what it waits for.
-	AskCPU   float64 `json:"askCpu,omitempty"`
-	FloorCPU float64 `json:"floorCpu,omitempty"`
-	Why      string  `json:"why,omitempty"`
+	Position int `json:"position"` // in the whole queue, both lanes
+	// Lane is heavy or light and LanePosition the place in that lane's FIFO. QuotaCPU is the quota a heavy
+	// container job will get, 0 for none or unknown.
+	Lane         string    `json:"lane"`
+	LanePosition int       `json:"lanePosition"`
+	QuotaCPU     float64   `json:"quotaCpu"`
+	Repo         string    `json:"repo"`
+	Sha          string    `json:"sha,omitempty"`
+	Job          string    `json:"job,omitempty"`
+	Since        time.Time `json:"since"`
+	// Why is what the job waits for.
+	Why string `json:"why,omitempty"`
 }
 
 // NewSnapshot assembles the view from a sample, the leases and the queue. ceiling is a percent.
@@ -88,27 +94,30 @@ func NewSnapshot(mode string, ceiling float64, sm sched.Sample, leases []sched.L
 			place = "host"
 		}
 		s.Leases = append(s.Leases, LeaseView{Repo: l.Repo, Sha: l.Sha, Job: l.Job, Place: place, Since: l.Admitted,
-			WeightCPU: l.Grant.CPU, WeightMem: l.Grant.Mem, AskCPU: l.Ask.CPU, GrantCPU: l.Grant.CPU, UseCPU: l.Measured.CPU, UseMem: l.Measured.Mem})
+			Lane: string(sched.LaneOf(l, sm)), QuotaCPU: l.Quota,
+			WeightCPU: l.Grant.CPU, WeightMem: l.Grant.Mem, UseCPU: l.Measured.CPU, UseMem: l.Measured.Mem})
 	}
 	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].Seq < waiting[j].Seq })
+	lanePos := LanePositions(waiting)
 	for i, w := range waiting {
-		s.Queue = append(s.Queue, WaiterView{Position: i + 1, Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, AskCPU: w.AskCPU, FloorCPU: cappedFloor(w, sm, ceiling), Why: w.Why})
+		var quota float64
+		if w.Lane == sched.Heavy && w.Place == sched.InVM && sm.VMCap.CPU > 0 {
+			quota = sched.HeavyQuota(sm.VMCap.CPU, ceiling)
+		}
+		s.Queue = append(s.Queue, WaiterView{Position: i + 1, Lane: string(w.Lane), LanePosition: lanePos[i], QuotaCPU: quota, Repo: w.Repo, Sha: w.Sha, Job: w.Job, Since: w.Since, Why: w.Why})
 	}
 	return s
 }
 
-// cappedFloor is a waiter's floor, never above the ceiling of the smaller pool a container job loads (design
-// §4.8.3). A ticket behind another waiter still has the floor it was taken with, before any capacity was read. A
-// native run or `idem lock` needs its whole ask.
-func cappedFloor(w sched.Waiter, sm sched.Sample, ceiling float64) float64 {
-	if w.Place != sched.InVM || sm.HostCap.CPU <= 0 {
-		return w.Floor
+// LanePositions is each waiter's place in its own lane's FIFO, for waiters in ticket order.
+func LanePositions(waiting []sched.Waiter) []int {
+	n := map[sched.Lane]int{}
+	out := make([]int, len(waiting))
+	for i, w := range waiting {
+		n[w.Lane]++
+		out[i] = n[w.Lane]
 	}
-	limit := sm.HostCap.CPU
-	if sm.VMCap.CPU > 0 {
-		limit = math.Min(limit, sm.VMCap.CPU)
-	}
-	return math.Min(w.Floor, limit*ceiling/100)
+	return out
 }
 
 func nonneg(v float64) float64 {
@@ -146,24 +155,100 @@ func (s Snapshot) Text() string {
 		b.WriteString("  nothing from idem\n")
 	}
 	for _, l := range s.Leases {
-		held := fmt.Sprintf("weight %.1f cpu %s", l.GrantCPU, fmtGiB(l.WeightMem))
-		if l.GrantCPU < l.AskCPU-1e-9 {
-			held = fmt.Sprintf("%.1f of %.1f cores %s", l.GrantCPU, l.AskCPU, fmtGiB(l.WeightMem))
+		held := fmt.Sprintf("weight %.1f cpu %s", l.WeightCPU, fmtGiB(l.WeightMem))
+		if l.QuotaCPU > 0 {
+			held = fmt.Sprintf("%.1f cpu quota %s", l.QuotaCPU, fmtGiB(l.WeightMem))
 		}
-		fmt.Fprintf(&b, "  %-10s %-8s %-12s %-5s %s · using %.1f cpu %s · %s\n", l.Repo, short(l.Sha), l.Job, l.Place,
+		fmt.Fprintf(&b, "  %-6s %-10s %-8s %-12s %-5s %s · using %.1f cpu %s · %s\n", laneName(l.Lane), l.Repo, short(l.Sha), l.Job, l.Place,
 			held, l.UseCPU, fmtGiB(l.UseMem), age(s.At.Sub(l.Since)))
+	}
+	if h := s.heavyHolders(); len(h) > 0 {
+		fmt.Fprintf(&b, "  heavy slot held by %s\n", strings.Join(h, ", "))
 	}
 	b.WriteString("\nqueue\n")
 	if len(s.Queue) == 0 {
 		b.WriteString("  empty\n")
 	}
+	heavy := 0
 	for _, w := range s.Queue {
-		fmt.Fprintf(&b, "  %d. %s @ %s, waiting %s%s\n", w.Position, w.Repo, short(w.Sha), age(s.At.Sub(w.Since)), w.needs())
+		if w.Lane == string(sched.Heavy) {
+			heavy++
+		}
+	}
+	if heavy == 0 { // no heavy waiter: one list, as before 0.4
+		for _, w := range s.Queue {
+			s.queueRow(&b, w, w.Position)
+		}
+	} else {
+		for _, lane := range []string{"heavy", "light"} {
+			var in []WaiterView
+			for _, w := range s.Queue {
+				if laneName(w.Lane) == lane {
+					in = append(in, w)
+				}
+			}
+			if len(in) == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "  %s lane: %d waiting\n", lane, len(in))
+			for _, w := range in {
+				s.queueRow(&b, w, w.LanePosition)
+			}
+		}
 	}
 	for _, p := range s.Problems {
 		fmt.Fprintf(&b, "\nnote: %s\n", p)
 	}
 	return b.String()
+}
+
+// laneName is a lane as the view names it: a record with none is light.
+func laneName(l string) string {
+	if l == string(sched.Heavy) {
+		return "heavy"
+	}
+	return "light"
+}
+
+// heavyHolders names the jobs that hold the heavy slot, oldest first, with how long each has run.
+func (s Snapshot) heavyHolders() []string {
+	var held []LeaseView
+	for _, l := range s.Leases {
+		if l.Lane == string(sched.Heavy) {
+			held = append(held, l)
+		}
+	}
+	sort.SliceStable(held, func(i, j int) bool { return held[i].Since.Before(held[j].Since) })
+	var out []string
+	for _, l := range held {
+		n := l.Repo
+		if l.Job != "" {
+			n += " " + l.Job
+		}
+		if l.Sha != "" {
+			n += " @ " + short(l.Sha)
+		}
+		if d := age(s.At.Sub(l.Since)); d != "0s" {
+			n += " (" + d + ")"
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// queueRow is one waiter: its place, and on the next line what it waits for.
+func (s Snapshot) queueRow(b *strings.Builder, w WaiterView, pos int) {
+	fmt.Fprintf(b, "  %d. %s%s @ %s, waiting %s\n", pos, w.Repo, jobSuffix(w.Job), short(w.Sha), age(s.At.Sub(w.Since)))
+	if w.Why != "" {
+		fmt.Fprintf(b, "     %s\n", w.Why)
+	}
+}
+
+func jobSuffix(job string) string {
+	if job == "" {
+		return ""
+	}
+	return " " + job
 }
 
 func fmtGiB(n int64) string { return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30)) }
@@ -180,16 +265,4 @@ func age(d time.Duration) string {
 		d = 0
 	}
 	return d.Round(time.Second).String()
-}
-
-// needs is what a queued job needs, for the queue row: its floor and ask, or its whole ask when the floor is the ask.
-func (w WaiterView) needs() string {
-	switch {
-	case w.AskCPU <= 0:
-		return ""
-	case w.FloorCPU >= w.AskCPU-1e-9:
-		return fmt.Sprintf(", needs %.1f", w.AskCPU)
-	default:
-		return fmt.Sprintf(", needs at least %s (asks %.1f)", sched.ShowFloor(w.FloorCPU, 0), w.AskCPU)
-	}
 }

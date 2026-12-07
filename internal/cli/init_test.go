@@ -38,3 +38,12 @@ func TestInitNeverWritesThroughASymlink(t *testing.T) {
 		t.Errorf("stderr %q", errOut.String())
 	}
 }
+
+// The template writes `heavy: true`, which idem before 0.4 rejects: a development build writes 0.4.0 as the minimum.
+func TestInitMinimumReadsTheTemplatesKeys(t *testing.T) {
+	for v, want := range map[string]string{"0.0.0-dev": "0.4.0", "0.4.0": "0.4.0", "0.5.2": "0.5.2", "0.5.0-dev": "0.5.0"} {
+		if got := initMinimum(v); got != want {
+			t.Errorf("initMinimum(%q) = %q, want %q", v, got, want)
+		}
+	}
+}

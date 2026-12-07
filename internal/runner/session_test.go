@@ -115,6 +115,9 @@ func names(rs []JobResult) []string {
 func TestSessionRunsAJobOnce(t *testing.T) {
 	ex := &countExec{}
 	s := fakeSession(t, sessionOptions(t, sessionYAML), ex)
+	if s.o.running == nil {
+		t.Fatal("Open set no step counter: the hang rule could not tell that another job works (design §4.8.6)")
+	}
 	ctx := context.Background()
 	r1, err := s.RunJobs(ctx, []string{"build"})
 	if err != nil || !r1.OK || !reflect.DeepEqual(names(r1.Jobs), []string{"build"}) {

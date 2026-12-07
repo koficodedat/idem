@@ -31,10 +31,12 @@ type JobRec struct {
 	// What the job's containers peaked at (run records only; scheduler §4.8): cores and bytes.
 	PeakCPU float64 `json:"peakCpu,omitempty"`
 	PeakMem int64   `json:"peakMem,omitempty"`
-	// What the job asked for and was granted (cores; the grant only when it ran under a CPU limit), the other load
-	// in cores when it started, and how long it waited for the machine.
-	AskCPU   float64 `json:"askCpu,omitempty"`
-	GrantCPU float64 `json:"grantCpu,omitempty"`
+	// The lane the job ran in ("heavy" or "light", design §4.8.4), the CPU quota its container ran under (`--cpus`, in
+	// cores; 0 for none) and the IDEM_CPUS its steps got, the other load in cores when it started, and how long it
+	// waited for the machine. Records from 0.3 hold an askCpu and a grantCpu, which are read as nothing.
+	Lane     string  `json:"lane,omitempty"`
+	QuotaCPU float64 `json:"quotaCpu,omitempty"`
+	IdemCPUs int     `json:"idemCpus,omitempty"`
 	OtherCPU float64 `json:"otherCpu,omitempty"`
 	QueueMs  int64   `json:"queueMs,omitempty"`
 	// NotStarted: the run ended before the job started (design §4.8.5). Cancelled: a queue limit after a failure
@@ -43,6 +45,8 @@ type JobRec struct {
 	Cancelled  bool `json:"cancelled,omitempty"`
 	// Stop: a clock stopped the job before it gave a verdict, "timeout" or "run-deadline" (design §7.1). Not a failure.
 	Stop string `json:"stop,omitempty"`
+	// Hung: the hang rule stopped the job (design §4.8.6).
+	Hung bool `json:"hung,omitempty"`
 }
 
 // Pass is a pass record (design §6.2): the reproducible part of a green full container run.

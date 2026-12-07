@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,12 +22,22 @@ import (
 	"github.com/koficodedat/idem/internal/userconfig"
 )
 
-// DefaultWeight is what a job with no declared weight and no history is admitted for. Proposed (design §4.8.4):
-// the metrics log replaces it with measured p90s.
-var DefaultWeight = sched.Pool{CPU: 1, Mem: 1 << 30}
+// DefaultWeight is the memory ask of a job with no declared weight and no history. Proposed (design §4.8.4): the
+// metrics log replaces it with the measured p90 of its peaks. A job asks for no CPU since 0.4.
+var DefaultWeight = sched.Pool{Mem: 1 << 30}
 
 // DefaultPoll is how often a running job's use is sampled.
 const DefaultPoll = 5 * time.Second
+
+// LaneLight is the lane a light job's line records (design §4.8.4). A job line with a lane reads with the 0.4 rules,
+// also from a development build (the replay test).
+const LaneLight = string(sched.Light)
+
+// What a job line's waitedFor names (design §4.8.9): the last thing the job waited for, or in observe would have.
+const (
+	WaitedMem   = "mem"
+	WaitedHeavy = "heavy"
+)
 
 // Monitor is one run's view of the machine.
 type Monitor struct {
@@ -45,6 +56,8 @@ type Monitor struct {
 	Poll  time.Duration
 	// Queue is the longest a job waits for room in enforce mode (design §4.8.5); 0 means DefaultQueue.
 	Queue time.Duration
+	// HeavyLane is how many heavy jobs may run at once on this machine (design §4.8.8); 0 means 1.
+	HeavyLane int
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
@@ -53,11 +66,11 @@ type Monitor struct {
 	admitted map[string]Admitted   // finished jobs' admissions
 	used     map[string]Usage      // finished jobs' CPU use
 	busy     bool                  // the host was over the ceiling at some sample during this run
-	// reduced says, per job, whether its last attempt ran with a reduced grant and failed. A later attempt replaces
-	// an earlier one's: a memory-kill retry that passes leaves no reduced failure.
-	reduced  map[string]bool
+	// verdicts is each job's verdict, as its line records it. A later attempt replaces an earlier one's.
+	verdicts map[string]sched.Verdict
 	last     sched.Sample
 	haveLast bool
+	lastAt   time.Time // when last was taken (m.now)
 	pollCtx  context.Context
 	pollStop context.CancelFunc
 	stop     chan struct{}
@@ -82,22 +95,24 @@ func (m *Monitor) ceiling() float64 {
 // Enabled reports whether the monitor does anything.
 func (m *Monitor) Enabled() bool { return m != nil && m.Mode != userconfig.Off }
 
+func (m *Monitor) heavyWidth() int { return max(m.HeavyLane, 1) }
+
 // Admitted is what a job asked for, what it got and the state of the machine when it started (design §4.8.9).
 type Admitted struct {
-	Ask, Grant sched.Pool
-	// Floor is the least CPU the job could start with, and OtherCPU the host's other load in cores. In observe both
-	// are what enforce would have used.
-	Floor, OtherCPU float64
-	QueueMs         int64
-	// Native is a native run or `idem lock` (no grant). Guessed is a weight from no declaration and no history.
+	// Ask is what the job asks for: its memory, the only thing admitted on (design §4.8.3). Its CPU is always 0.
+	Ask sched.Pool
+	// OtherCPU is the host's other load in cores, for the record.
+	OtherCPU float64
+	QueueMs  int64
+	// Native is a native run or `idem lock`. Guessed is a memory ask from no declaration and no history.
 	Native, Guessed bool
-	// Limited says the container ran under a CPU limit equal to Grant: enforce, a container, a known weight.
-	Limited bool
+	// Lane is the job's lane (design §4.8.4). Quota is the --cpus a heavy container runs under in enforce: 0 when
+	// that is the whole VM (no --cpus), and for any other job. IdemCPUs is the IDEM_CPUS its steps get: enforce,
+	// container jobs only, else 0.
+	Lane     sched.Lane
+	Quota    float64
+	IdemCPUs int
 }
-
-// Reduced reports whether the job started with less CPU than it asked for: its container ran under a CPU limit
-// below the ask. A grant below the ask limits nothing when the container stays uncapped (a guessed weight).
-func (a Admitted) Reduced() bool { return a.Limited && a.Grant.CPU < a.Ask.CPU-1e-9 }
 
 // Admission is what job was admitted for, also after it is done, for the run's records. False when it never had a
 // slot. Safe on a nil Monitor.
@@ -124,10 +139,12 @@ type Slot struct {
 	native bool
 	h      *sched.Handle
 	start  time.Time
-	ask    sched.Pool // what the job wants
-	grant  sched.Pool // what it was admitted for: the ask in observe, and for a native run
+	ask    sched.Pool // what the job wants: its memory
+	lane   sched.Lane
 	dec    sched.Decision
 	adm    Admitted // guarded by mu
+	// idemCPUs is the IDEM_CPUS the job's steps get (enforce, a container job), else 0.
+	idemCPUs int
 
 	guessed bool
 	entry   metrics.Line // the machine at admission
@@ -156,26 +173,28 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		return nil, nil
 	}
 	ask, basis := m.weightFor(job)
+	lane := m.laneFor(job)
 	place := sched.InVM
 	if native {
 		place = sched.OnHost
 	}
-	s := &Slot{m: m, job: job.Name, native: native, ask: ask, grant: ask}
-	s.guessed = !basis // a default guess is admitted for, never enforced as a container cap
+	s := &Slot{m: m, job: job.Name, native: native, ask: ask, lane: lane}
+	s.guessed = !basis // a guessed memory ask is admitted for, never enforced as a container limit
 	s.entry = metrics.Line{Kind: metrics.KindJob, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Job: job.Name, Idem: m.Idem,
-		Mode: string(m.Mode), Native: native, WeightCPU: ask.CPU, WeightMem: ask.Mem}
-	s.adm = Admitted{Ask: ask, Grant: ask, Native: native, Guessed: !basis}
+		Mode: string(m.Mode), Native: native, Lane: string(lane), LaneDeclared: job.Heavy != nil, WeightMem: ask.Mem}
+	s.adm = Admitted{Ask: ask, Native: native, Guessed: !basis, Lane: lane}
 	var h *sched.Handle
 	var err error
 	if m.Enforcing() {
-		var queued time.Duration
-		h, queued, s.vmCap, s.dec, err = m.admit(ctx, job.Name, place, ask, wait)
+		var a admission
+		a, err = m.admit(ctx, job.Name, place, lane, ask, wait)
 		if err != nil {
 			var busy *BusyError
 			if errors.As(err, &busy) {
 				l := s.entry
 				l.At, l.QueueMs, l.Outcome = m.now(), busy.Waited.Milliseconds(), sched.OutcomeBusy
-				l.FloorCPU, l.OtherBelowFloor = busy.Floor, busy.OtherBelowFloor
+				l.OtherBelowFloor, l.WaitedFor = busy.OtherBelowMem, a.waitedFor
+				m.judged(job.Name, sched.Judge(FactsFromLine(l))) // not tested: it never ran
 				_ = metrics.Append(m.MetricsDir, l, l.At)
 				return nil, err
 			}
@@ -185,18 +204,28 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 			// The scheduler's own files failed (unwritable state dir...): never fail the gate for that. Run uncounted.
 			return nil, nil
 		}
-		s.entry.QueueMs = queued.Milliseconds()
-		s.grant = s.dec.Grant
-		if s.grant == (sched.Pool{}) {
-			s.grant = ask
+		h, s.vmCap, s.dec = a.h, a.vm, a.dec
+		s.entry.QueueMs, s.entry.WaitedFor = a.queued.Milliseconds(), a.waitedFor
+		s.entry.OtherBelowFloor = s.dec.OtherBelowMem
+		s.adm.OtherCPU, s.adm.QueueMs = s.dec.OtherCPU, s.entry.QueueMs
+		if !native {
+			s.idemCPUs = a.idemCPUs
+			s.adm.IdemCPUs, s.entry.IdemCPUs = a.idemCPUs, a.idemCPUs
+			s.adm.Quota = s.cpuLimit()
+			s.entry.GrantCPU = s.adm.Quota
 		}
-		s.adm.Grant, s.adm.Floor, s.adm.OtherCPU, s.adm.QueueMs = s.grant, s.dec.Floor, s.dec.OtherCPU, s.entry.QueueMs
-		s.entry.FloorCPU, s.entry.OtherBelowFloor = s.dec.Floor, s.dec.OtherBelowFloor
-		if !native && !s.guessed {
-			s.adm.Limited, s.entry.GrantCPU = true, s.grant.CPU
+	} else {
+		m.mu.Lock()
+		last, have := m.last, m.haveLast
+		m.mu.Unlock()
+		var capCPU float64 // the cap an older reader sees on a heavy lease; unknown before the first sample
+		if have {
+			capCPU = sched.LaneCap(last, m.ceiling()*100)
 		}
-	} else if h, err = m.Store.Register(lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}, place, ask); err != nil {
-		return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
+		who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}
+		if h, err = m.Store.RegisterLane(who, place, lane, ask.Mem, capCPU); err != nil {
+			return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
+		}
 	}
 	s.start = m.now()
 	s.h = h
@@ -250,18 +279,22 @@ func (s *Slot) fill(sm sched.Sample) {
 		s.noteBusy(e.HostCPU, e.HostMem)
 	}
 	e.HostCapCPU, e.HostCapMem, e.VMCapCPU, e.VMCapMem = sm.HostCap.CPU, sm.HostCap.Mem, sm.VMCap.CPU, sm.VMCap.Mem
-	d := sched.Admission(sm, leases, s.ask, place, s.m.ceiling()*100, s.m.now())
+	d := sched.Admission(sm, leases, s.ask.Mem, s.lane, place, s.m.ceiling()*100, s.m.heavyWidth(), s.m.now())
 	if !d.OK {
 		e.WouldDelay = d.Why
 	}
 	s.mu.Lock()
 	if !s.m.Enforcing() { // in enforce the admission's own decision was recorded at Enter
-		// Observe never limits anything: it records only what enforce would have granted.
-		e.FloorCPU, e.OtherBelowFloor = d.Floor, d.OtherBelowFloor
-		if d.OK {
-			e.WouldGrantCPU = d.Grant.CPU
+		// Observe never limits or delays anything: it records what enforce would have waited for and the IDEM_CPUS it
+		// would have set (design §4.8.8).
+		e.OtherBelowFloor = d.OtherBelowMem
+		if !d.OK {
+			e.WaitedFor = waitedForKind(d.Kind)
 		}
-		s.adm.Floor, s.adm.OtherCPU = d.Floor, d.OtherCPU
+		if !s.native && sm.VMCap.CPU > 0 { // enforce admits no container without a VM reading
+			e.IdemCPUs = sched.IdemCPUs(sm, leases, s.m.ceiling()*100)
+		}
+		s.adm.OtherCPU = d.OtherCPU
 	}
 	s.entry, s.filled = e, true // published together
 	s.mu.Unlock()
@@ -282,7 +315,8 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 	var w sched.Pool
 	basis := true // declared, or learned from at least one measured run
 	if job.Weight != nil {
-		w = sched.Pool{CPU: job.Weight.CPU, Mem: job.Weight.Mem}
+		// A declared weight pins the memory; its cpu, if any, is read and ignored (design §4.8.4).
+		w = sched.Pool{Mem: job.Weight.Mem}
 	} else {
 		w, basis = m.learnedWeight(job)
 	}
@@ -295,60 +329,126 @@ func (m *Monitor) weightFor(job *config.Job) (sched.Pool, bool) {
 	return w, basis
 }
 
+// laneFor is a job's lane (design §4.8.4): its `heavy:`, else heavy when the median CPU work of its last 10 passed
+// container runs (sched.HeavyByWork) is at least sched.HeavyWork, else light. Only a passed run did all its work: a
+// failed one, or one a clock, a signal or a hang stopped, did only part. A native run or `idem lock` is left out
+// (design §4.8.7: a native run takes the lane of the job's container runs). A line without workCpu (older than 0.3.2)
+// counts its mean CPU times its duration, and is left out with no mean.
+func (m *Monitor) laneFor(job *config.Job) sched.Lane {
+	if job.Heavy != nil {
+		if *job.Heavy {
+			return sched.Heavy
+		}
+		return sched.Light
+	}
+	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
+	var works []float64
+	for _, l := range lines {
+		if l.Kind != metrics.KindJob || l.Repo != m.Repo || l.Job != job.Name || l.Native || !passedWhole(l) {
+			continue
+		}
+		switch {
+		case l.WorkCPU > 0:
+			works = append(works, l.WorkCPU)
+		case l.CPUMean > 0:
+			works = append(works, l.CPUMean*float64(l.DurMs)/1000)
+		}
+	}
+	if sched.HeavyByWork(works) {
+		return sched.Heavy
+	}
+	return sched.Light
+}
+
+// passedWhole reports whether a job line is a run that passed and did all its work: nothing stopped it, it did not
+// hang, and the run did not mark it as never started or cut short.
+func passedWhole(l metrics.Line) bool {
+	return l.Outcome == sched.OutcomePass && l.Stop == "" && !l.Hung && !l.NotStarted && !l.Cancelled && !l.TimedOut
+}
+
+// waitedForKind is what a waiting kind from sched.Admission names in a job line's waitedFor: the heavy slot, else
+// memory (memory, pressure, swap, an oversized ask, or no reading of it).
+func waitedForKind(kind string) string {
+	if kind == sched.KindLane {
+		return WaitedHeavy
+	}
+	return WaitedMem
+}
+
+// waitedForNote is what a waiter's note names in waitedFor: the heavy lane (the slot, or the heavy tickets ahead), or
+// memory (a light head waiting for it, or the light tickets ahead of a job waiting behind that head). The spacing
+// between admissions names nothing: "" keeps what was named before.
+func waitedForNote(why string) string {
+	switch {
+	case strings.HasPrefix(why, sched.HeavyQueuedPrefix):
+		return WaitedHeavy
+	case strings.HasPrefix(why, sched.SpacingPrefix):
+		return ""
+	}
+	return WaitedMem
+}
+
+// WaitingFor is what a job waits for after the waiter's note why, given prev, what it waited for before; for a
+// message when the run ends first (design §4.8.5): "the heavy lane behind gamma e2e @ 3f1c2ab", "its turn, queued
+// behind gamma unit @ 3f1c2ab" or "memory: vm mem: …". A holder's age and the queue position are left out: the note
+// may be 30 s old. The spacing between admissions is named only when the job waited for nothing else.
+func WaitingFor(prev, why string) string {
+	switch {
+	case strings.HasPrefix(why, sched.HeavyQueuedPrefix):
+		return "the heavy lane behind " + holderOf(strings.TrimPrefix(why, sched.HeavyQueuedPrefix))
+	case strings.HasPrefix(why, sched.QueuedPrefix):
+		return "its turn, queued behind " + holderOf(strings.TrimPrefix(why, sched.QueuedPrefix))
+	case strings.HasPrefix(why, sched.SpacingPrefix):
+		if prev != "" {
+			return prev
+		}
+		return "admission, spaced " + strings.TrimPrefix(why, sched.SpacingPrefix)
+	}
+	return "memory: " + why
+}
+
+// holderOf is the holder a queue note names, without its age and the position: "gamma e2e @ 3f1c2ab (2m10s),
+// position 2" gives "gamma e2e @ 3f1c2ab".
+func holderOf(s string) string {
+	for _, cut := range []string{" (", ", position"} {
+		if i := strings.Index(s, cut); i >= 0 {
+			s = s[:i]
+		}
+	}
+	return s
+}
+
+// learnedWeight is the memory ask learned from the job's last runs (sched.LearnMem), and whether any measured run
+// gave a basis. Only memory is learned: a job's CPU is not asked for since 0.4 (design §4.8.4).
 func (m *Monitor) learnedWeight(job *config.Job) (sched.Pool, bool) {
 	lines, _ := metrics.Read(m.MetricsDir, m.now().Add(-metrics.Retention))
-	var runs []sched.RunCPU
 	var mems []int64
 	for _, l := range lines {
 		if l.Kind == metrics.KindJob && l.Repo == m.Repo && l.Job == job.Name && !l.Cancelled && !l.NotStarted && (l.PeakCPU > 0 || l.PeakMem > 0) {
-			runs = append(runs, m.runCPU(l))
 			mems = append(mems, l.PeakMem)
 		}
 	}
-	w := sched.Pool{CPU: sched.LearnCPUAsk(runs, DefaultWeight.CPU), Mem: sched.LearnMem(mems, DefaultWeight.Mem)}
-	if w.CPU < minWeight.CPU {
-		w.CPU = minWeight.CPU
-	}
+	w := sched.Pool{Mem: sched.LearnMem(mems, DefaultWeight.Mem)}
 	if w.Mem < minWeight.Mem {
 		w.Mem = minWeight.Mem
 	}
-	return w, len(runs) > 0
+	return w, len(mems) > 0
 }
 
-// runCPU reads one metrics line as a run's CPU. A line from an idem older than grants has no p90 and no grant: it
-// is an uncapped run with its peak as the p90.
-func (m *Monitor) runCPU(l metrics.Line) sched.RunCPU {
-	if l.BeforeP90() {
-		return sched.RunCPU{P90: l.PeakCPU}
-	}
-	r := sched.RunCPU{P90: l.CPUP90, Grant: l.GrantCPU, OverShare: l.CPUOverShare}
-	pool := l.VMCapCPU
-	if l.HostCapCPU > 0 && (pool == 0 || l.HostCapCPU < pool) {
-		pool = l.HostCapCPU
-	}
-	r.Cap = m.ceiling() * pool
-	return r
-}
-
-// cpuStats is the mean, the nearest-rank p90 and the share of samples above sched.ThrottleAt of grant (0 when
-// grant is 0, no limit).
-func cpuStats(samples []float64, grant float64) (mean, p90, over float64) {
+// cpuStats is the mean and the nearest-rank p90 of a job's CPU samples.
+func cpuStats(samples []float64) (mean, p90 float64) {
 	if len(samples) == 0 {
-		return 0, 0, 0
+		return 0, 0
 	}
 	var sum float64
-	var n int
 	for _, c := range samples {
 		sum += c
-		if grant > 0 && c > sched.ThrottleAt*grant {
-			n++
-		}
 	}
-	return sum / float64(len(samples)), sched.P90(samples), float64(n) / float64(len(samples))
+	return sum / float64(len(samples)), sched.P90(samples)
 }
 
-// minWeight keeps a learned weight (and so a container limit) from becoming something Docker rejects.
-var minWeight = sched.Pool{CPU: 0.5, Mem: 512 << 20}
+// minWeight keeps a learned memory ask (and so a container limit) from becoming something Docker rejects.
+var minWeight = sched.Pool{Mem: 512 << 20}
 
 // Start begins sampling (idempotent). Call it when the run begins so the first job finds a warm reading.
 func (m *Monitor) Start() {
@@ -395,9 +495,12 @@ func (m *Monitor) pollOnce() {
 		return out
 	}
 	if m.Take != nil {
-		sm, _ := m.Take(ctx) // partial readings are kept; Admission names what is missing
+		// Partial readings are kept here; Admission names what is missing. A whole one is also kept in the store's
+		// Readings, with the leases read before it, for this run's waiters (design §4.8.3).
+		r, _ := m.Store.Read(ctx, m.Take)
+		sm := r.Sample
 		m.mu.Lock()
-		m.last, m.haveLast = sm, true
+		m.last, m.haveLast, m.lastAt = sm, true, m.now()
 		m.mu.Unlock()
 		for _, s := range snapshot() {
 			s.fill(sm)
@@ -438,19 +541,29 @@ func (s *Slot) measured(use sched.Pool) {
 	}
 }
 
-// JobEnd is how a job finished.
+// JobEnd is how a job finished: the facts its verdict is judged from (sched.Judge, design §4.8.9). Done writes each
+// to the job's line and the line's outcome from Judge, so the line can be judged again (the replay test).
 type JobEnd struct {
+	// OK: the job passed. With Exit nil it stands for exit 0: `idem lock` gives only that.
 	OK bool
-	// Resource is an OOM kill or an out-of-space error.
+	// Exit is the step's own exit code when the job's last step exited by itself; nil when something else ended it
+	// (a stop, a memory kill, idem or Docker).
+	Exit *int
+	// Resource: a container was killed for memory (the line's oom).
 	Resource bool
 	// NotStarted and Cancelled mark a job the run stopped (design §4.8.5). The line carries the mark and the job
 	// does not turn the run load-affected.
 	NotStarted, Cancelled bool
 	// TimedOut: the job's timeout or the run deadline stopped it while it worked (design §4.8.10).
 	TimedOut bool
-	// Stop is what stopped the job before it could give a verdict: "timeout" or "run-deadline" (design §7.1). The
-	// line is then not tested, whatever else is true. Empty for a job that ended by itself.
+	// Stop is what stopped the job before it could give a verdict: "timeout", "run-deadline", "interrupt" or
+	// "no-progress". Empty for a job that ended by itself.
 	Stop string
+	// Net: the job can reach the network. Hung: the hang rule stopped it (design §4.8.6). IdemErr: idem or Docker
+	// failed, not the command. CouldNotStart: Docker could not start a container (design §7.1). Attempt is 1 for the
+	// retry after a memory kill.
+	Net, Hung, IdemErr, CouldNotStart bool
+	Attempt                           int
 }
 
 // Usage is the CPU a finished job used, from the samples taken while it ran. Samples is 0 when none was taken, and
@@ -471,6 +584,14 @@ func (m *Monitor) Usage(job string) Usage {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.used[job]
+}
+
+// SetPGID records a host command's process group in the slot's lease (`idem lock`): a heavy lock lease whose idem
+// is gone is stale, and the next waiter stops that group (design §4.8.7). Safe on a nil Slot.
+func (s *Slot) SetPGID(pgid int) {
+	if s != nil && s.h != nil {
+		s.h.SetPGID(pgid)
+	}
 }
 
 // Done releases the lease and writes the job's metrics line. Safe on a nil Slot.
@@ -511,30 +632,102 @@ func (s *Slot) Done(e JobEnd) {
 	l.At = s.m.now()
 	l.DurMs = l.At.Sub(s.start).Milliseconds()
 	l.PeakCPU, l.PeakMem = peak.CPU, peak.Mem
-	l.CPUMean, l.CPUP90, l.CPUOverShare = cpuStats(cpus, l.GrantCPU)
+	l.CPUMean, l.CPUP90 = cpuStats(cpus)
 	if len(cpus) > 0 {
 		l.WorkCPU = l.CPUMean * float64(l.DurMs) / 1000
 	}
-	// A job that ran with less CPU than it asked for and failed is load-affected, whatever the host load (§4.8.6). One
-	// a clock stopped did not fail: it is not tested.
 	l.NotStarted, l.Cancelled, l.TimedOut, l.Stop = e.NotStarted, e.Cancelled, e.TimedOut, e.Stop
-	reduced := adm.Reduced() && !e.NotStarted && !e.Cancelled
+	l.Exit = e.Exit
+	if l.Exit == nil && e.OK {
+		l.Exit = new(int)
+	} else if l.Exit != nil {
+		code := *l.Exit
+		l.Exit = &code
+	}
+	l.Net, l.Hung, l.OOM, l.IdemErr, l.CouldNotStart, l.Attempt = e.Net, e.Hung, e.Resource, e.IdemErr, e.CouldNotStart, e.Attempt
+	// The verdict is Judge of the facts the line records, so the line can be judged again and say the same.
+	v := sched.Judge(FactsFromLine(l))
 	cores := l.VMCapCPU
 	if s.native || cores == 0 {
 		cores = l.HostCapCPU
 	}
 	s.m.mu.Lock()
-	if s.m.reduced == nil {
-		s.m.reduced = map[string]bool{}
-	}
-	s.m.reduced[s.job] = reduced && !e.OK && e.Stop == ""
 	if s.m.used == nil {
 		s.m.used = map[string]Usage{}
 	}
 	s.m.used[s.job] = Usage{CPU: l.CPUMean, Work: l.WorkCPU, Cores: cores, Samples: len(cpus)}
 	s.m.mu.Unlock()
-	l.Outcome = sched.Classify(sched.Facts{OK: e.OK, NotTested: e.Stop != "", ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
+	s.m.judged(s.job, v)
+	l.Outcome = outcome(v, sched.Facts{HostBusy: busy})
 	_ = metrics.Append(s.m.MetricsDir, l, l.At)
+}
+
+// judged records job's verdict for the run's fold. A later attempt replaces an earlier one's.
+func (m *Monitor) judged(job string, v sched.Verdict) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.verdicts == nil {
+		m.verdicts = map[string]sched.Verdict{}
+	}
+	m.verdicts[job] = v
+}
+
+// outcome is the metrics log's class for a verdict (design §4.8.9). Only labels are added: a failure is
+// cancelled-deadline when limits.run ended its run, else load-affected when the host was over the ceiling, else
+// gate; a run not tested because the machine stayed busy is machine-busy.
+func outcome(v sched.Verdict, f sched.Facts) string {
+	switch v {
+	case sched.VerdictPass:
+		return sched.OutcomePass
+	case sched.VerdictResource:
+		return sched.OutcomeResource
+	case sched.VerdictFailure:
+		switch {
+		case f.DeadlineHit:
+			return sched.OutcomeCancelledDead
+		case f.HostBusy:
+			return sched.OutcomeLoadAffected
+		}
+		return sched.OutcomeGate
+	}
+	if f.Busy {
+		return sched.OutcomeBusy
+	}
+	return sched.OutcomeNotTested
+}
+
+// FactsFromLine reads the facts a 0.4 job line records, so its verdict can be judged again (design §4.8.9, the
+// replay test). It is a straight read: Started is the line's not-started mark turned around, StartFailed its
+// could-not-start mark, and every other fact its own field. A line older than 0.4 records no exit, no hang and no
+// could-not-start mark; this does not guess them.
+func FactsFromLine(l metrics.Line) sched.JobFacts {
+	f := sched.JobFacts{Mode: l.Mode, Started: !l.NotStarted, StartFailed: l.CouldNotStart, Stop: l.Stop, Hung: l.Hung,
+		Net: l.Net, OOM: l.OOM, IdemError: l.IdemErr, Cancelled: l.Cancelled}
+	if l.Exit != nil {
+		code := *l.Exit
+		f.Exit = &code
+	}
+	return f
+}
+
+// HostFresh is how old the last host sample may be for HostCalm: twice the longest interval the hang rule allows
+// between its own reads. Sampling every 5 s, an older sample means the host or idem stalled. Proposed (design §4.8.6).
+const HostFresh = 30 * time.Second
+
+// HostCalm reports whether the host's last sample shows memory pressure below critical and swap-out within the
+// admission gate (design §4.8.6, condition 5). A missing sample, or one older than HostFresh, is not calm. With no
+// host sampler (Take nil), or no scheduler, there is nothing to read: calm. Safe on a nil Monitor.
+func (m *Monitor) HostCalm() bool {
+	if !m.Enabled() || m.Take == nil {
+		return true
+	}
+	m.mu.Lock()
+	last, have, at := m.last, m.haveLast, m.lastAt
+	m.mu.Unlock()
+	if !have || m.now().Sub(at) > HostFresh {
+		return false
+	}
+	return last.MemPressure < sched.CriticalPressure && last.SwapOutBytesPerSec <= sched.SwapBlockBytesPerSec
 }
 
 // HostBusy reports whether the host was over the ceiling at any sample during this run.
@@ -547,15 +740,14 @@ func (m *Monitor) HostBusy() bool {
 	return m.busy
 }
 
-// RunEnd is how the whole run finished.
+// RunEnd is how the whole run finished, as the caller saw it. Finish folds the run's class from its jobs' verdicts
+// (fold); these say only what the jobs' lines cannot.
 type RunEnd struct {
-	OK        bool
-	Busy      bool // a job waited limits.queue and the run was refused
-	NotTested bool // nothing tested and no job failed: Docker could not start a container, a clock or a signal stopped the run (design §7.1)
+	OK   bool // the run passed
+	Busy bool // a job waited limits.queue and the run was refused
 	// Stop is what stopped a not-tested run: "timeout", "run-deadline" or "interrupt"; empty otherwise.
 	Stop        string
-	DeadlineHit bool
-	Resource    bool
+	DeadlineHit bool // limits.run ended the run: a failed run is cancelled-deadline
 	Passed      int
 	Total       int
 	// NotStarted counts jobs that never started because the run ended first.
@@ -590,14 +782,40 @@ func (m *Monitor) Finish(e RunEnd) string {
 	}
 	m.Stop()
 	m.mu.Lock()
-	busy, reduced := m.busy, slices.Contains(slices.Collect(maps.Values(m.reduced)), true)
+	busy := m.busy
+	v := fold(e, slices.Collect(maps.Values(m.verdicts)))
 	m.mu.Unlock()
-	out := sched.Classify(sched.Facts{OK: e.OK, Busy: e.Busy, NotTested: e.NotTested, DeadlineHit: e.DeadlineHit, ResourceExhausted: e.Resource, HostBusy: busy, Reduced: reduced})
+	out := outcome(v, sched.Facts{Busy: e.Busy, DeadlineHit: e.DeadlineHit, HostBusy: busy})
 	l := metrics.Line{Kind: metrics.KindRun, Repo: m.Repo, Sha: m.Sha, Run: m.RunID, Idem: m.Idem, Mode: string(m.Mode),
 		Outcome: out, Stop: e.Stop, DurMs: e.Duration.Milliseconds(), JobsPassed: e.Passed, JobsTotal: e.Total, JobsNotStarted: e.NotStarted, At: m.now()}
 	_ = metrics.Append(m.MetricsDir, l, l.At)
 	return out
 }
+
+// fold is a run's verdict from its jobs' verdicts (the last attempt of each), as the replay test folds a run line.
+// The order keeps the run classes of 0.3.2:
+//   - a signal, or a refusal for room, makes the run not tested whatever its jobs said (design §7.1; §4.8.5:
+//     machine-busy);
+//   - else a memory kill makes it a resource run, also beside a failure; else any failure fails it;
+//   - else a job not tested, a job that never started or has no verdict, a stop, or a run the caller did not pass
+//     makes it not tested: a run with a job that never ran is never a pass (design §4.8.5);
+//   - else it passed. A run with nothing left to run (a reuse) passes.
+func fold(e RunEnd, jobs []sched.Verdict) sched.Verdict {
+	switch {
+	case e.Stop == stopInterrupt, e.Busy:
+		return sched.VerdictNotTested
+	case slices.Contains(jobs, sched.VerdictResource):
+		return sched.VerdictResource
+	case slices.Contains(jobs, sched.VerdictFailure):
+		return sched.VerdictFailure
+	case slices.Contains(jobs, sched.VerdictNotTested), e.NotStarted > 0, e.Total > len(jobs), e.Stop != "", !e.OK:
+		return sched.VerdictNotTested
+	}
+	return sched.VerdictPass
+}
+
+// stopInterrupt is a run's stop when a signal ended it (runner.StopInterrupt).
+const stopInterrupt = "interrupt"
 
 // Describe is a one-line summary for logs.
 func (m *Monitor) Describe() string {

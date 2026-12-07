@@ -70,6 +70,20 @@ func TestBetaShaped(t *testing.T) {
 	if c.Image.Ref != "ghcr.io/koficodedat/beta-ci" || c.Jobs["e2e"].Timeout.Minutes() != 8 || c.Jobs["e2e"].Exclusive != "e2e" {
 		t.Errorf("config %+v %+v", c.Image, c.Jobs["e2e"])
 	}
+	if h := c.Jobs["e2e"].Heavy; h == nil || !*h {
+		t.Errorf("e2e heavy = %v, want true", h)
+	}
+	for name, j := range c.Jobs {
+		if name != "e2e" && j.Heavy != nil {
+			t.Errorf("%s sets heavy, only e2e should", name)
+		}
+		if j.Hang != 0 {
+			t.Errorf("%s sets hang; init leaves the default", name)
+		}
+	}
+	if s := string(files[config.FileName]); !strings.Contains(s, "    heavy: true\n") || strings.Contains(s, "heavy-lane") {
+		t.Errorf("heavy line missing or heavy-lane written:\n%s", s)
+	}
 	if c.Jobs["install"].Env["npm_config_side_effects_cache"] != "false" || c.Jobs["build"].Outputs[0] != "dist/" {
 		t.Error("install env or build outputs missing")
 	}
