@@ -209,21 +209,29 @@ func TestMonitorLinesReplay(t *testing.T) {
 		{"failure at the deadline", []end{{"unit", JobEnd{Exit: exit(2)}}, {"e2e", JobEnd{TimedOut: true, Stop: "run-deadline"}}},
 			RunEnd{Total: 2, DeadlineHit: true}, sched.OutcomeCancelledDead},
 		{"memory kill in observe", []end{{"e2e", JobEnd{Resource: true}}, {"unit", JobEnd{OK: true, Exit: exit(0)}}},
-			RunEnd{Total: 2, Passed: 1, Resource: true}, sched.OutcomeResource},
+			RunEnd{Total: 2, Passed: 1}, sched.OutcomeResource},
+		// The run's class is 0.3.2's: a memory kill classes the run resource also beside a failure, and at the run
+		// deadline; a refusal for room is machine-busy whatever the jobs said.
+		{"memory kill beside a failure", []end{{"e2e", JobEnd{Resource: true}}, {"unit", JobEnd{Exit: exit(1)}}},
+			RunEnd{Total: 2}, sched.OutcomeResource},
+		{"memory kill beside a failure at the deadline", []end{{"e2e", JobEnd{Resource: true}}, {"unit", JobEnd{Exit: exit(1)}}},
+			RunEnd{Total: 2, DeadlineHit: true}, sched.OutcomeResource},
+		{"refused for room after a memory kill", []end{{"e2e", JobEnd{Resource: true}}}, RunEnd{Busy: true, Total: 1},
+			sched.OutcomeBusy},
 		{"memory kill, then the retry passes", []end{{"e2e", JobEnd{Resource: true}}, {"e2e", JobEnd{OK: true, Exit: exit(0), Attempt: 1}}},
-			RunEnd{OK: true, Total: 1, Passed: 1, Resource: true}, sched.OutcomePass},
-		{"clock stop", []end{{"e2e", JobEnd{TimedOut: true, Stop: "timeout"}}}, RunEnd{NotTested: true, Stop: "timeout", Total: 1},
+			RunEnd{OK: true, Total: 1, Passed: 1}, sched.OutcomePass},
+		{"clock stop", []end{{"e2e", JobEnd{TimedOut: true, Stop: "timeout"}}}, RunEnd{Stop: "timeout", Total: 1},
 			sched.OutcomeNotTested},
 		{"cancelled beside a failure", []end{{"unit", JobEnd{Exit: exit(1)}}, {"e2e", JobEnd{Cancelled: true}}},
 			RunEnd{Total: 2}, sched.OutcomeGate},
 		{"not started at the deadline", []end{{"unit", JobEnd{OK: true, Exit: exit(0)}}, {"e2e", JobEnd{NotStarted: true}}},
-			RunEnd{NotTested: true, Stop: "run-deadline", Total: 2, Passed: 1, NotStarted: 1}, sched.OutcomeNotTested},
+			RunEnd{Stop: "run-deadline", Total: 2, Passed: 1, NotStarted: 1}, sched.OutcomeNotTested},
 		{"interrupt beside a failure", []end{{"unit", JobEnd{Exit: exit(1)}}, {"e2e", JobEnd{Stop: "interrupt"}}},
-			RunEnd{NotTested: true, Stop: "interrupt", Total: 2}, sched.OutcomeNotTested},
-		{"idem failed after exit 0", []end{{"build", JobEnd{Exit: exit(0), IdemErr: true}}}, RunEnd{NotTested: true, Total: 1},
+			RunEnd{Stop: "interrupt", Total: 2}, sched.OutcomeNotTested},
+		{"idem failed after exit 0", []end{{"build", JobEnd{Exit: exit(0), IdemErr: true}}}, RunEnd{Total: 1},
 			sched.OutcomeNotTested},
 		{"idem failed after exit 1", []end{{"build", JobEnd{Exit: exit(1), IdemErr: true}}}, RunEnd{Total: 1}, sched.OutcomeGate},
-		{"could not start", []end{{"e2e", JobEnd{NotStarted: true, CouldNotStart: true}}}, RunEnd{NotTested: true, Total: 1},
+		{"could not start", []end{{"e2e", JobEnd{NotStarted: true, CouldNotStart: true}}}, RunEnd{Total: 1},
 			sched.OutcomeNotTested},
 		{"a job with no line", []end{{"unit", JobEnd{OK: true, Exit: exit(0)}}}, RunEnd{Total: 2, Passed: 1}, sched.OutcomeNotTested},
 		{"nothing left to run (a reuse)", nil, RunEnd{OK: true}, sched.OutcomePass},
@@ -427,12 +435,13 @@ func recordedVerdict(outcome string) (sched.Verdict, bool) {
 	return "", false
 }
 
-// fold is a run's verdict from its jobs' lines, the last attempt of each job counting: a signal makes it not tested
-// (design §7.1); else any failure makes a failed run; else a memory kill makes a resource run; else a job not tested
-// or not started, or a stop, makes it not tested; else it passed. A run with a job that has no line is not tested: it
-// is never a pass (design §4.8.5). A run with no job to run (a reuse with no live jobs) passed.
+// fold is a run's verdict from its jobs' lines, the last attempt of each job counting: a signal or a refusal for room
+// makes it not tested (design §7.1, §4.8.5); else a memory kill makes a resource run, also beside a failure (the run
+// classes of 0.3.2); else any failure makes a failed run; else a job not tested or not started, or a stop, makes it
+// not tested; else it passed. A run with a job that has no line is not tested: it is never a pass (design §4.8.5). A
+// run with no job to run (a reuse with no live jobs) passed.
 func (r replayLog) fold(run metrics.Line) sched.Verdict {
-	if run.Stop == "interrupt" {
+	if run.Stop == "interrupt" || run.Outcome == sched.OutcomeBusy {
 		return sched.VerdictNotTested
 	}
 	last := map[string]metrics.Line{}
@@ -449,10 +458,10 @@ func (r replayLog) fold(run metrics.Line) sched.Verdict {
 		seen[sched.Judge(r.facts(j))] = true
 	}
 	switch {
-	case seen[sched.VerdictFailure]:
-		return sched.VerdictFailure
 	case seen[sched.VerdictResource]:
 		return sched.VerdictResource
+	case seen[sched.VerdictFailure]:
+		return sched.VerdictFailure
 	case seen[sched.VerdictNotTested], run.JobsNotStarted > 0, run.JobsTotal > len(last), run.Stop != "":
 		return sched.VerdictNotTested
 	}

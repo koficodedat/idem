@@ -622,15 +622,14 @@ func (m *Monitor) HostBusy() bool {
 	return m.busy
 }
 
-// RunEnd is how the whole run finished.
+// RunEnd is how the whole run finished, as the caller saw it. Finish folds the run's class from its jobs' verdicts
+// (fold); these say only what the jobs' lines cannot.
 type RunEnd struct {
-	OK        bool
-	Busy      bool // a job waited limits.queue and the run was refused
-	NotTested bool // nothing tested and no job failed: Docker could not start a container, a clock or a signal stopped the run (design §7.1)
+	OK   bool // the run passed
+	Busy bool // a job waited limits.queue and the run was refused
 	// Stop is what stopped a not-tested run: "timeout", "run-deadline" or "interrupt"; empty otherwise.
 	Stop        string
-	DeadlineHit bool
-	Resource    bool
+	DeadlineHit bool // limits.run ended the run: a failed run is cancelled-deadline
 	Passed      int
 	Total       int
 	// NotStarted counts jobs that never started because the run ended first.
@@ -675,21 +674,22 @@ func (m *Monitor) Finish(e RunEnd) string {
 	return out
 }
 
-// fold is a run's verdict from its jobs' verdicts (the last attempt of each), as the replay test folds a run line:
-//   - a signal makes the run not tested, whatever its jobs said (design §7.1);
-//   - else any failure fails it, and else a memory kill makes it a resource run;
+// fold is a run's verdict from its jobs' verdicts (the last attempt of each), as the replay test folds a run line.
+// The order keeps the run classes of 0.3.2:
+//   - a signal, or a refusal for room, makes the run not tested whatever its jobs said (design §7.1; §4.8.5:
+//     machine-busy);
+//   - else a memory kill makes it a resource run, also beside a failure; else any failure fails it;
 //   - else a job not tested, a job that never started or has no verdict, a stop, or a run the caller did not pass
 //     makes it not tested: a run with a job that never ran is never a pass (design §4.8.5);
 //   - else it passed. A run with nothing left to run (a reuse) passes.
 func fold(e RunEnd, jobs []sched.Verdict) sched.Verdict {
-	if e.Stop == stopInterrupt {
-		return sched.VerdictNotTested
-	}
 	switch {
-	case slices.Contains(jobs, sched.VerdictFailure):
-		return sched.VerdictFailure
+	case e.Stop == stopInterrupt, e.Busy:
+		return sched.VerdictNotTested
 	case slices.Contains(jobs, sched.VerdictResource):
 		return sched.VerdictResource
+	case slices.Contains(jobs, sched.VerdictFailure):
+		return sched.VerdictFailure
 	case slices.Contains(jobs, sched.VerdictNotTested), e.NotStarted > 0, e.Total > len(jobs), e.Stop != "", !e.OK:
 		return sched.VerdictNotTested
 	}

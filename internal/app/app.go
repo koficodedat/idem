@@ -207,7 +207,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	if runErr != nil && ctx.Err() != nil && !runner.IsPrecondition(runErr) {
 		// A signal ended the run (Ctrl-C, SIGTERM, SIGHUP): it tested nothing. Nothing is recorded or posted, so it
 		// never blocks attest for the sha and an earlier status stands (design §7.1). The metrics log hears of it.
-		mon.Finish(load.RunEnd{NotTested: true, Stop: runner.StopInterrupt, Passed: passed, Total: len(res.Jobs) + len(res.Live),
+		mon.Finish(load.RunEnd{Stop: runner.StopInterrupt, Passed: passed, Total: len(res.Jobs) + len(res.Live),
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, fmt.Errorf("%w (%v): not tested", runner.ErrInterrupted, context.Cause(ctx))
 	}
@@ -216,7 +216,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		// pass or another machine's status stands. Only the measurement log hears of it. A queue limit reached
 		// after a job had failed is not a refusal: that run is recorded and posted as the failure it is.
 		var resErr *load.ResourceError
-		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Resource: errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live),
+		mon.Finish(load.RunEnd{Busy: !errors.As(runErr, &resErr), Total: len(res.Jobs) + len(res.Live),
 			NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
@@ -257,15 +257,11 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		if slow != nil {
 			stop = slow.Stop()
 		}
-		mon.Finish(load.RunEnd{NotTested: true, Stop: stop, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
+		mon.Finish(load.RunEnd{Stop: stop, Passed: passed, Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		return out, runErr
 	}
 	if mon.Enabled() {
-		resource := false
-		for _, j := range append(append([]runner.JobResult{}, res.Jobs...), res.Live...) {
-			resource = resource || j.Resource
-		}
-		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Resource: resource, Passed: passed,
+		rec.Outcome = mon.Finish(load.RunEnd{OK: rec.OK, DeadlineHit: errors.Is(runErr, runner.ErrRunDeadline), Passed: passed,
 			Total: len(res.Jobs) + len(res.Live), NotStarted: len(notStarted), Duration: res.Duration})
 		rec.HostBusy = mon.HostBusy()
 	}
