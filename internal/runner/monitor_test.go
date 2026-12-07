@@ -1294,6 +1294,16 @@ func TestFinishFailureCountsUnlessTheRunEnded(t *testing.T) {
 	}
 }
 
+// With the scheduler off there is no hang detection (design §4.8.6): nothing reads the container, and a silent job
+// runs to its timeout, a failure as before §4.8.
+func TestSchedulerOffHasNoHangWatcher(t *testing.T) {
+	ex, f := newHangRig(flat)
+	r := hangJob(t, nil, "{a: {timeout: 200ms, steps: [{run: x}]}}", hangWindow, ex, f)
+	if n, _ := f.reads(); n != 0 || r.Hung || !r.Failure() || r.StoppedBy != StopTimeout {
+		t.Errorf("%d reads, result %+v", n, r)
+	}
+}
+
 // Design §4.8.10: the report needs to know which runs timed out. A job stopped by its own timeout or by the run
 // deadline carries the mark on its metrics line; one that failed by itself does not.
 func TestTimedOutJobLineIsMarked(t *testing.T) {

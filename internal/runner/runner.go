@@ -102,6 +102,8 @@ type Options struct {
 	// failing tells the session a job has failed as soon as its steps decide it, before idem has finished with the
 	// job (artifacts, outputs, its lease): a queue limit that runs out meanwhile must already count it.
 	failing func(job string)
+	// hang replaces the hang watcher's poll, reads and clock in tests; the zero value is production's (design §4.8.6).
+	hang hangHooks
 }
 
 // ErrRunDeadline is what errors.Is matches when limits.run ended the run.
@@ -277,11 +279,11 @@ func IsNotTested(err error) bool {
 	return errors.As(err, &nt)
 }
 
-// SlowError is a run in which a clock stopped a job (its timeout, or limits.run) or limits.run kept a job from
-// starting, and no job failed by itself, in observe or enforce. How fast the job ran says how busy or slow the machine
-// was, not whether the code works, so the run is not tested: nothing is recorded or posted, and it exits 3, as a
-// machine that stayed busy does (design §7.1). A job that hangs ends here too until idem can tell a hang from a slow
-// job; the push is still blocked.
+// SlowError is a run in which a clock stopped a job (its timeout, or limits.run), limits.run kept a job from
+// starting, or a job with the network on made no progress for its hang window, and no job failed by itself, in observe
+// or enforce. How fast the job ran says how busy or slow the machine was, and a job that can reach the network may be
+// waiting on it; neither says whether the code works, so the run is not tested: nothing is recorded or posted, and it
+// exits 3, as a machine that stayed busy does (design §4.8.6, §7.1). The push is still blocked.
 type SlowError struct {
 	Jobs []JobResult // the stopped jobs, in config order
 	// Waiting: the jobs limits.run kept from starting, in config order. They waited for a lock or the machine, or were
@@ -290,18 +292,22 @@ type SlowError struct {
 	Limit   time.Duration // limits.run, when it ended the run
 }
 
-// Error says what each unfinished job was doing (design §4.8.5): too slow on this machine for one its own timeout
-// stopped, out of push time for one working or waiting when the run deadline fell.
+// Error says what each unfinished job was doing (design §4.8.5, §4.8.6): too slow on this machine for one its own
+// timeout stopped, out of push time for one working or waiting when the run deadline fell, no progress for one the
+// hang rule stopped with the network on.
 func (e *SlowError) Error() string {
-	var slow, late []string
+	var slow, late, stuck []string
 	for _, j := range e.Jobs {
-		if j.Stop == StopTimeout {
+		switch j.Stop {
+		case StopTimeout:
 			p := j.Name + " "
 			if j.Limit > 0 {
 				p += "reached its " + j.Limit.String() + " timeout, "
 			}
 			slow = append(slow, p+j.ranWith())
-		} else {
+		case StopNoProgress:
+			stuck = append(stuck, j.Name+" made no progress for "+j.Limit.String()+" with the network on")
+		default:
 			late = append(late, j.Name+" "+j.ranWith())
 		}
 	}
@@ -312,7 +318,7 @@ func (e *SlowError) Error() string {
 	if len(slow) > 0 {
 		parts = append(parts, "too slow on this machine: "+strings.Join(slow, "; "))
 	}
-	if len(late) > 0 || len(slow) == 0 {
+	if len(late) > 0 || len(slow)+len(stuck) == 0 {
 		p := "out of push time (limits.run"
 		if e.Limit > 0 {
 			p += " " + e.Limit.String()
@@ -323,6 +329,7 @@ func (e *SlowError) Error() string {
 		}
 		parts = append(parts, p)
 	}
+	parts = append(parts, stuck...)
 	return "not tested: " + strings.Join(parts, "; ")
 }
 
@@ -347,27 +354,37 @@ func (e *SlowError) Names() []string {
 	return out
 }
 
-// HangHint is what to add to the message when a clock stopped a job: until idem can tell a hang from a slow job, the
-// job's log is how to tell. Empty when no job was stopped (limits.run kept them from starting).
+// HangHint is what to add to the message when a clock stopped a job: a job the hang rule did not catch may still wait
+// on something (the network, or work in bursts too small to see), and its log is how to tell. Empty when no clock
+// stopped a job (limits.run kept them from starting, or the hang rule stopped them).
 func (e *SlowError) HangHint() string {
-	if e == nil || len(e.Jobs) == 0 {
+	if e == nil {
 		return ""
 	}
-	return "; if it stops on a quiet machine too, it may be hung: see its log"
+	for _, j := range e.Jobs {
+		if j.Stop == StopTimeout || j.Stop == StopRunDeadline {
+			return "; if it stops on a quiet machine too, it may be hung: see its log"
+		}
+	}
+	return ""
 }
 
 // Stop is the run's stop for the metrics log: StopRunDeadline when limits.run stopped a job or kept one from starting,
-// else StopTimeout.
+// else StopTimeout when a job's timeout stopped one, else StopNoProgress (the hang rule, with the network on).
 func (e *SlowError) Stop() string {
 	if len(e.Jobs) == 0 || len(e.Waiting) > 0 {
 		return StopRunDeadline
 	}
+	stop := StopNoProgress
 	for _, j := range e.Jobs {
-		if j.Stop == StopRunDeadline {
+		switch j.Stop {
+		case StopRunDeadline:
 			return StopRunDeadline
+		case StopTimeout:
+			stop = StopTimeout
 		}
 	}
-	return StopTimeout
+	return stop
 }
 
 // IsSlow reports whether err is a *SlowError.
@@ -608,14 +625,26 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		_, _, limitMem := o.Monitor.Limits(job.Name)
 		ran := time.Now()
 		jctx, cancel := context.WithTimeout(ctx, timeout)
+		// The steps run under sctx, which the hang rule ends with errHung (design §4.8.6); its cause says which stop came
+		// first.
+		sctx, stopSteps := context.WithCancelCause(jctx)
+		hang := o.startHang(sctx, ex, job, stopSteps)
 		for i, step := range job.Steps {
 			fmt.Fprintf(logf, "$ %s\n", stepText(step))
-			code, err := ex.step(jctx, job, attempt*1000+i, step, logf)
+			hang.stepStarted(attempt*1000+i, step)
+			code, err := ex.step(sctx, job, attempt*1000+i, step, hang.log(logf))
+			hang.stepEnded()
 			// Exit is the step's own code only when the step exited by itself. After a stop idem sent it says nothing:
 			// a runner that traps SIGTERM exits 0.
 			r.Exit = nil
 			var oom *oomError
 			switch {
+			case errors.Is(context.Cause(sctx), errHung):
+				// No output, CPU or disk use for the window: a failure with the network off, not tested with it on.
+				r.Hung, r.Reason = true, hungReason(hang.window(), r.Net)
+				if r.Net {
+					r.StoppedBy = StopNoProgress
+				}
 			case jctx.Err() != nil && ctx.Err() == nil:
 				r.Reason, timedOut = fmt.Sprintf("timed out after %s", timeout), true
 				r.StoppedBy = StopTimeout
@@ -647,6 +676,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			}
 		}
 		cancel()
+		hang.wait()
 		r.Ran = time.Since(ran)
 		if r.Reason == "" {
 			r.OK = true
@@ -680,8 +710,12 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		}
 		// A clock stop that leaves the job not tested (observe, enforce) is labeled: too slow for its own timeout, out of
 		// push time for limits.run (SlowError). With the scheduler off it is a failure, as before §4.8, and has no label.
-		if (r.StoppedBy == StopTimeout || r.StoppedBy == StopRunDeadline) && r.Verdict() == sched.VerdictNotTested {
-			r.Stop = r.StoppedBy
+		// So is a hang with the network on: no progress (design §4.8.6).
+		switch r.StoppedBy {
+		case StopTimeout, StopRunDeadline, StopNoProgress:
+			if r.Verdict() == sched.VerdictNotTested {
+				r.Stop = r.StoppedBy
+			}
 		}
 		// A container that never started is not a run of the job: its metrics line is marked, like a job the run's end
 		// kept from starting, and the learned weight leaves it out. A job a signal stopped is not tested either (design
@@ -692,11 +726,15 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 			CouldNotStart: r.StartFailed, Attempt: attempt})
 		if r.Stop != "" {
 			r.Usage, r.Limit = o.Monitor.Usage(job.Name), timeout
-			var rd runDeadline
-			if r.Stop == StopRunDeadline && errors.As(context.Cause(ctx), &rd) {
-				r.Reason, r.Limit = fmt.Sprintf("stopped at limits.run (%s)", rd.limit), rd.limit
+			if r.Stop == StopNoProgress {
+				r.Limit = hang.window() // the reason says it all: its CPU is near none by definition
+			} else {
+				var rd runDeadline
+				if r.Stop == StopRunDeadline && errors.As(context.Cause(ctx), &rd) {
+					r.Reason, r.Limit = fmt.Sprintf("stopped at limits.run (%s)", rd.limit), rd.limit
+				}
+				r.Reason = fmt.Sprintf("%s, not tested: %s", r.Reason, r.ranWith())
 			}
-			r.Reason = fmt.Sprintf("%s, not tested: %s", r.Reason, r.ranWith())
 		}
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
