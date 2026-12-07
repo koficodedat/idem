@@ -10,6 +10,7 @@ import (
 	"github.com/koficodedat/idem/internal/config"
 	"github.com/koficodedat/idem/internal/load"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 // step runs step i. nil means it passed.
@@ -113,7 +114,7 @@ func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
 				return false, fatal{r.Fatal}
 			}
 			if !r.OK {
-				last = "last try " + reasonOr(r.Reason)
+				last = "last try " + tryReason(r)
 			}
 			return r.OK, nil
 		})
@@ -130,6 +131,13 @@ func (a *attempt) wait(ctx context.Context, i int, w *config.Wait) *verdict {
 		v.detail += "; " + skipped
 	}
 	return v
+}
+
+// tryReason is why a polled attempt did not pass, without its own "not tested" and what follows it: an attempt the
+// hang rule or its timeout stopped says so, and the step's verdict says not tested once.
+func tryReason(r runner.JobResult) string {
+	s, _, _ := strings.Cut(r.Reason, ", not tested")
+	return reasonOr(s)
 }
 
 // showTry shows the attempt that ended a polled step, if any ran.
@@ -238,7 +246,7 @@ func (a *attempt) matchOnce(ctx context.Context, i int, m *config.Match, ms *mat
 			return "", fatal{r.Fatal}
 		}
 		if !r.OK {
-			return "match run: " + reasonOr(r.Reason), nil
+			return "match run: " + tryReason(r), nil
 		}
 	}
 	return "", nil
@@ -305,12 +313,18 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 			return &verdict{exit: 1, state: "failure", failed: tested}
 		}
 	}
+	all := slices.Concat(res.Jobs, res.Live)
+	// A memory kill with the scheduler on, and no job that failed by itself: machine busy, not tested, before the gate
+	// point or after it (design §4.8.6, §4.9).
+	if k := memoryKilled(all); k != nil && !slices.ContainsFunc(all, failedByItself) {
+		v := killedVerdict(*k)
+		return &v
+	}
 	if notRun := couldNotRun(res); len(notRun) > 0 {
 		v := notTested(clip(strings.Join(notRun, ", "), maxFailedNames) + " could not run")
 		v.detail = v.reason + ": " + firstReason(res)
 		return &v
 	}
-	all := slices.Concat(res.Jobs, res.Live)
 	// A job its own timeout stopped, or one with the network on that hung, and no job that failed by itself: too slow
 	// on this machine, or no progress, not tested (design §4.9, §7.1). Never a failure, before the gate point or after
 	// it.
@@ -338,20 +352,46 @@ func (a *attempt) jobs(ctx context.Context, i int, names []string) *verdict {
 // maxFailedNames bounds the job names in the reason of a job the step did not name.
 const maxFailedNames = 80
 
-// failedTests names the jobs of names that ran and failed, in the result's order.
+// failedTests names the jobs of names that ran and failed by themselves, in the result's order.
 func failedTests(res *runner.Result, names []string) []string {
 	var out []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
-		if failed(j) && !j.NotTested && slices.Contains(names, j.Name) {
+		if failedByItself(j) && !j.NotTested && slices.Contains(names, j.Name) {
 			out = append(out, j.Name)
 		}
 	}
 	return out
 }
 
-// failed reports whether j failed by itself: a job that never started, that a queue limit after a failure cancelled
-// while it worked, or that its timeout stopped, did not.
+// failed reports whether j failed (runner.JobResult.Failure): by itself, or killed for memory. A job that never
+// started, that a queue limit after a failure cancelled while it worked, or that its timeout stopped, did not.
 func failed(j runner.JobResult) bool { return j.Failure() }
+
+// failedByItself reports whether j's own step failed, or it hung with the network off (sched.Judge). A memory kill
+// with the scheduler on is not: a target posts it as machine busy (design §4.9).
+func failedByItself(j runner.JobResult) bool { return failed(j) && !resourceKill(j) }
+
+// resourceKill reports whether j was killed for memory with the scheduler on. Off is as before §4.8: a failure.
+func resourceKill(j runner.JobResult) bool {
+	return j.Mode != "off" && j.Verdict() == sched.VerdictResource
+}
+
+// memoryKilled is the first job of all killed for memory with the scheduler on, nil when none was. A skipped or
+// cancelled job is not one.
+func memoryKilled(all []runner.JobResult) *runner.JobResult {
+	for i := range all {
+		if resourceKill(all[i]) && !all[i].Skipped && !all[i].Cancelled {
+			return &all[i]
+		}
+	}
+	return nil
+}
+
+// killedVerdict is a step whose job was killed for memory and none failed by itself: error, not tested, exit 3, as the
+// scheduler's refusal (design §4.9). In observe the container has no memory limit, so the Docker VM ran out.
+func killedVerdict(j runner.JobResult) verdict {
+	return verdict{exit: 3, state: "error", reason: "machine busy", detail: "machine busy: " + j.Name + ": " + reasonOr(j.Reason)}
+}
 
 // couldNotRun names the jobs idem could not run (no log file, Docker or idem failing: runner.JobResult.IdemFailed),
 // and nil when any job failed by itself. A job that never started (the run ended while it waited) or that a queue
@@ -403,6 +443,9 @@ func (a *attempt) run(ctx context.Context, i int, script string) *verdict {
 		return a.stopped(ctx, ctx.Err(), "run", "")
 	case r.OK:
 		return nil
+	case resourceKill(r):
+		v := killedVerdict(r)
+		return &v
 	case r.Stop != "":
 		// Its timeout stopped it, or it hung (a run step has the network on): too slow on this machine, or no
 		// progress, not tested, before the gate point or after it.
@@ -433,7 +476,8 @@ func fatalOf(res *runner.Result) error {
 	return nil
 }
 
-// failedJobs names the jobs that finished and failed; when none did (all were skipped), the skipped ones; else names.
+// failedJobs names the jobs that finished and failed by themselves; when none did (all were skipped), the skipped
+// ones; else names. A job killed for memory with the scheduler on is not named.
 func failedJobs(res *runner.Result, names []string) []string {
 	var bad, skipped []string
 	for _, j := range slices.Concat(res.Jobs, res.Live) {
@@ -441,7 +485,7 @@ func failedJobs(res *runner.Result, names []string) []string {
 		case j.OK:
 		case j.Skipped:
 			skipped = append(skipped, j.Name)
-		case failed(j):
+		case failedByItself(j):
 			bad = append(bad, j.Name)
 		}
 	}
