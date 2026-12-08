@@ -91,6 +91,16 @@ minutes (`hang:` per job, or `hang: off`) is **hung**: a failure when the job ha
 SIGHUP is not tested either (exit 2, nothing recorded or posted). With `scheduler: off` a timeout is a failure, as
 before, and there is no hang detection.
 
+**Setting `timeout:` and `limits.run`.** A timeout is a safety net for a hung job, not a performance budget: set
+a job's `timeout:` to about twice its quiet-machine p90 (`idem report --since 7d` prints it). A timeout at or below
+the p90 stops about one run in ten before anything else is involved. `limits.run` has to hold your own pipeline
+plus the wait for one heavy job ahead of you, because heavy jobs from every repo on the machine take turns: set it
+to the p90 of your longest `needs:` chain plus the `timeout:` of the slowest heavy job any repo on the machine runs.
+With a pipeline of 12 minutes and an 8-minute e2e elsewhere, that is 20 minutes. The 9-minute default fits a repo
+with no heavy job, or a machine where only one repo pushes at a time. If `idem report` shows runs "out of push time",
+raise it. A push that may wait longer than the tool or shell running it allows (an agent's call is often capped at
+10 minutes) belongs in the background: run `git push` there, and read the result from `idem report` or the status.
+
 ```sh
 idem load             # capacity, what idem and everything else is using, who is running, the queues
 idem report --since 7d  # per repo and job: lane, durations, CPU work, not-tested runs and why, hangs
