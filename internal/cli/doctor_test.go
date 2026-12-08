@@ -55,9 +55,21 @@ func TestDoctorPrintsANoteWithoutACheckMark(t *testing.T) {
 // doctorWhats runs doctorChecks in a throwaway repo whose .idem.yml is jobs, and returns the checks' text.
 func doctorWhats(t *testing.T, jobs string) string {
 	t.Helper()
+	var sb strings.Builder
+	for _, c := range doctorRepo(t, jobs, nil) {
+		sb.WriteString(c.what + "\n")
+	}
+	return sb.String()
+}
+
+// doctorRepo runs doctorChecks in a throwaway repo (and an empty global git config); setup may change the repo first.
+func doctorRepo(t *testing.T, jobs string, setup func(dir string)) []check {
+	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	if err := os.WriteFile(filepath.Join(dir, config.FileName), []byte("version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs:\n"+jobs), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -68,17 +80,90 @@ func doctorWhats(t *testing.T, jobs string) string {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
+	if setup != nil {
+		setup(dir)
+	}
 	a, err := app.Open(dir, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var sb strings.Builder
-	for _, c := range doctorChecks(ctx, a, false, &cobra.Command{}) {
-		sb.WriteString(c.what + "\n")
+	return doctorChecks(ctx, a, false, &cobra.Command{})
+}
+
+// hooksCheck is the doctor's check about git hooks.
+func hooksCheck(t *testing.T, checks []check) check {
+	t.Helper()
+	for _, c := range checks {
+		if strings.Contains(c.what, "git hooks") {
+			return c
+		}
 	}
-	return sb.String()
+	t.Fatal("no git hooks check")
+	return check{}
+}
+
+func TestDoctorFailsWhenHooksPathIsGone(t *testing.T) {
+	checks := doctorRepo(t, "  a: {steps: [{run: x}]}\n", func(dir string) {
+		c := exec.Command("git", "config", "core.hooksPath", "/nonexistent/old-checkout/.githooks")
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+	c := hooksCheck(t, checks)
+	if c.ok || !strings.Contains(c.problem, "does not exist") || !strings.Contains(c.fix, "idem init") {
+		t.Errorf("hooks check for a missing directory: %+v", c)
+	}
+}
+
+func TestDoctorPassesInstalledHooks(t *testing.T) {
+	checks := doctorRepo(t, "  a: {steps: [{run: x}]}\n", func(dir string) {
+		a, err := app.Open(dir, os.Stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.InstallHooks(".githooks", false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if c := hooksCheck(t, checks); !c.ok {
+		t.Errorf("hooks check after install: %+v", c)
+	}
+	for _, c := range checks {
+		if c.note && strings.Contains(c.what, "reference-transaction") {
+			t.Errorf("note about reference-transaction after install: %+v", c)
+		}
+	}
+}
+
+// A hooks directory with only a pre-push (a shared one, say) passes, with a note that no status is posted after a push.
+func TestDoctorNotesAMissingReferenceTransactionHook(t *testing.T) {
+	checks := doctorRepo(t, "  a: {steps: [{run: x}]}\n", func(dir string) {
+		hooks := filepath.Join(dir, "shared")
+		if err := os.MkdirAll(hooks, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(app.HookScripts["pre-push"]), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("git", "config", "core.hooksPath", hooks)
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+	if c := hooksCheck(t, checks); !c.ok {
+		t.Errorf("hooks check with only a pre-push: %+v", c)
+	}
+	found := false
+	for _, c := range checks {
+		found = found || (c.note && strings.Contains(c.what, "reference-transaction"))
+	}
+	if !found {
+		t.Error("no note about the missing reference-transaction hook")
+	}
 }
 
 func TestDoctorNotesWeightCPU(t *testing.T) {

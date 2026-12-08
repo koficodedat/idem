@@ -150,8 +150,11 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 	add(merr == nil, fmt.Sprintf("machine scheduler: %s, ceiling %.0f%% (measurements in %s)", uc.Scheduler, uc.Ceiling, a.MetricsDir()),
 		fmt.Sprint(merr), "make "+a.MetricsDir()+" writable, or set `scheduler: off` in ~/.config/idem/config.yml")
 
-	hooksPath, _ := a.Repo.Run("config", "core.hooksPath")
-	add(hooksPath != "", "git hooks installed (core.hooksPath="+hooksPath+")", "core.hooksPath is not set", "idem hooks install")
+	hooks := a.CheckHooks()
+	add(hooks.Problem == "", "git hooks installed (core.hooksPath="+hooks.Path+")", hooks.Problem, "run `idem init` (or `idem hooks install`) in this checkout")
+	if hooks.Problem == "" && hooks.NoRefTx {
+		out = append(out, check{ok: true, note: true, what: "no reference-transaction hook in " + hooks.Path + ": a push is gated, but the status is posted by `idem attest`, not by the push"})
+	}
 
 	_, terr := github.Token()
 	add(terr == nil, "GitHub login", fmt.Sprint(terr), "gh auth login")
