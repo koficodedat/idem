@@ -37,6 +37,20 @@ git push         # from now on every push runs the gates first
 
 Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`.
 
+**Keep the `idem:` minimum and the action pins in step.** A repo that uses a newer key (`heavy:` and `hang:` need
+`idem: 0.4.0`) raises `idem:` in `.idem.yml`. The `setup` and `verify` actions install the idem release their own
+commit pins, not the `idem:` minimum. If the pin in `.github/workflows/` is older than the keys in `.idem.yml`, CI runs
+an old idem on the new file and `idem verify` fails with `field heavy not found in type config.rawJob`, with no
+upgrade message (idem 0.3.2 and older do not read `idem:` first). Move the pins to the `actions-v<version>` commit
+for at least the version `idem:` names. `idem doctor` notes a job that uses `heavy:` or `hang:` under a lower
+`idem:` and a workflow whose `# vX.Y.Z` pin comment is older than `idem:`. It reads only files, never the network,
+so a pin without that comment is not checked.
+
+**Hooks.** `idem doctor` fails when `core.hooksPath` (any git config level, `~` expanded, a relative path taken from
+the checkout) names a directory that is gone, as after moving a repo, or one without an executable `pre-push`.
+Git then runs no hook and a push goes out ungated. Run `idem init` again. A missing `reference-transaction` hook is
+only a note: a push is still gated, and `idem attest` posts the status.
+
 **When the `idem` status is posted.** A status needs a commit that is on GitHub. The git hook posts it after a
 push. `idem run` posts it only when the commit is already on GitHub. A full run on a commit that is not pushed yet
 records a pass and posts nothing, so the first `ci` run can say `no idem status for <sha>`. Push the branch, then run

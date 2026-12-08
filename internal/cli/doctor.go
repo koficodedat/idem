@@ -119,6 +119,12 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		if note := weightCPUNote(cfg); note != "" {
 			out = append(out, check{ok: true, note: true, what: note})
 		}
+		if note := minimumNote(cfg); note != "" {
+			out = append(out, check{ok: true, note: true, what: note})
+		}
+		for _, note := range workflowPinNotes(a.Repo.Dir, cfg.Idem) {
+			out = append(out, check{ok: true, note: true, what: note})
+		}
 		verr := a.CheckVersion(cfg)
 		add(verr == nil, "idem "+version.Version+" meets the repo's minimum "+cfg.Idem, fmt.Sprint(verr), "brew upgrade koficodedat/tap/idem")
 		if !cfg.Image.Pinned() {

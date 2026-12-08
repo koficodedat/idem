@@ -166,6 +166,16 @@ func TestDoctorNotesAMissingReferenceTransactionHook(t *testing.T) {
 	}
 }
 
+func TestDoctorNotesAStaleMinimumForHeavy(t *testing.T) {
+	const note = "job a sets heavy:, which needs idem: 0.4.0 or newer"
+	if got := doctorWhats(t, "  a: {heavy: true, steps: [{run: x}]}\n"); !strings.Contains(got, note) {
+		t.Errorf("no note for heavy: without an idem: line:\n%s", got)
+	}
+	if got := doctorWhats(t, "  a: {steps: [{run: x}]}\n"); strings.Contains(got, "heavy:") {
+		t.Errorf("note without heavy: or hang:\n%s", got)
+	}
+}
+
 func TestDoctorNotesWeightCPU(t *testing.T) {
 	const note = "job a sets weight.cpu, which idem 0.4 ignores"
 	if got := doctorWhats(t, "  a: {weight: {cpu: 4, mem: 1g}, steps: [{run: x}]}\n"); !strings.Contains(got, note) {
