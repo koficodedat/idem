@@ -115,16 +115,53 @@ func TestRunOnMainTakesThePRHeadPassOverAPending(t *testing.T) {
 	}
 }
 
-func TestRunOnMainFailsAtOnceOnAPendingWithNoMergedPR(t *testing.T) {
+// On main the merged PR may not be linked to the commit yet, so a pending waits out the poll before it fails.
+func TestRunOnMainWaitsOutAPendingWithNoMergedPR(t *testing.T) {
 	c := &clock{t0}
 	api := &fakeAPI{tree: tree, statuses: func(string, int) []github.Status {
 		return []github.Status{st(2, "pending", status.FormatQueued(tree, 1, ""), "koficodedat", t0)}
 	}}
 	p := params(c)
 	p.IsMain = true
-	if v := Run(context.Background(), api, p); v.Kind != Fail || !strings.Contains(v.Message, "has not finished") || c.t != t0 {
+	if v := Run(context.Background(), api, p); v.Kind != Fail || !strings.Contains(v.Message, "has not finished") || c.t.Sub(t0) < 4*time.Minute {
 		t.Fatalf("%+v at +%s", v, c.t.Sub(t0))
 	}
+}
+
+// The pull-request link can show up on a later poll; the PR head's pass then wins over the pending.
+func TestRunOnMainTakesThePRHeadPassOnceTheLinkAppears(t *testing.T) {
+	c := &clock{t0}
+	head := strings.Repeat("e", 40)
+	merged := t0
+	polls := 0
+	api := &linkLater{fakeAPI: fakeAPI{tree: tree, statuses: func(s string, _ int) []github.Status {
+		if s == head {
+			return []github.Status{st(1, "success", ok(tree), "koficodedat", t0)}
+		}
+		return []github.Status{st(2, "pending", status.FormatQueued(tree, 1, ""), "koficodedat", t0)}
+	}}, polls: &polls}
+	api.pulls = []github.Pull{{MergedAt: &merged, MergeCommitSha: sha}}
+	api.pulls[0].Head.Sha = head
+	p := params(c)
+	p.IsMain = true
+	v := Run(context.Background(), api, p)
+	if v.Kind != Pass || !strings.Contains(v.Message, "via merged PR head eeeeeee") || polls < 3 || c.t.Sub(t0) >= 4*time.Minute {
+		t.Fatalf("%+v after %d pull lookups, +%s", v, polls, c.t.Sub(t0))
+	}
+}
+
+// linkLater answers the pull-request lookup with nothing for the first two calls.
+type linkLater struct {
+	fakeAPI
+	polls *int
+}
+
+func (l *linkLater) PullsForCommit(ctx context.Context, o, r, s string) ([]github.Pull, error) {
+	*l.polls++
+	if *l.polls < 3 {
+		return nil, nil
+	}
+	return l.fakeAPI.PullsForCommit(ctx, o, r, s)
 }
 
 func TestRunOnMainUsesMergedPR(t *testing.T) {

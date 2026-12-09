@@ -156,8 +156,9 @@ func Decide(in Input) Verdict {
 			return Verdict{Fail, via.Message + note + hint}
 		}
 	}
-	if own.Kind == kindPending {
+	if own.Kind == kindPending && (!in.IsMain || in.MergedPR != nil || in.TimedOut) {
 		// Fail at once, with time left or not: waiting would only spend minutes on a result that is hours away.
+		// On main with no merged PR known yet, GitHub may not have linked it: keep polling for its pass.
 		return Verdict{Fail, own.Message}
 	}
 	if in.TimedOut {

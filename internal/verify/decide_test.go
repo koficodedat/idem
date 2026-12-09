@@ -158,7 +158,9 @@ func TestMainRoute(t *testing.T) {
 	// A trusted pending on main's own commit does not hide the merged PR head's pass, and fails at once without one.
 	pend := st(5, "pending", status.FormatQueued(tree, 1, ""), "koficodedat", t0)
 	expect(t, decide([]github.Status{pend}, onMain([]github.Status{st(1, "success", ok(tree), "koficodedat", t0)})), Pass, "via merged PR head ddddddd")
-	expect(t, decide([]github.Status{pend}, onMain(nil)), Fail, "has not finished")
+	// MergedPR is nil while unknown: wait for the link, then fail with the pending.
+	expect(t, decide([]github.Status{pend}, onMain(nil)), Wait, "waiting")
+	expect(t, decide([]github.Status{pend}, onMain(nil), func(in *Input) { in.TimedOut = true }), Fail, "has not finished")
 	expect(t, decide([]github.Status{pend}, onMain([]github.Status{st(1, "success", ok(other), "koficodedat", t0)})), Fail, "wasn't up to date with main")
 	// A pull_request run never uses the merged-PR route.
 	notMain := func(in *Input) {
