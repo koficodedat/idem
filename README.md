@@ -56,6 +56,12 @@ push. `idem run` posts it only when the commit is already on GitHub. A full run 
 records a pass and posts nothing, so the first `ci` run can say `no idem status for <sha>`. Push the branch, then run
 `idem run` again: it posts the status and reruns the failed check.
 
+**A `pending` status.** When something that posts for idem has a commit queued or running, it posts `idem` as
+`pending` ("queued #2 …", "running 5/8 …"). `verify` fails the `ci` check at once on a `pending` from a trusted login,
+and says so; it does not poll. idem reruns the failed `pull_request` check when it posts the pass. A `pending` from
+anyone else is ignored. An `error` from a trusted login ("not tested: …", "cancelled: …") fails the check with its
+reason; fix the cause and push again. This idem version posts no `pending` or `error` itself.
+
 ### The machine scheduler
 
 Several runs (and your own e2e) can start at once on one machine. idem counts what they use in the Docker VM and on
