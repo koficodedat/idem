@@ -46,6 +46,26 @@ make test-docker # integration tests that need a Docker-API runtime
 - Config: repo `.idem.yml`; user `~/.config/idem/config.yml` (`scheduler: off|observe|enforce`, `ceiling`,
   `queue`, `heavy-lane`).
 
+## Gating idem with idem (dogfooding)
+
+idem should gate its own pushes, and a change to idem must never be able to block the push that fixes it. Rules for
+whoever sets this up:
+
+- **The gate runs a released idem, never the branch under test.** The hooks run `command -v idem`; for this repo that
+  is the Homebrew release. A bug in a branch cannot stop its own push. The pin moves to a new release only after
+  that release has been used on real pushes (a few days), as a separate step from the release itself.
+- **Advisory first.** Keep the required GitHub check on plain CI (`make lint`, `make test`) until the idem status
+  has run clean for a few releases. The idem status is posted but not required, so a broken gate can never stop a
+  merge. Make it required only on the owner's say-so.
+- **Small jobs only.** The gate runs `make lint` and `make test` in a container. `make test-docker` needs the host's
+  Docker and loads the whole machine, so it stays a manual release step (`docs/releasing.md`), not a gate job.
+- **A way out that does not need a fix first.** If the released idem is broken for this repo, the escape is
+  `scheduler: observe` or `off` in `~/.config/idem/config.yml`, or `--no-verify` with the owner's say-so (never on
+  an agent's own judgment). Say so in the PR that adds the gate.
+- **Needs language support first.** `idem init` only knows pnpm repos, so a Go gate image and workflow are written
+  by hand until `init` has language profiles (Go, Rust, others). Design the profile mechanism before hand-writing
+  a Go setup that every later language would copy.
+
 ## Keep this repo generic
 
 idem is public. Don't put other repos' names, their test names or timings, machine, host or user names, container
