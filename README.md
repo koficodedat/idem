@@ -58,8 +58,9 @@ records a pass and posts nothing, so the first `ci` run can say `no idem status 
 
 **A `pending` status.** When something that posts for idem has a commit queued or running, it posts `idem` as
 `pending` ("queued #2 …", "running 5/8 …"). `verify` fails the `ci` check at once on a `pending` from a trusted login,
-and says so; it does not poll. idem reruns the failed `pull_request` check when it posts the pass. A `pending` from
-anyone else is ignored. An `error` from a trusted login ("not tested: …", "cancelled: …") fails the check with its
+and says so; it does not poll (on `main` it first waits for GitHub to link the merged PR, whose pass it accepts). idem
+reruns the failed `pull_request` check when it posts the pass. A `pending` from anyone else is treated as no status:
+it does not fail the check at once, but as the newest status it still hides an older pass. An `error` from a trusted login ("not tested: …", "cancelled: …") fails the check with its
 reason; fix the cause and push again. This idem version posts no `pending` or `error` itself.
 
 ### The machine scheduler

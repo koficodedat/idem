@@ -1,5 +1,5 @@
 name: idem verify
-description: Accept the idem commit status for this commit (design §7.3). Waits for a status; fails at once on a trusted pending or error. Pin this action by commit sha.
+description: Accept the idem commit status for this commit (design §7.3). Pin this action by commit sha.
 author: koficodedat
 
 # Inputs come from the environment only (GH_TOKEN, IDEM_TRUSTED, IDEM_WAIT), never interpolated into `run:`.

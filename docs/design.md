@@ -1339,7 +1339,7 @@ command that fixes it. The decision logic is a pure function ported with its tes
 |---|---|---|
 | none yet | n/a | polls until the wait ends, then fails with "no idem status" |
 | `pending`, naming this commit's tree | trusted | fails at once, naming the description ("queued #2 …"), without polling |
-| `pending`, any other (untrusted poster, another tree, not an idem/1 line) | any | ignored: polls as if nothing was posted |
+| `pending`, any other (untrusted poster, another tree, not an idem/1 line) | any | polls as if nothing was posted (it is still the newest status, so it hides an older pass) |
 | `error` | trusted | fails with its description |
 | `error`, `failure` | any other | fails with its description, as before |
 
@@ -1347,11 +1347,13 @@ A queued or running commit can wait much longer than the poll, so polling would 
 check that fails anyway. Failing at once is the same outcome, sooner. The message says that the check is rerun when
 idem posts a pass: a post of `success` reruns failed `pull_request` runs of the workflow that holds the verify step
 (§7.2), exactly as it does today after a late status. A `failure` or `error` post does not rerun anything: the check
-stays red, and a later pass reruns it. Only a `pending` from a trusted login counts: another login's `pending` cannot
-fail the check at once, so it changes nothing. A pending is the newest status, so it fails the check even when an
-older pass stands under it. On `main`, a
-trusted `pending` on the commit itself does not hide the merged PR head's pass (the route above is tried first); with
-no such pass the check fails at once.
+stays red, and a later pass reruns it. Only a `pending` from a trusted login fails the check at once. Another login's
+`pending` is treated as no status: it does not fail the check at once, but as the newest status it still hides an
+older pass, and verify then polls and fails with "no idem status". A trusted pending is the newest status too, so it
+fails the check even when an older pass stands under it. On `main`, a trusted `pending` on the commit itself does not
+hide the merged PR head's pass (the route above is tried first). GitHub may not have linked the merged PR on the
+first poll, so while that PR is unknown verify keeps polling, and it fails with the pending's message only when the
+wait ends with no PR found.
 
 An older `verify` (before this section) reads every `pending` as "nothing yet": it polls for the full wait, then
 fails with "no idem status". The result is the same, later. Both versions rerun after a pass the same way.
