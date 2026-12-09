@@ -22,7 +22,9 @@ func newVerify() *cobra.Command {
 		Long: "Runs in GitHub Actions, in a checkout of the PR head (or the pushed commit on main). Inputs come from\n" +
 			"the environment only: HEAD_SHA, EVENT_NAME, REPO (owner/name), IDEM_TRUSTED, IDEM_WAIT and GH_TOKEN.\n" +
 			"Passes when the newest idem status is a success by a trusted login that names this commit's tree, a\n" +
-			"platform .idem.yml pins and an idem version at or above its minimum.",
+			"platform .idem.yml pins and an idem version at or above its minimum. With no status yet it polls for\n" +
+			"IDEM_WAIT. A pending status from a trusted login fails at once (idem has the commit and reruns this\n" +
+			"check when it posts a pass); an error status fails with its reason.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			need := func(k string) (string, error) {

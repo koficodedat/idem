@@ -3,7 +3,8 @@
 //	success: idem/1 tree=<40|64 hex> img=<os/arch> v=<idem version> <seconds>s[ reused=<7 hex>]
 //	failure: idem/1 tree=<40|64 hex> failed: <job>[,<job>...]
 //
-// GitHub allows 140 characters; a long failure list is cut with "…".
+// GitHub allows 140 characters; a long failure list is cut with "…". The pending and error descriptions are in
+// notice.go.
 package status
 
 import (

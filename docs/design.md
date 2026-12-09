@@ -61,6 +61,7 @@ git push
 GitHub Actions (ci.yml, the required `ci` check)
   └─ uses: koficodedat/idem/verify@<commit sha>
         polls for the `idem` status (default 4 min), checks poster ∈ trusted, tree, platform, version
+        a trusted `pending` ends the poll at once: the check fails and is rerun after a pass (§7.3)
 ```
 
 The push itself is blocked while the gates run, as today. A run that fails or is interrupted never posts success.
@@ -1230,6 +1231,24 @@ success: idem/1 tree=<40 hex> img=linux/arm64 v=0.1.0 93s[ reused=<7 hex>]
 failure: idem/1 tree=<40 hex> failed: e2e,audit
 ```
 
+Two more kinds of status share the prefix, so every description names the tree. They are for a poster that accepts a
+commit before it has a result (a queue). Nothing in this release posts them; `verify` reads them (§7.3). The
+formats live in `internal/status/notice.go`.
+
+| State | Description | Meaning |
+|---|---|---|
+| `success` | `idem/1 tree=<hex> img=linux/arm64 v=0.1.0 93s[ reused=<7 hex>]` | the commit passed |
+| `failure` | `idem/1 tree=<hex> failed: e2e,audit` | a job failed by itself |
+| `pending` | `idem/1 tree=<hex> queued[ #<place>][ · ~<wait>]` | accepted, waiting |
+| `pending` | `idem/1 tree=<hex> running[ <done>/<total>][ · <job>[ <elapsed>]][ · ~<left> left]` | running |
+| `error` | `idem/1 tree=<hex> not tested: <reason>` | no verdict: idem could not test it |
+| `error` | `idem/1 tree=<hex> cancelled: superseded by <7 hex>` | a newer commit of the branch replaced it |
+| `error` | `idem/1 tree=<hex> cancelled: by the owner` | cancelled on purpose |
+
+A reader looks only at the prefix and that some text follows it, so the wording after the prefix can change. The
+reason is one line and the whole description stays within 140 characters ("…" marks a cut). A `pending` is not a
+verdict: a later `success`, `failure` or `error` replaces it as the newest status.
+
 `img` names the platform; its digest is the one `.idem.yml` lists for it at that commit, and the full digest is in
 the pass record. Success is posted by the hook or `idem attest`. Failure is posted by any full container run (pre-push
 or `idem run`) on a sha that already exists on the GitHub remote, so a later failure — a newer advisory, or
@@ -1313,6 +1332,31 @@ No registry call: verify never depends on GHCR being up or on old images being k
 status on the head of the PR merged as this commit when that head names main's new tree. It polls for 4 min by
 default (`IDEM_WAIT`; gamma needed this long, the status lands shortly after the push), then fails with the one
 command that fixes it. The decision logic is a pure function ported with its tests from beta's `decide.ts`.
+
+**Pending and error.** The newest `idem` status decides, as above, and these states change what verify does with it:
+
+| Newest status | Poster | Verify |
+|---|---|---|
+| none yet | n/a | polls until the wait ends, then fails with "no idem status" |
+| `pending`, naming this commit's tree | trusted | fails at once, naming the description ("queued #2 …"), without polling |
+| `pending`, any other (untrusted poster, another tree, not an idem/1 line) | any | polls as if nothing was posted (it is still the newest status, so it hides an older pass) |
+| `error` | trusted | fails with its description |
+| `error`, `failure` | any other | fails with its description, as before |
+
+A queued or running commit can wait much longer than the poll, so polling would only spend runner minutes on a
+check that fails anyway. Failing at once is the same outcome, sooner. The message says that the check is rerun when
+idem posts a pass: a post of `success` reruns failed `pull_request` runs of the workflow that holds the verify step
+(§7.2), exactly as it does today after a late status. A `failure` or `error` post does not rerun anything: the check
+stays red, and a later pass reruns it. Only a `pending` from a trusted login fails the check at once. Another login's
+`pending` is treated as no status: it does not fail the check at once, but as the newest status it still hides an
+older pass, and verify then polls and fails with "no idem status". A trusted pending is the newest status too, so it
+fails the check even when an older pass stands under it. On `main`, a trusted `pending` on the commit itself does not
+hide the merged PR head's pass (the route above is tried first). GitHub may not have linked the merged PR on the
+first poll, so while that PR is unknown verify keeps polling, and it fails with the pending's message only when the
+wait ends with no PR found.
+
+An older `verify` (before this section) reads every `pending` as "nothing yet": it polls for the full wait, then
+fails with "no idem status". The result is the same, later. Both versions rerun after a pass the same way.
 
 ### 7.4 What the trust model does and does not give
 

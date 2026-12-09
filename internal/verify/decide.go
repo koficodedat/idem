@@ -76,22 +76,44 @@ func NewestIn(statuses []github.Status, statusContext string) *github.Status {
 	return &ours[0]
 }
 
-// judge reads the newest status against a tree: "pass", "fail" or "none" (nothing yet).
+// Judgments that are not a verdict: what judge returns when the commit has no result yet.
+const (
+	kindNone    = "none"    // nothing usable has been posted
+	kindPending = "pending" // a trusted login says idem has the commit and has not finished
+)
+
+// unresolved says a judgment decided nothing: no status, or a pending one.
+func unresolved(v Verdict) bool { return v.Kind == kindNone || v.Kind == kindPending }
+
+// judge reads the newest status against a tree: "pass", "fail", "pending" (a trusted login's pending for this
+// tree) or "none" (nothing usable yet). Only a trusted login's pending counts; any other pending is ignored.
 func judge(statuses []github.Status, tree string, r Rules) Verdict {
 	s := Newest(statuses)
-	if s == nil || s.State == "pending" {
-		return Verdict{"none", "no idem status yet"}
+	if s == nil {
+		return Verdict{kindNone, "no idem status yet"}
 	}
 	desc := s.Description
+	login := s.CreatorLogin()
+	trusted := slices.Contains(r.Trusted, login)
 	switch s.State {
-	case "failure", "error":
+	case status.StatePending:
+		if n, ok := status.ParseNotice(desc); ok && n.Tree == tree && trusted {
+			return Verdict{kindPending, fmt.Sprintf("idem has not finished this commit yet (%s). "+
+				"This check fails now; idem reruns it when it posts a pass (a push run is named, not rerun: rerun it yourself then)", n.Detail)}
+		}
+		return Verdict{kindNone, "no idem status yet"}
+	case status.StateFailure:
 		return Verdict{Fail, "the local run failed: " + desc}
-	case "success":
+	case status.StateError:
+		if trusted {
+			return Verdict{Fail, "idem did not test this commit: " + desc}
+		}
+		return Verdict{Fail, "the local run failed: " + desc}
+	case status.StateSuccess:
 	default:
 		return Verdict{Fail, "unexpected status state " + s.State}
 	}
-	login := s.CreatorLogin()
-	if !slices.Contains(r.Trusted, login) {
+	if !trusted {
 		return Verdict{Fail, fmt.Sprintf("status posted by %q, who is not in IDEM_TRUSTED (%v)", login, r.Trusted)}
 	}
 	a, ok := status.Parse(desc)
@@ -116,7 +138,7 @@ func judge(statuses []github.Status, tree string, r Rules) Verdict {
 // Decide is the verifier's pure core; the caller polls and calls it each time (ported from beta's decide.ts).
 func Decide(in Input) Verdict {
 	own := judge(in.Own, in.Tree, in.Rules)
-	if own.Kind != "none" {
+	if !unresolved(own) {
 		return own
 	}
 	if in.IsMain && in.MergedPR != nil {
@@ -133,6 +155,11 @@ func Decide(in Input) Verdict {
 			}
 			return Verdict{Fail, via.Message + note + hint}
 		}
+	}
+	if own.Kind == kindPending && (!in.IsMain || in.MergedPR != nil || in.TimedOut) {
+		// Fail at once, with time left or not: waiting would only spend minutes on a result that is hours away.
+		// On main with no merged PR known yet, GitHub may not have linked it: keep polling for its pass.
+		return Verdict{Fail, own.Message}
 	}
 	if in.TimedOut {
 		return Verdict{Fail, fmt.Sprintf("no idem status for %s. Check this commit out and run `idem run`: it posts the status and reruns this job", short(in.Sha))}

@@ -107,7 +107,7 @@ func Run(ctx context.Context, api API, p Params) Verdict {
 		var err error
 		in.Own, err = api.Statuses(ctx, p.Owner, p.Repo, p.Sha)
 		// The commit's own status decides first; the merged-PR fallback is fetched only when it is unresolved.
-		if err == nil && p.IsMain && judge(in.Own, tree, p.Rules).Kind == "none" {
+		if err == nil && p.IsMain && unresolved(judge(in.Own, tree, p.Rules)) {
 			in.MergedPR, err = mergedPR(ctx, api, p)
 		}
 		var v Verdict
