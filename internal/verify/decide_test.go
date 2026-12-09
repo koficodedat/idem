@@ -81,6 +81,66 @@ func TestDecide(t *testing.T) {
 	expect(t, decide([]github.Status{st(1, "error", "boom", "koficodedat", t0)}), Fail, "boom")
 }
 
+// The newest idem status, by state, who posted it and whether the wait is over.
+func TestDecideStatesByPosterAndTime(t *testing.T) {
+	queued := status.FormatQueued(tree, 2, "6m")
+	running := status.FormatRunning(tree, 5, 8, "e2e", "2m10s", "4m")
+	for _, c := range []struct {
+		name, state, desc, login string
+		want, contains           string
+	}{
+		// A pending from the trusted login that names this tree fails at once, with or without time left.
+		{"trusted queued", "pending", queued, "koficodedat", Fail, "queued #2 · ~6m"},
+		{"trusted running", "pending", running, "koficodedat", Fail, "running 5/8"},
+		// Anything else is ignored as before: wait, and fail with "no idem status" only when the time is up.
+		{"untrusted queued", "pending", queued, "mallory", Wait, "waiting"},
+		{"trusted pending for another tree", "pending", status.FormatQueued(other, 1, ""), "koficodedat", Wait, "waiting"},
+		{"trusted pending, not an idem line", "pending", "queued", "koficodedat", Wait, "waiting"},
+		{"trusted pending, no text", "pending", "", "koficodedat", Wait, "waiting"},
+		{"trusted pending, a success line", "pending", ok(tree), "koficodedat", Fail, "has not finished"},
+		// error fails with its description from the trusted login; it always failed, whoever posted it.
+		{"trusted not tested", "error", status.FormatNotTested(tree, "disk full"), "koficodedat", Fail, "not tested: disk full"},
+		{"trusted superseded", "error", status.FormatSuperseded(tree, "9a8b7c6"), "koficodedat", Fail, "superseded by 9a8b7c6"},
+		{"trusted cancelled", "error", status.FormatCancelled(tree), "koficodedat", Fail, "cancelled: by the owner"},
+		{"untrusted not tested", "error", status.FormatNotTested(tree, "disk full"), "mallory", Fail, "the local run failed: "},
+	} {
+		for _, timedOut := range []bool{false, true} {
+			v := decide([]github.Status{st(1, c.state, c.desc, c.login, t0)}, func(in *Input) { in.TimedOut = timedOut })
+			want, contains := c.want, c.contains
+			if want == Wait && timedOut {
+				want, contains = Fail, "no idem status for ccccccc"
+			}
+			if v.Kind != want || !strings.Contains(v.Message, contains) {
+				t.Errorf("%s, timed out %v: got %s %q, want %s containing %q", c.name, timedOut, v.Kind, v.Message, want, contains)
+			}
+		}
+	}
+}
+
+func TestPendingMessageSaysWhatHappensNext(t *testing.T) {
+	v := decide([]github.Status{st(1, "pending", status.FormatQueued(tree, 2, "6m"), "koficodedat", t0)})
+	for _, want := range []string{"idem has not finished this commit yet", "queued #2 · ~6m", "fails now", "reruns it when it posts a pass"} {
+		if !strings.Contains(v.Message, want) {
+			t.Errorf("message %q lacks %q", v.Message, want)
+		}
+	}
+}
+
+// A newer status of any kind replaces a pending; a pending replaces an older pass, since it is the newest.
+func TestPendingOrderAgainstOtherStatuses(t *testing.T) {
+	good := st(1, "success", ok(tree), "koficodedat", t0)
+	pend := st(2, "pending", status.FormatRunning(tree, 1, 2, "", "", ""), "koficodedat", t0.Add(time.Minute))
+	repaired := st(3, "success", ok(tree), "koficodedat", t0.Add(2*time.Minute))
+	expect(t, decide([]github.Status{good, pend}), Fail, "has not finished")
+	expect(t, decide([]github.Status{good, pend, repaired}), Pass, "attested")
+	failed := st(4, "failure", status.Format(status.Attestation{Tree: tree, Failed: []string{"audit"}}), "koficodedat", t0.Add(3*time.Minute))
+	expect(t, decide([]github.Status{pend, failed}), Fail, "failed: audit")
+	// A pending in another context is not ours.
+	foreign := pend
+	foreign.Context = "idem/alpha"
+	expect(t, decide([]github.Status{foreign}), Wait, "waiting")
+}
+
 func TestMainRoute(t *testing.T) {
 	onMain := func(statuses []github.Status) func(*Input) {
 		return func(in *Input) {
@@ -95,6 +155,11 @@ func TestMainRoute(t *testing.T) {
 	expect(t, decide(nil, onMain([]github.Status{st(1, "success", ok(other), "koficodedat", t0)})), Fail, "wasn't up to date with main")
 	expect(t, decide(nil, onMain(nil)), Wait, "waiting")
 	expect(t, decide(nil, onMain(nil), func(in *Input) { in.TimedOut = true }), Fail, "no idem status")
+	// A trusted pending on main's own commit does not hide the merged PR head's pass, and fails at once without one.
+	pend := st(5, "pending", status.FormatQueued(tree, 1, ""), "koficodedat", t0)
+	expect(t, decide([]github.Status{pend}, onMain([]github.Status{st(1, "success", ok(tree), "koficodedat", t0)})), Pass, "via merged PR head ddddddd")
+	expect(t, decide([]github.Status{pend}, onMain(nil)), Fail, "has not finished")
+	expect(t, decide([]github.Status{pend}, onMain([]github.Status{st(1, "success", ok(other), "koficodedat", t0)})), Fail, "wasn't up to date with main")
 	// A pull_request run never uses the merged-PR route.
 	notMain := func(in *Input) {
 		in.MergedPR = &MergedPR{HeadSha: "d", Statuses: []github.Status{st(1, "success", ok(tree), "koficodedat", t0)}}

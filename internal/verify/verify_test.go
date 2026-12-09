@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/status"
 )
 
 type fakeAPI struct {
@@ -66,6 +67,62 @@ func TestRunFailsAtTheDeadline(t *testing.T) {
 	api := &fakeAPI{tree: tree, statuses: func(string, int) []github.Status { return nil }}
 	v := Run(context.Background(), api, params(c))
 	if v.Kind != Fail || !strings.Contains(v.Message, "no idem status") || c.t.Sub(t0) < 4*time.Minute {
+		t.Fatalf("%+v at +%s", v, c.t.Sub(t0))
+	}
+}
+
+func TestRunFailsAtOnceOnATrustedPending(t *testing.T) {
+	c := &clock{t0}
+	api := &fakeAPI{tree: tree, statuses: func(_ string, poll int) []github.Status {
+		if poll < 2 {
+			return nil // nothing posted yet: keep polling, as before
+		}
+		return []github.Status{st(1, "pending", status.FormatQueued(tree, 1, "3m"), "koficodedat", t0)}
+	}}
+	v := Run(context.Background(), api, params(c))
+	if v.Kind != Fail || !strings.Contains(v.Message, "queued #1") || api.polls != 2 || c.t.Sub(t0) > 30*time.Second {
+		t.Fatalf("%+v after %d polls, +%s", v, api.polls, c.t.Sub(t0))
+	}
+}
+
+func TestRunIgnoresAnUntrustedPending(t *testing.T) {
+	c := &clock{t0}
+	api := &fakeAPI{tree: tree, statuses: func(string, int) []github.Status {
+		return []github.Status{st(1, "pending", status.FormatQueued(tree, 1, "3m"), "mallory", t0)}
+	}}
+	v := Run(context.Background(), api, params(c))
+	if v.Kind != Fail || !strings.Contains(v.Message, "no idem status") || c.t.Sub(t0) < 4*time.Minute {
+		t.Fatalf("%+v at +%s", v, c.t.Sub(t0))
+	}
+}
+
+func TestRunOnMainTakesThePRHeadPassOverAPending(t *testing.T) {
+	c := &clock{t0}
+	head := strings.Repeat("e", 40)
+	merged := t0
+	api := &fakeAPI{tree: tree, statuses: func(s string, _ int) []github.Status {
+		if s == head {
+			return []github.Status{st(1, "success", ok(tree), "koficodedat", t0)}
+		}
+		return []github.Status{st(2, "pending", status.FormatQueued(tree, 1, ""), "koficodedat", t0)}
+	}}
+	api.pulls = []github.Pull{{MergedAt: &merged, MergeCommitSha: sha}}
+	api.pulls[0].Head.Sha = head
+	p := params(c)
+	p.IsMain = true
+	if v := Run(context.Background(), api, p); v.Kind != Pass || !strings.Contains(v.Message, "via merged PR head eeeeeee") || c.t != t0 {
+		t.Fatalf("%+v at +%s", v, c.t.Sub(t0))
+	}
+}
+
+func TestRunOnMainFailsAtOnceOnAPendingWithNoMergedPR(t *testing.T) {
+	c := &clock{t0}
+	api := &fakeAPI{tree: tree, statuses: func(string, int) []github.Status {
+		return []github.Status{st(2, "pending", status.FormatQueued(tree, 1, ""), "koficodedat", t0)}
+	}}
+	p := params(c)
+	p.IsMain = true
+	if v := Run(context.Background(), api, p); v.Kind != Fail || !strings.Contains(v.Message, "has not finished") || c.t != t0 {
 		t.Fatalf("%+v at +%s", v, c.t.Sub(t0))
 	}
 }
