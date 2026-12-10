@@ -1,0 +1,12 @@
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    devDependencies:
+      '@playwright/test':
+        specifier: ^1.65.1
+        version: 1.65.1
+      vitest:
+        specifier: ^3.0.0
+        version: 3.0.5

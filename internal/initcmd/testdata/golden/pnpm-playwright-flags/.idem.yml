@@ -1,0 +1,51 @@
+# idem: same commit, same result, on any machine. https://github.com/koficodedat/idem
+# Jobs run in the image below, on exactly the committed tree. See the design (docs/design.md) for every key.
+version: 1
+idem: 0.4.0
+
+image:                          # pinned by `idem image bump`; never edit the digests by hand
+  ref: ghcr.io/alpha/beta-ci
+  inputs:                       # what .idem/Dockerfile is built from (idem image inputs)
+    files: [.idem/Dockerfile, .nvmrc]
+    package-json: [packageManager]
+    lockfile-packages: ["@playwright/test"]
+
+env:                            # the jobs' environment (nothing comes from your shell)
+  CI: "1"
+  TZ: UTC
+  LANG: en_US.UTF-8
+
+jobs:
+  install:
+    network: true
+    cache: [/home/node/.local/share/pnpm/store]
+    env:
+      npm_config_side_effects_cache: "false"
+    steps:
+      - run: pnpm install --frozen-lockfile
+  unit:
+    needs: [install]
+    steps:
+      - run: "pnpm test"
+  build:
+    needs: [unit]
+    outputs: [dist/]
+    steps:
+      - run: "pnpm build"
+  e2e:
+    needs: [build]
+    exclusive: e2e
+    heavy: true
+    timeout: 8m
+    artifacts: [test-results/, playwright-report/]
+    steps:
+      - run: "pnpm exec playwright test --trace off --workers \"${IDEM_CPUS:-2}\""
+  audit:
+    live: true
+    network: true
+    needs: [install]
+    steps:
+      - run: pnpm audit --audit-level high
+  secrets:
+    live: true
+    uses: idem/secrets

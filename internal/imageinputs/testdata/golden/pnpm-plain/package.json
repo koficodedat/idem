@@ -1,0 +1,5 @@
+{
+  "name": "beta",
+  "packageManager": "pnpm@12.18.0+sha512.0123456789abcdef",
+  "scripts": { "lint": "biome check .", "test": "vitest run" }
+}

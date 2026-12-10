@@ -1,0 +1,11 @@
+{
+  "version": "1.2.3",
+  "engines": { "pnpm": ">=12", "node": ">=24" },
+  "packageManager": "pnpm@12.18.0",
+  "big": 9007199254740993,
+  "pnpm": { "overrides": { "b": "2", "a": "1" }, "onlyBuiltDependencies": ["esbuild"] },
+  "flag": true,
+  "nothing": null,
+  "list": [3, 1, 2],
+  "text": "café <b> & \"q\""
+}
