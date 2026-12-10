@@ -50,6 +50,21 @@ func (h *proc) retire(ctx context.Context) {
 	}
 }
 
+// unwind waits, at most UnwindWait, for the workers told to stop to come back. A worker that was cut off by the drain
+// limit removes its containers and its network only after its context ends, and a hub that exits first leaves them
+// running until the next hub starts and sweeps them. The run stays as it is on disk either way.
+func (h *proc) unwind() {
+	deadline := h.o.Clock.After(h.o.UnwindWait)
+	for h.eng.Workers() > 0 {
+		select {
+		case <-deadline:
+			h.logf("%d interrupted runs did not finish cleaning up in %v; the next hub sweeps what they left", h.eng.Workers(), h.o.UnwindWait)
+			return
+		case <-h.o.Clock.After(h.o.DrainPoll):
+		}
+	}
+}
+
 // drain stops the hub from starting anything and waits for the working runs, at most limit. Runs that are still
 // working at the limit stay as they are on disk; the next hub requeues them.
 //
