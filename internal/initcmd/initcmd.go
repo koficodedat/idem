@@ -87,17 +87,23 @@ func ciRunSteps(root fs.FS) []string {
 	return out
 }
 
+// quote writes s as a YAML double-quoted scalar. A JSON string is one; `<`, `>` and `&` stay as they are so a
+// shell line like `>&2` reads as written.
+func quote(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
 var funcs = template.FuncMap{
 	"join": strings.Join,
-	"yaml": func(s string) string {
-		b, _ := json.Marshal(s) // a JSON string is a valid YAML double-quoted scalar
-		return string(b)
-	},
+	"yaml": quote,
 	"quoted": func(l []string) string {
 		q := make([]string, len(l))
 		for i, s := range l {
-			b, _ := json.Marshal(s)
-			q[i] = string(b)
+			q[i] = quote(s)
 		}
 		return strings.Join(q, ", ")
 	},

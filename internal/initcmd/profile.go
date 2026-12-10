@@ -27,6 +27,7 @@ type Profile interface {
 type Match struct {
 	Found    bool
 	Evidence []string // the files that made it a match, relative to the repo root
+	Markers  []string // the root files the profile looks for, found or not, for the error when --profile names it in vain
 }
 
 // Plan is what a profile decides; Generate renders it into the files init writes.
@@ -70,7 +71,7 @@ type Context struct {
 }
 
 // Profiles are the profiles init knows, in the order it offers them.
-var Profiles = []Profile{pnpm{}}
+var Profiles = []Profile{pnpm{}, generic{}}
 
 // Lookup returns the profile with this name, or nil.
 func Lookup(name string) Profile {

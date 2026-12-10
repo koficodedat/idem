@@ -182,8 +182,25 @@ Rules:
 
 An optional top-level `post-deploy:` block declares targets that run against a deployed copy (§4.9). A job may carry `post-deploy: true`, which keeps it out of ordinary runs.
 
-`idem init` drafts this file from the repo (package manager, `.nvmrc`, `package.json` scripts) and, if present,
-from `.github/workflows/ci.yml`'s plain `run:` steps — a starting point, not a promise of identical behaviour.
+`idem init` drafts this file from the repo and, if present, from `.github/workflows/ci.yml`'s plain `run:` steps — a
+starting point, not a promise of identical behaviour. What it reads depends on the **profile**, the kind of repo it
+sets up. Profiles are compiled into idem and exist only at init time and in `idem image check`: the engine never
+learns them, and `.idem.yml` has no `profile:` key.
+
+- `pnpm`: found by `pnpm-lock.yaml` at the repository root. Reads `.nvmrc`, `package.json` (`packageManager`,
+  scripts) and the lockfile.
+- `generic`: for a repo with no known marker, or with `--profile generic`. Writes the skeleton: the image block, the
+  environment, the live `secrets` job, and one placeholder job `check` that **fails on purpose** ("no checks are
+  defined yet"). A placeholder that passed would post a green `idem` status that vouches for nothing. Edit
+  `.idem.yml` to run your checks, and add what they need to `.idem/Dockerfile` (a Debian base pinned by digest, a
+  non-root `gate` user).
+
+Choosing: `--profile <name>` skips detection but the profile must still fit (`--profile pnpm` without a lockfile is an
+error; `generic` always fits). Without it, init looks at the root only. One match is used, and init says why
+(`profile pnpm (found pnpm-lock.yaml)`). No match is `generic`. Several matches are asked about on a terminal; with no
+terminal (a hook, an agent) init exits 2 and names the `--profile` choices. It never guesses, because a wrong guess
+writes a gate that passes while testing half the repo. A marker that is there but unusable (an `.nvmrc` that is not an
+exact version) is an error naming the fix, not a quiet fall back to `generic`.
 
 ## 4. Running jobs
 
@@ -1438,7 +1455,7 @@ Commands (v0):
 
 | Command | What it does |
 |---|---|
-| `idem init` | Detects the repo, writes `.idem.yml`, `.githooks/*`, the image workflow + `Dockerfile` (§8), and the verify step; prints what it wrote and the repo settings to add by hand (§7.4). Never overwrites without asking. Changes no GitHub settings. |
+| `idem init [--profile <name>] [--force]` | Detects the repo (or takes the profile named, §3), writes `.idem.yml`, `.githooks/*`, the image workflow + `Dockerfile` (§8), and the verify step; prints what it wrote and the repo settings to add by hand (§7.4). Never overwrites without asking. Changes no GitHub settings. |
 | `idem run [--native] [--keep] [job…]` | Runs jobs on HEAD. A **full** container-mode run writes a run record and, if green, a pass record; if HEAD is already on a GitHub remote it posts the status, success or failure, and reruns a failed `pull_request` ci run (today's `pnpm local-ci`). Partial runs (`idem run unit`) and native runs never post and don't count as the latest run for §6.4. The secrets scan of a run without a push covers `<remote>/<default branch>..HEAD`. |
 | `idem attest [sha]` | Posts success from records, if §6.4 allows (idempotent). |
 | `idem status [sha]` | Shows the local records and the GitHub status for a commit. |
@@ -1724,9 +1741,18 @@ change, in layers:
 
 ## 8. Gate images
 
-`idem init` writes `.idem/Dockerfile` (base `node:<.nvmrc>-bookworm` pinned by digest, pnpm via corepack at the
-`packageManager` version, the Playwright browsers and OS packages for the repo's Playwright version) and
-`.github/workflows/idem-image.yml`. Measured requirements : the Dockerfile runs pnpm once at
+`idem init` writes `.idem/Dockerfile` and `.github/workflows/idem-image.yml`, both from the chosen profile (§3). The
+Dockerfile starts with the init marker comment (`# The gate image for idem`) and, after it, `# idem-profile: <name>`.
+`idem image check` (and `bump`) read that line to pick the profile whose checks apply. A Dockerfile with the marker and
+no profile line was written before profiles existed and is checked as `pnpm`, so existing images and hashes do not
+change; a line naming a profile this idem does not know is an error that says to upgrade idem; a Dockerfile without the
+marker is its owner's and is not checked. The image workflow's `paths:` list holds the files the profile reads, and its
+last step runs a profile-specific check of the built image as the job user with `--network none`.
+
+For `pnpm`, the Dockerfile has base `node:<.nvmrc>-bookworm` pinned by digest, pnpm via corepack at the
+`packageManager` version, and the Playwright browsers and OS packages for the repo's Playwright version. The
+versions it copies from the repo (`.nvmrc`, `packageManager`, the Playwright version from the lockfile) are checked
+against strict patterns first, so a value with a newline or shell syntax in it is refused. Measured requirements : the Dockerfile runs pnpm once at
 build time in a directory whose `packageManager` names the version, because pnpm 12 otherwise downloads its own
 binary on first use, which fails without network. The warm-up runs as `node` (after `USER node`), so corepack's and
 pnpm's own copies land in node's home, where jobs find them; jobs don't run as root (permission tests can't fail

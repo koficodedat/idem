@@ -15,6 +15,7 @@ import (
 var (
 	packageManagerRe = regexp.MustCompile(`^pnpm@\d+\.\d+\.\d+(\+sha(1|224|256|384|512)\.[0-9a-f]+)?$`)
 	exactNodeRe      = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	semverRe         = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.]+)?$`)
 	fromNodeRe       = regexp.MustCompile(`(?m)^FROM node:(\d+\.\d+\.\d+)-bookworm@sha256:[0-9a-f]{64}\s*$`)
 	argPMRe          = regexp.MustCompile(`(?m)^ARG PACKAGE_MANAGER=(\S+)\s*$`)
 	argPWRe          = regexp.MustCompile(`(?m)^ARG PLAYWRIGHT_VERSION=(\S+)\s*$`)
@@ -34,10 +35,11 @@ type pnpm struct{}
 func (pnpm) Name() string { return "pnpm" }
 
 func (pnpm) Detect(root fs.FS) (Match, error) {
-	if _, err := fs.Stat(root, imageinputs.Lockfile); err != nil {
-		return Match{}, nil
+	m := Match{Markers: []string{imageinputs.Lockfile}}
+	if _, err := fs.Stat(root, imageinputs.Lockfile); err == nil {
+		m.Found, m.Evidence = true, m.Markers
 	}
-	return Match{Found: true, Evidence: []string{imageinputs.Lockfile}}, nil
+	return m, nil
 }
 
 // pnpmFacts is what the pnpm profile learns from the repo.
@@ -108,10 +110,23 @@ func readPnpm(root fs.FS) (*pnpmFacts, error) {
 	if !packageManagerRe.MatchString(f.PackageManager) {
 		return nil, fmt.Errorf("package.json packageManager is %q: init needs pnpm@<x.y.z> (optionally +sha<n>.<hex>)", f.PackageManager)
 	}
-	if v, err := imageinputs.RootVersion(lock, "@playwright/test"); err == nil {
-		f.Playwright = v
+	if f.Playwright, err = playwrightVersion(lock); err != nil {
+		return nil, err
 	}
 	return f, nil
+}
+
+// playwrightVersion is the version of @playwright/test the lockfile resolves at the root, "" when there is none.
+// It goes into a Dockerfile line, so anything but a plain semantic version is refused.
+func playwrightVersion(lock []byte) (string, error) {
+	v, err := imageinputs.RootVersion(lock, "@playwright/test")
+	if err != nil {
+		return "", nil
+	}
+	if !semverRe.MatchString(v) {
+		return "", fmt.Errorf("%s: @playwright/test resolves to %q, which is not a version init will write into a Dockerfile (want x.y.z)", imageinputs.Lockfile, v)
+	}
+	return v, nil
 }
 
 // jobs builds today's T1 order from the package scripts: check → typecheck → unit → build → e2e, plus any
@@ -199,12 +214,15 @@ func (pnpm) CheckDockerfile(root fs.FS, df []byte) ([]string, error) {
 		problems = append(problems, fmt.Sprintf("pnpm: packageManager says %s, the Dockerfile warms up %s", pkg.PackageManager, matchOr(m)))
 	}
 	lock, _ := fs.ReadFile(root, imageinputs.Lockfile)
-	pw, pwErr := imageinputs.RootVersion(lock, "@playwright/test")
+	pw, err := playwrightVersion(lock)
+	if err != nil {
+		return nil, err
+	}
 	m := argPWRe.FindSubmatch(df)
 	switch {
-	case pwErr == nil && (m == nil || string(m[1]) != pw):
+	case pw != "" && (m == nil || string(m[1]) != pw):
 		problems = append(problems, fmt.Sprintf("Playwright: the lockfile resolves %s, the Dockerfile installs browsers for %s", pw, matchOr(m)))
-	case pwErr != nil && m != nil:
+	case pw == "" && m != nil:
 		problems = append(problems, "Playwright: the Dockerfile installs browsers but the lockfile has no @playwright/test")
 	}
 	return problems, nil

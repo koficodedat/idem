@@ -1,0 +1,22 @@
+# idem: same commit, same result, on any machine. https://github.com/koficodedat/idem
+# Jobs run in the image below, on exactly the committed tree. See the design (docs/design.md) for every key.
+version: 1
+idem: 0.4.0
+
+image:                          # pinned by `idem image bump`; never edit the digests by hand
+  ref: ghcr.io/alpha/beta-ci
+  inputs:                       # what .idem/Dockerfile is built from (idem image inputs)
+    files: [.idem/Dockerfile]
+
+env:                            # the jobs' environment (nothing comes from your shell)
+  CI: "1"
+  TZ: UTC
+  LANG: C.UTF-8
+
+jobs:
+  check:
+    steps:
+      - run: "echo \"idem: no checks are defined yet. Replace this job in .idem.yml with your checks, and add what they need to .idem/Dockerfile.\" >&2; exit 1"
+  secrets:
+    live: true
+    uses: idem/secrets

@@ -1,16 +1,20 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/initcmd"
@@ -19,6 +23,7 @@ import (
 
 func newInit() *cobra.Command {
 	var force bool
+	var profileName string
 	c := &cobra.Command{
 		Use:   "init",
 		Short: "Set this repo up for idem: .idem.yml, .idem/Dockerfile, the image workflow and the git hooks",
@@ -33,10 +38,15 @@ func newInit() *cobra.Command {
 				return &ExitError{Code: ExitUsage, Err: errors.New("origin is not a github.com repository: idem init names the image after it")}
 			}
 			root := os.DirFS(a.Repo.Dir)
-			p := initcmd.Lookup("pnpm")
-			if m, _ := p.Detect(root); !m.Found {
-				return &ExitError{Code: ExitUsage, Err: errors.New("no pnpm-lock.yaml: idem init knows pnpm repos so far (write .idem.yml by hand for others)")}
+			var ask func([]initcmd.Candidate) (initcmd.Profile, error)
+			if in := cmd.InOrStdin(); stdinIsTerminal(in) {
+				ask = func(c []initcmd.Candidate) (initcmd.Profile, error) { return promptProfile(in, cmd.OutOrStdout(), c) }
 			}
+			p, why, err := initcmd.Choose(initProfiles, root, profileName, ask)
+			if err != nil {
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "profile %s (%s)\n", p.Name(), why)
 			ctx, err := initcmd.NewContext(owner, name, a.DefaultBranch("origin"), initMinimum(version.Version), resolveActionSha(cmd), strings.TrimSuffix(version.Version, "-dev"))
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
@@ -92,7 +102,36 @@ func newInit() *cobra.Command {
 		},
 	}
 	c.Flags().BoolVar(&force, "force", false, "overwrite files that already exist")
+	c.Flags().StringVar(&profileName, "profile", "", "the language profile: "+initcmd.ProfileNames()+" (default: found from the files at the repository root)")
 	return c
+}
+
+// initProfiles are the profiles init chooses from; a test swaps in others.
+var initProfiles = initcmd.Profiles
+
+// stdinIsTerminal says whether init can ask a question; a test turns it off.
+var stdinIsTerminal = func(in io.Reader) bool {
+	f, ok := in.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+// promptProfile asks which of several matching profiles to write.
+func promptProfile(in io.Reader, out io.Writer, cands []initcmd.Candidate) (initcmd.Profile, error) {
+	fmt.Fprintln(out, "This repository matches more than one profile:")
+	for i, c := range cands {
+		fmt.Fprintf(out, "  %d) %s (%s)\n", i+1, c.Profile.Name(), strings.Join(c.Evidence, ", "))
+	}
+	r := bufio.NewReader(in)
+	for {
+		fmt.Fprintf(out, "Which one? [1-%d]: ", len(cands))
+		line, err := r.ReadString('\n')
+		if n, convErr := strconv.Atoi(strings.TrimSpace(line)); convErr == nil && n >= 1 && n <= len(cands) {
+			return cands[n-1].Profile, nil
+		}
+		if err != nil {
+			return nil, errors.New("no profile chosen: run `idem init --profile <name>`")
+		}
+	}
 }
 
 // resolveActionSha is the commit of this release's actions (setup, verify): the actions-v<version> tag, which

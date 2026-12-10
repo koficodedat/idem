@@ -24,7 +24,7 @@ brew install koficodedat/tap/idem
 or `go install github.com/koficodedat/idem/cmd/idem@latest`. idem needs `git` and a Docker-API runtime (Docker
 Desktop, OrbStack, Colima or Podman's Docker socket).
 
-## Quick start (a pnpm repo)
+## Quick start
 
 ```sh
 idem init        # writes .idem.yml, .idem/Dockerfile, the image workflow and the git hooks
@@ -34,6 +34,12 @@ idem image bump  # pin the image it built; commit and push
 idem image pull
 git push         # from now on every push runs the gates first
 ```
+
+`idem init` picks a profile from the files at the repository root and says which and why. It knows `pnpm` (a
+`pnpm-lock.yaml`). For any other repo it writes the `generic` skeleton: a Debian image and one job, `check`, that
+**fails on purpose** until you replace it with your own checks and add what they need to `.idem/Dockerfile`. Pass
+`--profile pnpm` or `--profile generic` to choose. If several profiles match, init asks on a terminal and otherwise
+exits 2 and names the `--profile` options.
 
 Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`, and the hub
 commands (`idem hub`, `idem wait`, `idem watch`, `idem queue`, see [The hub](#the-hub)).

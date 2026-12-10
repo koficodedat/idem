@@ -45,7 +45,7 @@ func newImage() *cobra.Command {
 			if err := initcmd.CheckDockerfile(os.DirFS(dir)); err != nil {
 				return &ExitError{Code: ExitFailed, Err: err}
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), ".idem/Dockerfile matches .nvmrc, packageManager and the Playwright version")
+			fmt.Fprintln(cmd.OutOrStdout(), ".idem/Dockerfile matches the repo")
 			return nil
 		},
 	}
