@@ -1,0 +1,189 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+
+	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/core"
+	"github.com/koficodedat/idem/internal/hub/policy"
+)
+
+func (s *Server) hello(w http.ResponseWriter, _ *http.Request) {
+	h := api.Hello{Proto: api.Proto, Version: s.o.Version, Binary: s.o.Binary, PID: s.o.PID}
+	if s.o.Checks != nil {
+		h.Checks = s.o.Checks()
+	}
+	writeJSON(w, http.StatusOK, h)
+}
+
+// decodeBody reads one JSON object. Unknown keys are ignored, so a newer client can talk to this hub.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	body := http.MaxBytesReader(w, r.Body, maxBody)
+	if err := json.NewDecoder(body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, "bad request body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
+	if s.draining.Load() {
+		writeError(w, http.StatusServiceUnavailable, api.CodeDraining, "the hub is restarting and takes no new runs; try again in a moment")
+		return
+	}
+	var req api.SubmitRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := checkRequest(req); err != nil {
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, err.Error())
+		return
+	}
+	run, err := s.o.Resolver.Resolve(r.Context(), req)
+	if err == nil && s.o.Validator != nil {
+		err = s.o.Validator.Validate(r.Context(), run)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	res, err := s.o.Engine.Submit(run)
+	if errors.Is(err, core.ErrInvalid) {
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !res.Duplicate && s.o.Accepter != nil {
+		if err := s.o.Accepter.Accept(res.Run); err != nil {
+			// The run cannot be kept safe, so the push must not count on it. Ending it keeps the engine's books honest.
+			_ = s.o.Engine.Cancel(res.Run.ID)
+			fail(w, err)
+			return
+		}
+	}
+	cur, _ := s.o.Engine.Get(res.Run.ID)
+	writeJSON(w, http.StatusOK, api.SubmitResponse{Run: cur, Duplicate: res.Duplicate, Position: policy.Info(s.o.Engine.Runs(), cur.ID).Position})
+}
+
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sha := strings.ToLower(q.Get("sha"))
+	if sha != "" && !shortRe.MatchString(sha) {
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, "sha must be 7 to 64 hex characters")
+		return
+	}
+	common := ""
+	if repo := q.Get("repo"); repo != "" {
+		var err error
+		if common, err = s.o.Resolver.CommonDir(r.Context(), repo); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	out := []api.Run{}
+	for _, run := range s.o.Engine.Runs() {
+		if (common == "" || run.Repo.CommonDir == common) && strings.HasPrefix(run.Sha, sha) {
+			out = append(out, run)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) get(w http.ResponseWriter, r *http.Request) {
+	run, ok := s.o.Engine.Get(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, api.CodeUnknownRun, "no run "+r.PathValue("id"))
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := s.o.Engine.Cancel(id)
+	if errors.Is(err, core.ErrUnknownRun) {
+		writeError(w, http.StatusNotFound, api.CodeUnknownRun, "no run "+id)
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	run, _ := s.o.Engine.Get(id)
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) landed(w http.ResponseWriter, r *http.Request) {
+	var req api.LandedRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := checkSha(req.Sha); err != nil {
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, err.Error())
+		return
+	}
+	if err := s.o.Engine.Nudge(strings.ToLower(req.Sha)); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+func (s *Server) branchDeleted(w http.ResponseWriter, r *http.Request) {
+	var req api.BranchDeletedRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := errors.Join(checkPath(req.RepoPath), checkRef(req.Ref)); err != nil {
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, err.Error())
+		return
+	}
+	common, err := s.o.Resolver.CommonDir(r.Context(), req.RepoPath)
+	if err == nil {
+		err = s.o.Engine.BranchDeleted(common, req.Ref)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+func (s *Server) queue(w http.ResponseWriter, _ *http.Request) {
+	runs := s.o.Engine.Runs()
+	q := api.Queue{Proto: api.Proto, Running: []api.Run{}, Queued: policy.Order(runs)}
+	for _, r := range runs {
+		if r.State.Active() {
+			q.Running = append(q.Running, r)
+		}
+	}
+	if q.Queued == nil {
+		q.Queued = []api.Run{}
+	}
+	q.Outbox = s.o.Engine.Health().Outbox
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	h := s.o.Engine.Health()
+	h.Goroutines = runtime.NumGoroutine()
+	h.FDs = openFDs()
+	writeJSON(w, http.StatusOK, h)
+}
+
+// openFDs counts this process's open descriptors through /dev/fd, which macOS and Linux both have. 0 means unknown.
+func openFDs() int {
+	ents, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		return 0
+	}
+	return len(ents)
+}

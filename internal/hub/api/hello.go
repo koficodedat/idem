@@ -24,4 +24,5 @@ type Health struct {
 	Posting    int `json:"posting"` // outcome decided, final status not delivered
 	Outbox     int `json:"outbox"`  // entries not delivered
 	Goroutines int `json:"goroutines,omitempty"`
+	FDs        int `json:"fds,omitempty"` // open file descriptors, when the platform can say
 }

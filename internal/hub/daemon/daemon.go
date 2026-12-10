@@ -1,0 +1,227 @@
+// Package daemon is `idem hub run`: it joins the store, the engine, the socket server, the watchdog and the
+// self-update watcher into one process (plan 2.1, 7.2 and 8). The parts do the work; this package only starts them in
+// order and stops them in order.
+//
+// Start: take the instance lock, open the store, start the engine (it repairs what a crash cut short), release the
+// pins of runs that ended, listen on the socket. Stop, on SIGTERM or a replaced binary: refuse new runs, start no
+// more, let the working runs finish up to a limit, then stop everything and exit 0. Whatever is still waiting stays on
+// disk for the next hub.
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/config"
+	"github.com/koficodedat/idem/internal/hub/core"
+	"github.com/koficodedat/idem/internal/hub/selfupdate"
+	"github.com/koficodedat/idem/internal/hub/server"
+	"github.com/koficodedat/idem/internal/hub/store"
+	"github.com/koficodedat/idem/internal/hub/watchdog"
+)
+
+// PinKeeper keeps the pin refs of runs (internal/hub/accept.Pins).
+type PinKeeper interface {
+	server.Accepter
+	// Sweep releases the pins of runs whose outcome is decided.
+	Sweep(runs []api.Run) []error
+	// Reconcile removes pins that belong to no waiting or working run. It runs once at start.
+	Reconcile(runs []api.Run) error
+}
+
+// Options are everything a hub is made of. The zero value of a timing field means its default.
+type Options struct {
+	StateDir string
+	Config   config.Config
+
+	// The parts that touch the world. TODO(worker): the real Worker and Poster come from internal/hub/worker and
+	// internal/hub/gh; the hub run command passes them in (internal/cli/hubparts.go).
+	Worker    core.Worker
+	Poster    core.Poster
+	Resolver  server.Resolver
+	Validator server.Validator // nil: no deep checks yet
+	Pins      PinKeeper
+
+	Version string
+	Binary  string // the path hello reports
+	Checks  func() []api.Check
+
+	Clock core.Clock // default: the system clock
+	Log   io.Writer  // default: stderr
+	// PeerCheck decides who may connect. Default: only this process's own uid.
+	PeerCheck server.PeerCheck
+	// Exit ends the process when the watchdog trips. Default: os.Exit.
+	Exit func(int)
+
+	TermDrain       time.Duration // how long a SIGTERM waits for working runs; default 15 s (launchd gives 20)
+	UpdateDrain     time.Duration // how long a replaced binary waits for working runs; default 30 min
+	DrainPoll       time.Duration // default 250 ms
+	Pulse           time.Duration // the loop that stamps progress; default 5 s
+	Watchdog        time.Duration // no progress for this long trips the watchdog; default 60 s
+	WatchdogEvery   time.Duration // default 5 s
+	SelfUpdateEvery time.Duration // default 30 s
+	// BinaryStat stamps the hub's own executable. Nil turns self-update off.
+	BinaryStat func() (selfupdate.Stamp, error)
+	// OnPulse runs at the start of each pulse. Tests use it to wedge the loop.
+	OnPulse func()
+}
+
+func def(d, fallback time.Duration) time.Duration {
+	if d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+func (o Options) withDefaults() Options {
+	o.TermDrain = def(o.TermDrain, 15*time.Second)
+	o.UpdateDrain = def(o.UpdateDrain, 30*time.Minute)
+	o.DrainPoll = def(o.DrainPoll, 250*time.Millisecond)
+	o.Pulse = def(o.Pulse, 5*time.Second)
+	o.Watchdog = def(o.Watchdog, watchdog.DefaultTimeout)
+	o.WatchdogEvery = def(o.WatchdogEvery, watchdog.DefaultEvery)
+	o.SelfUpdateEvery = def(o.SelfUpdateEvery, selfupdate.DefaultEvery)
+	if o.Clock == nil {
+		o.Clock = core.Real{}
+	}
+	if o.Log == nil {
+		o.Log = os.Stderr
+	}
+	if o.Exit == nil {
+		o.Exit = os.Exit
+	}
+	if o.PeerCheck == nil {
+		o.PeerCheck = server.RequireUID(uint32(os.Getuid()), server.PeerUID)
+	}
+	return o
+}
+
+// Run is the hub. It returns when the hub is told to stop, and the exit code to use. A hub that finds another one
+// running returns (0, *store.HeldError): the caller prints "already running (pid N)" and exits 0.
+func Run(ctx context.Context, o Options) (int, error) {
+	o = o.withDefaults()
+	st, err := store.Open(o.StateDir)
+	if err != nil {
+		return 1, fmt.Errorf("open state directory: %w", err)
+	}
+	lock, err := store.AcquireLock(o.StateDir)
+	if err != nil {
+		if _, held := err.(*store.HeldError); held {
+			return 0, err
+		}
+		return 1, fmt.Errorf("take the instance lock: %w", err)
+	}
+	defer lock.Release()
+	h := &proc{o: o, logger: log.New(o.Log, "", log.LstdFlags)}
+	return h.run(ctx, st, lock)
+}
+
+// proc is one running hub process.
+type proc struct {
+	o      Options
+	logger *log.Logger
+	eng    *core.Engine
+	srv    *server.Server
+	dog    *watchdog.Dog
+
+	mu      sync.Mutex
+	lastErr map[string]string // what each reporter last logged, so a repeating failure is logged once
+}
+
+func (h *proc) logf(format string, args ...any) { h.logger.Printf(format, args...) }
+
+// logChange logs msg for a reporter only when it differs from the last one it logged, and says when it clears.
+func (h *proc) logChange(who, msg string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.lastErr == nil {
+		h.lastErr = map[string]string{}
+	}
+	if h.lastErr[who] == msg {
+		return
+	}
+	h.lastErr[who] = msg
+	if msg != "" {
+		h.logf("%s: %s", who, msg)
+	}
+}
+
+func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int, error) {
+	o := h.o
+	engCtx, stopAll := context.WithCancel(context.Background())
+	defer stopAll()
+	h.eng = core.New(core.Options{
+		Store: st, Worker: o.Worker, Poster: o.Poster, Clock: o.Clock, Settings: o.Config.Settings(),
+		OnError: func(err error) { h.logChange("engine", err.Error()) },
+	})
+	if err := h.eng.Start(engCtx); err != nil {
+		return 1, fmt.Errorf("start engine: %w", err)
+	}
+	if err := o.Pins.Reconcile(h.eng.Runs()); err != nil {
+		h.logf("pins: %v", err) // a leftover pin only holds a commit a little longer
+	}
+	ln, err := server.Listen(o.StateDir, lock)
+	if err != nil {
+		return 1, err
+	}
+	h.srv = server.New(server.Options{
+		Engine: h.eng, Resolver: o.Resolver, Validator: o.Validator, Accepter: o.Pins,
+		Version: o.Version, Binary: o.Binary, PID: os.Getpid(), Checks: o.Checks,
+	})
+	h.logf("idem hub %s started (pid %d, state %s)", o.Version, os.Getpid(), o.StateDir)
+
+	var serving sync.WaitGroup
+	serving.Add(2)
+	go func() { defer serving.Done(); _ = h.srv.Serve(server.WithPeerCheck(ln, o.PeerCheck)) }()
+	go func() { defer serving.Done(); _ = h.eng.Serve(engCtx) }()
+	h.startWatchdog(engCtx)
+	go h.pulse(engCtx)
+	update := h.startSelfUpdate(engCtx)
+
+	select {
+	case <-ctx.Done():
+		h.drain("stop requested", o.TermDrain)
+	case <-update:
+		h.drain("binary changed", o.UpdateDrain)
+	}
+	stopAll()
+	if err := h.srv.Shutdown(2 * time.Second); err != nil {
+		h.logf("shutdown: %v", err)
+	}
+	serving.Wait()
+	h.logf("idem hub stopped")
+	return 0, nil
+}
+
+func (h *proc) startWatchdog(ctx context.Context) {
+	h.dog = &watchdog.Dog{
+		Timeout: h.o.Watchdog, Every: h.o.WatchdogEvery, Clock: h.o.Clock, Exit: h.o.Exit,
+		Dump: func() {
+			h.logf("watchdog: no progress in %v; dumping goroutines and exiting", h.o.Watchdog)
+			watchdog.DumpGoroutines(h.o.Log)
+		},
+	}
+	h.dog.Stamp()
+	go h.dog.Run(ctx)
+}
+
+// startSelfUpdate watches the executable. The returned channel receives once when it changes.
+func (h *proc) startSelfUpdate(ctx context.Context) <-chan struct{} {
+	changed := make(chan struct{}, 1)
+	if h.o.BinaryStat == nil {
+		return changed
+	}
+	w := &selfupdate.Watcher{
+		Stat: h.o.BinaryStat, Every: h.o.SelfUpdateEvery, Clock: h.o.Clock,
+		OnChange: func() { changed <- struct{}{} },
+		OnError:  func(err error) { h.logChange("self-update", err.Error()) },
+	}
+	go w.Run(ctx)
+	return changed
+}
