@@ -35,7 +35,8 @@ idem image pull
 git push         # from now on every push runs the gates first
 ```
 
-Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`.
+Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`, and the hub
+commands (`idem hub`, `idem wait`, `idem queue`, see [The hub](#the-hub)).
 
 **Keep the `idem:` minimum and the action pins in step.** A repo that uses a newer key (`heavy:` and `hang:` need
 `idem: 0.4.0`) raises `idem:` in `.idem.yml`. The `setup` and `verify` actions install the idem release their own
@@ -61,7 +62,85 @@ records a pass and posts nothing, so the first `ci` run can say `no idem status 
 and says so; it does not poll (on `main` it first waits for GitHub to link the merged PR, whose pass it accepts). idem
 reruns the failed `pull_request` check when it posts the pass. A `pending` from anyone else is treated as no status:
 it does not fail the check at once, but as the newest status it still hides an older pass. An `error` from a trusted login ("not tested: …", "cancelled: …") fails the check with its
-reason; fix the cause and push again. This idem version posts no `pending` or `error` itself.
+reason; fix the cause and push again. The hub (next section) posts `pending` and `error`.
+
+### The hub
+
+The hub is one background process per machine. A push in a repo that uses it does not wait for the gate: the hook
+hands the commit to the hub and returns in about a second. The hub runs the gate, one run after another in a queue
+that survives a crash, and posts the `idem` status when it ends. GitHub already requires that status to merge, so the
+push lands unverified and the merge cannot. A repo that is not added to the hub keeps today's synchronous hook.
+
+**How a push works with the hub.**
+
+```
+$ git push
+idem: queued 3f1c2ab (feature-x) · #2 in the queue · run r-20261208-141502-3f1c2ab
+idem: the push goes ahead; the result arrives as the `idem` status. Follow it: idem wait 3f1c2ab
+```
+
+- A push to a feature branch returns at once. A newer push to the same branch replaces its older run.
+- A push to the default branch (`main`, `master`, or the branch the remote calls HEAD) waits for the verdict, and
+  exits 0 on pass, 1 on failure, 3 when it was not tested. Nothing reaches the default branch unchecked.
+- If the hub is not running, the push is cancelled. It never goes through ungated.
+
+**Set it up.**
+
+```sh
+idem hub install     # writes the launchd agent (macOS) or systemd user unit (Linux); starts nothing
+```
+
+`install` prints the one command you run yourself, and idem never runs it for you. On macOS it is this (with the
+full path of the file it wrote):
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.idem.hub.plist
+```
+
+(On Linux it is `systemctl --user enable --now idem-hub.service`.) The hub then starts at every login and restarts
+if it dies. The service file runs the installed idem (the Homebrew symlink), so `brew upgrade` is enough: the hub
+finishes its working runs and restarts itself on the new version. Then, once per repo:
+
+```sh
+idem hub add         # in the repo: sets the local git config idem.hub=true (not committed)
+idem doctor          # checks the service file, that the hub answers, and its PATH, Docker and token
+```
+
+**Use it.**
+
+```sh
+idem wait [commit|run-id] [--timeout 9m]   # follow a run; exit 0 passed, 1 failed, 3 not tested or error,
+                                           # 4 cancelled or superseded, 124 --timeout ended first (run it again)
+idem queue [--json]                        # what runs and waits, in order, and posts waiting for GitHub
+idem submit [commit]                       # queue a commit you did not push, or after the hub lost its state
+idem hub status                            # is it running, what is it doing, its self-checks
+idem hub logs                              # the end of its log
+idem hub cancel <run-id|commit>            # cancel a run; the commit gets `error: cancelled: by the owner`
+```
+
+An agent with a tool call capped at 10 minutes pushes, then runs `idem wait --timeout 9m` and runs it again on 124.
+
+**Stop or remove it.**
+
+- `idem hub stop` asks the hub to finish its working runs (up to 15 s) and exit. The service manager starts it again.
+  `idem hub restart` does the same on purpose; `idem hub restart --now` kills it at once and its runs requeue.
+- To keep it off: `idem hub uninstall` prints the command that unloads it (on macOS,
+  `launchctl bootout gui/$(id -u)/dev.idem.hub`). Run it, then `idem hub uninstall --remove-file` to delete the file.
+- To take one repo out: `idem hub remove` (unsets `idem.hub`). Its pushes gate synchronously again.
+
+**If the hub gets in your way, in this order.**
+
+1. `idem hub remove` in that repo: the synchronous hook, for good.
+2. `IDEM_SYNC=1 git push`: the synchronous hook for this one push, in a repo that stays in hub mode.
+3. `scheduler: off` in `~/.config/idem/config.yml`: turns the machine scheduler off (design §4.8.8). Use it when the
+   scheduler, not the hub, is the problem.
+
+`~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `notify: false`.
+The hub refuses to start on an unknown key. State lives in `~/.local/state/idem/hub` (or `$IDEM_STATE_DIR`): plain
+JSON files you can read. The hub listens only on a unix socket that only your user can open; it has no network port.
+
+Not built yet: a run page, wait estimates, lane text in `idem queue`, `idem watch`, and a hub-owned order for the
+heavy lane. Design §4.10.
 
 ### The machine scheduler
 
@@ -188,7 +267,7 @@ Design §4.9.
 
 ## Docs
 
-- [Design](docs/design.md): how it works and why, including what the trust model does and doesn't give.
+- [Design](docs/design.md): how it works and why, including what the trust model does and doesn't give, and the hub (§4.10).
 - [Measurements]: container run times for real repos.
 - [Releasing](docs/releasing.md).
 

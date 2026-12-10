@@ -66,6 +66,10 @@ GitHub Actions (ci.yml, the required `ci` check)
 
 The push itself is blocked while the gates run, as today. A run that fails or is interrupted never posts success.
 
+In a repo registered with the hub (`idem hub add`), steps 1 to 5 happen in the hub instead: the hook submits the
+commit and returns, and the hub posts the status when its run ends. A push to the default branch still waits for the
+verdict. `IDEM_SYNC=1 git push` gates synchronously as above. See §4.10.
+
 **Remotes.** Any named remote whose URL is a `github.com` repo gets a status, posted to that repo. A push to a
 non-GitHub remote, or to a bare URL (`git push https://…`, which updates no remote-tracking ref, so the
 reference-transaction hook never fires), still runs the gates, and the pre-push output ends with
@@ -311,6 +315,9 @@ the live view, logs and locks, writes a run record marked native, never a pass r
 (D-11). It says so on its last line.
 
 ### 4.8 Machine scheduler
+
+> The hub (§4.10) runs its jobs through this scheduler and adds a durable queue of runs in front of it. Waits there
+> have no `limits.run` or `limits.queue`; a hub run has no push to block.
 
 > Added after v0.1.1. A minor update: nothing in §12 changes. Items marked **Proposed** are choices not yet
 > measured; section 4.8.10 says how they are decided.
@@ -904,6 +911,9 @@ ceiling and the heavy lane from the report; compare the following week.
 
 #### 4.8.12 Toward 0.5: heavy jobs off the push
 
+> Superseded in direction by the hub (§4.10): the runs that leave the push are a hub's runs, not detached processes.
+> The text below is the 0.4 intent, kept as the record of why `pending` and the requeue rule exist.
+
 Decided by the owner on 2026-12-06 and built in 0.5, not in 0.4: a user config key `heavy-stage: wait | defer`,
 opt-in per machine, default `wait` (the flow above). In `defer` the pre-push hook runs the light jobs and blocks the
 push only on them. It then starts a detached `idem run --heavy <sha>`, an ordinary process (not a daemon) that holds a
@@ -1093,6 +1103,190 @@ person or an agent runs the command), `--native` targets, overlapping a wait wit
 other than GitHub, and other `wait` and `match` kinds. The command and its exit codes are the interface a trigger
 would call.
 
+### 4.10 Hub
+
+> Added after 0.4. The owner decided on 2026-12-08 that one local hub per machine is the way forward and that the
+> synchronous hook stays as a per-repo mode and an escape. §12 does not change.
+
+**What it is.** The hub is one long-running process per machine. It takes the commits your pushes name, runs
+their gate one after another (in a queue it owns) and posts the `idem` commit status. `git push` hands the commit to
+the hub and returns at once. The verdict arrives later as the status that branch protection already requires. A
+gate in the push (§2) stays: it is the mode of every repo that has not been added to the hub, and an escape for the
+ones that have.
+
+The hub runs the same code a push runs (`app.App.Run`), so the verdict rules (§4.8.6), the records (§6), the trust
+model (§7.4) and `.idem.yml` do not change. Four things differ in a hub run: there is no run clock (`limits.run`
+bounds a push, and nobody waits on a hub run), the scheduler queues even when the user's config says `observe`, the
+queue wait has no limit, and a missing gate image is pulled by the hub.
+
+**One daemon per machine.** `idem hub run` is the daemon. `idem hub install` writes the file that starts it at login:
+a launchd agent (`~/Library/LaunchAgents/dev.idem.hub.plist`) on macOS, a systemd user unit on Linux. The file runs
+the installed idem (the Homebrew symlink), never a build from a temp or go-build directory, with `KeepAlive` and
+`RunAtLoad`. `install` only writes the file and prints the one command that loads it; the owner runs that command.
+idem never loads a service for you. The daemon takes an exclusive file lock first, so a second hub exits with
+"already running (pid N)". The kernel drops the lock when the process dies, so there is no stale pid.
+
+**State.** The state directory is `~/.local/state/idem/hub`, or `$IDEM_STATE_DIR` (an absolute path). It does not
+follow `XDG_STATE_HOME`: launchd does not set it, so a shell and the agent would disagree. A development hub always
+sets `IDEM_STATE_DIR`.
+
+```
+<state>/runs/<run-id>.json      one file per run: the queue
+<state>/events/<run-id>.jsonl   what happened to the run, append-only
+<state>/outbox/<post-id>.json   statuses not yet accepted by GitHub
+<state>/quarantine/             files the hub could not read, kept to look at
+<state>/hub.sock, hub.lock, hub.pid, hub.log
+```
+
+A file is written to a temp file, fsynced, then renamed into place, so a reader sees the old file or the new one. A run
+exists once its file is on disk, and the hook exits 0 only after that. On start the hub reads every run file and
+carries on. Job logs and artifacts stay where they are for a push: `<git-common-dir>/idem/logs/`. Finished runs are
+forgotten after `keep-days`. The files are plain JSON; read them with `cat`.
+
+**Settings.** `~/.config/idem/hub.yml` (or `$IDEM_CONFIG_DIR/hub.yml`), all optional. It is a separate file from
+`config.yml` because 0.4 reads `config.yml` strictly and, on a key it does not know, silently runs on the defaults. The
+hub refuses to start on an unknown key and names it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `concurrency` | 6 | runs the hub works on at once (1 to 64). The scheduler (§4.8) still decides when a job fits. |
+| `keep-running` | false | a newer push does not interrupt a run that already started |
+| `keep-days` | 14 | finished runs older than this are forgotten (1 to 3650) |
+| `notify` | false | a macOS notification at the end of a run |
+| `policy` | `fifo` | the only value; held runs go first, then oldest first |
+
+**The push, in hub mode.** A repo opts in with `idem hub add`, which sets the local git config `idem.hub=true` (not
+committed, so nothing changes for older idem, and `.idem.yml` needs no new key). The pre-push hook then:
+
+1. parses the refs; tags are not gated; a deleted branch is told to the hub, which drops that branch's queued
+   runs, and the push goes on;
+2. connects to the hub (2 s). If it does not answer, see "Fail closed";
+3. submits each pushed branch. The hub checks what is cheap and certain at once: the commit exists in that repo,
+   the config at that commit parses, idem meets `idem:`. A refusal cancels the whole push (exit 2). The "each pushed
+   branch must be HEAD" rule of §2 does not apply in hub mode: the gate reads only the tree;
+4. prints one block and exits 0, for example:
+
+```
+idem: queued 3f1c2ab (feature-x) · #2 in the queue · run r-20261208-141502-3f1c2ab
+idem: the push goes ahead; the result arrives as the `idem` status. Follow it: idem wait 3f1c2ab
+```
+
+So the push lands unverified; the merge cannot. GitHub requires the `idem` context, and a `pending` or missing
+latest status blocks the merge.
+
+**Held pushes.** A push to the default branch waits. The hook submits it as class `held` (front of the queue), prints
+progress and waits for the verdict, with no time limit: exit 0 on pass, 1 on failure, 3 when it was not tested. The
+default branch is any of `main`, `master`, `init.defaultBranch`, or the branch the remote's HEAD names. A commit
+that lands there can deploy before anything checks it, so it is never left to finish later. If the hook is killed
+(Ctrl-C, a tool timeout) the run goes on in the hub, the push is cancelled, and pushing again after the pass reuses
+the pass record and runs only the live jobs (§6.3).
+
+**Statuses.** The `idem` context goes through these states. Every description starts with `idem/1 tree=<hex> `, so
+each one names the tree (`internal/status/notice.go`). Readers look only at that prefix.
+
+| State | Description | Meaning |
+|---|---|---|
+| `pending` | `idem/1 tree=<hex> queued[ #<place>][ · ~<wait>]` | accepted, waiting |
+| `pending` | `idem/1 tree=<hex> running[ <done>/<total>][ · <job>[ <elapsed>]][ · ~<left> left]` | running |
+| `success` | `idem/1 tree=<hex> img=… v=… <time>` (§7.1) | pass |
+| `failure` | `idem/1 tree=<hex> failed: <jobs>` (§7.1) | a job failed by itself |
+| `error` | `idem/1 tree=<hex> not tested: <reason>` | no verdict, after the requeue |
+| `error` | `idem/1 tree=<hex> cancelled: superseded by <7 hex>` | a newer push of the branch replaced it |
+| `error` | `idem/1 tree=<hex> cancelled: by the owner` | `idem hub cancel` |
+
+The text is cut to GitHub's 140 characters. The hub posts `pending` only after GitHub has the commit and at most one
+per state change. A run whose tree already has a pass record posts no `pending`: its standing `success` stays until
+the live jobs end, and a failing live job then posts `failure`. Not built yet: the hub posts `queued`, `queued #<place>`
+and `running` only; it posts no job counts, job names or wait estimates, though the format allows them. `target_url`
+is not set.
+
+The status is posted through the outbox, because the pre-push hook runs before git sends the commit and GitHub
+does not have it yet. Each post is a file, retried with a growing wait (5 s, 15 s, 1 minute, then every 5 minutes)
+until GitHub accepts it. A `pending` expires after 24 hours; a final result never expires and waits for the push.
+The reference-transaction hook nudges the hub when the remote-tracking ref moves to the commit, so the post goes out
+at once. The hub makes `<common-dir>/idem/runs/<sha>/` when it accepts a run, which is how the unchanged hook script
+knows to call idem. A result never lands over a newer run's `pending` for the same commit. The status token is
+`GH_TOKEN`, else `gh auth token`, read for each post and never passed to a container. If the push never lands, the
+run still finishes and writes its records, and nothing is posted.
+
+**Order and supersede.** Held runs go first, then oldest submitted first. The hub works on up to `concurrency` runs at
+once, and the scheduler (§4.8) orders their heavy jobs across the machine as before; the hub adds no ordering of its own
+to the heavy lane yet. A newer push to a branch supersedes the older runs of that branch that have a different tree:
+
+- a waiting run is dropped and gets `error` `cancelled: superseded by <7 hex>`;
+- a running run is interrupted with the same status, unless `keep-running: true`;
+- never on the default branch: each commit there gets its verdict;
+- never when the new commit has the same tree: it attaches to the existing run and takes its result (§6.3).
+
+A deleted branch drops its waiting runs the same way. `idem hub cancel` ends a run and posts `cancelled: by the owner`.
+
+**Requeue.** A run that is not tested is put back in the queue once for each reason, keeping its place (its first submit
+time). If the same reason comes back, the run ends as `error` `not tested: <reason>`. A hub restart puts its working
+runs back as well; a run survives up to 3 restarts, then ends as `error`. "Not tested" writes no run record (§6.4),
+so it never blocks `attest`.
+
+**Fail closed.** If the repo is in hub mode and the hub does not answer, the push is cancelled (exit 2), never let
+through. The hook asks the service manager to start the hub once (`launchctl kickstart`, or `systemctl --user start`)
+and waits up to 5 s. If that fails it says so and names the way out: `idem hub start`, or `IDEM_SYNC=1 git push`. A
+hub that accepts the connection but does not answer in 2 s is "stuck" and gets the same message. This is a real
+lock, not only a hook promise: GitHub requires the `idem` context, so a push that skips every hook (`--no-verify`, a
+dead `core.hooksPath`) gets no status and cannot merge. A push that deletes a branch is let through when the hub is
+down, with a note.
+
+**`IDEM_SYNC=1`.** With `IDEM_SYNC=1` in the environment, the hooks of a repo that is in hub mode gate synchronously,
+as §2 describes, and nothing goes to the hub. The push is still checked, never passed through. `idem hub remove` does
+the same for good in one repo. The synchronous hook stays indefinitely.
+
+**Crash safety.**
+
+- *The hub dies mid-run.* The service manager restarts it. On start it removes the containers and volumes of the dead
+  process (labelled with its pid) and its leases, then puts the runs that were working back in the queue.
+- *The machine sleeps.* The hub and the Docker VM pause. Timeouts use the monotonic clock, which does not count sleep on
+  macOS. On wake the outbox retries. A `pending` overnight is correct.
+- *Docker is down or the disk is low.* A job whose Docker dies is not tested and requeues (once for that reason).
+  `idem hub status` and `idem doctor` show the hub's self-checks: the programs on its PATH, Docker and its context,
+  the GitHub token, free disk. The hub does not yet pause on its own when a check fails.
+- *The hub is stuck.* A watchdog checks that the dispatch loop made progress in the last 60 s. If not, the hub writes a
+  goroutine dump to its log and exits, and the service manager restarts it.
+- *`brew upgrade` with runs in flight.* The hub watches its executable. When the file it runs is replaced, it
+  stops starting runs, lets working runs finish, keeps the queue on disk and exits 0; the service manager starts the
+  new binary, which loads the queue. A client that is newer than the hub prints one line saying so.
+- *GitHub is down or the token is missing.* Posts wait in the outbox. A verdict never depends on GitHub.
+
+**Security.** The hub has no inbound network path. It listens on a unix socket in the state directory (mode 0700, the
+socket 0600), and checks that the peer's uid is its own. Anyone who can reach the socket can already run `idem` or `gh`
+as the owner, so this adds no power. The hub trusts only the repo path and commit from a client: it checks the commit
+exists, computes the tree itself and reads `.idem.yml` from that commit. It runs only repos registered with
+`idem hub add`, so a stray `idem submit` in a cloned stranger's repo does nothing. It never fetches PR code and runs
+only what a local push or `idem submit` gave it. Containers are unchanged (§4.4): no host variables, no token, no
+Docker socket. State files are 0600.
+
+**Commands.**
+
+| Command | What it does |
+|---|---|
+| `idem hub install [--binary path]` | Writes the service file and prints the command that loads it. Does not run it. |
+| `idem hub start` · `stop` · `restart [--now]` | Start the hub and wait until it answers · SIGTERM, wait up to 15 s for working runs, and the service manager starts it again · the same, or with `--now` kill it at once (working runs requeue). |
+| `idem hub status` · `logs` | Whether it runs, its version, its counts and self-checks · the end of its log. |
+| `idem hub uninstall [--remove-file]` | Prints the command that unloads the hub; with the flag, also deletes the service file. |
+| `idem hub add [--repo dir]` · `remove` | Put a repo in hub mode (`git config idem.hub true`) · take it out. |
+| `idem hub cancel <run-id\|commit>` | Cancel the newest live run of a commit. |
+| `idem wait [commit\|run-id] [--timeout d]` | Follow a run and exit with its verdict. |
+| `idem queue [--json]` | Running runs, then waiting runs in order, and how many posts wait for GitHub. |
+| `idem submit [commit] [--branch name]` | Queue a commit's gate without pushing, for one pushed before the hub knew the repo or after its state was deleted. |
+
+`idem wait` exits 0 when the run passed, 1 when a job failed, 3 when it was not tested or ended in error, 4 when it was
+cancelled or superseded, and 124 when its own `--timeout` ended first (the run goes on; run the command again). A
+finished run returns at once. With no `--timeout` it waits as long as it takes; an agent whose tool call is capped at
+10 minutes passes `--timeout 9m`. A held push exits 0, 1 or 3 by the same rules.
+
+**Not built yet.** The pieces below are planned and do not exist: a run page and `target_url` on the status; wait
+estimates (ETA); lane and "waiting for" text in `idem queue` or in the status; `idem watch`; a hub-owned order for the
+heavy lane (priority and fair share; the scheduler's lease store still decides that); native runs and `idem lock` as
+hub clients (they still use the lease store, and the hub is one more participant in it); a PR comment; remote workers.
+
+See §2 for the push flow, §4.8 for admission, §7.3 for how verify reads `pending` and `error`.
+
 ## 5. UX
 
 ```
@@ -1126,6 +1320,7 @@ Commands (v0):
 | `idem lock <name> -- <cmd>` | Runs a host command under an `exclusive` lock; lets a repo's own scripts (T2 until the follow-up) share idem's e2e lock. |
 | `idem load [--json] [--watch]` · `idem report [--since 7d] [--json]` | Machine load and the queue now (§4.8.9) · what the metrics log says over a period. |
 | `idem hook <name>` | Entry points for the git hooks. |
+| `idem hub …` · `idem wait` · `idem queue` · `idem submit` | The hub and its clients (§4.10). `idem wait` exits 0 pass, 1 failure, 3 not tested or error, 4 cancelled or superseded, 124 its `--timeout` ended first. |
 | `idem verify` | The GitHub Actions side (§7.3). |
 
 Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error or not tested (§7.1: Docker could not start a
@@ -1343,7 +1538,7 @@ command that fixes it. The decision logic is a pure function ported with its tes
 is ignored, so it cannot hide a pass. Only when no trusted login has posted is the newest status of anyone read, to
 say why it is refused. Logins are compared without regard to case, as GitHub does.
 
-**Pending and error.** The newest trusted `idem` status decides, as above, and these states change what verify does with it:
+**Pending and error.** The hub (§4.10) is what posts these two states. The newest trusted `idem` status decides, as above, and these states change what verify does with it:
 
 | Newest status | Poster | Verify |
 |---|---|---|
