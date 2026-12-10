@@ -171,6 +171,31 @@ func (s Status) CreatorLogin() string {
 	return s.Creator.Login
 }
 
+// PostedBy reports whether the status was posted by one of logins. GitHub logins are case-insensitive.
+func (s Status) PostedBy(logins []string) bool {
+	login := s.CreatorLogin()
+	if login == "" {
+		return false
+	}
+	for _, l := range logins {
+		if strings.EqualFold(l, login) {
+			return true
+		}
+	}
+	return false
+}
+
+// Login is the login the token belongs to.
+func (c *Client) Login(ctx context.Context) (string, error) {
+	var out struct {
+		Login string `json:"login"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/user", nil, &out); err != nil {
+		return "", err
+	}
+	return out.Login, nil
+}
+
 func repoPath(owner, repo string) string {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo)
 }
@@ -210,13 +235,17 @@ func (c *Client) PostStatusURL(ctx context.Context, owner, repo, sha, state, des
 	return created.ID, nil
 }
 
-// Statuses lists every status on a commit, newest first, following pages (up to 1,000).
+// StatusListLimit is how many statuses Statuses returns at most. A list this long may be cut: older statuses of any
+// context can be missing.
+const StatusListLimit = 1000
+
+// Statuses lists the statuses on a commit, all contexts, newest first, following pages (up to StatusListLimit).
 func (c *Client) Statuses(ctx context.Context, owner, repo, sha string) ([]Status, error) {
 	if err := checkSha(sha); err != nil {
 		return nil, err
 	}
 	var all []Status
-	for page := 1; page <= 10; page++ {
+	for page := 1; page <= StatusListLimit/100; page++ {
 		var batch []Status
 		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/commits/%s/statuses?per_page=100&page=%d", repoPath(owner, repo), sha, page), nil, &batch); err != nil {
 			return nil, err
@@ -321,6 +350,15 @@ type Run struct {
 	Event      string `json:"event"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
+}
+
+// Active reports a run that has not concluded: queued, waiting for approval or a runner, or in progress.
+func (r Run) Active() bool {
+	switch r.Status {
+	case "queued", "in_progress", "waiting", "requested", "pending":
+		return true
+	}
+	return false
 }
 
 // RunsForCommit lists workflow runs whose head is sha, following pages (the endpoint returns at most 1,000).

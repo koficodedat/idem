@@ -58,9 +58,19 @@ func Newest(statuses []github.Status) *github.Status {
 
 // NewestIn returns the newest status under statusContext, or nil.
 func NewestIn(statuses []github.Status, statusContext string) *github.Status {
+	return newest(statuses, statusContext, func(github.Status) bool { return true })
+}
+
+// NewestBy returns the newest status under statusContext that one of logins posted (case-insensitive), or nil.
+// No logins means no status.
+func NewestBy(statuses []github.Status, statusContext string, logins []string) *github.Status {
+	return newest(statuses, statusContext, func(s github.Status) bool { return s.PostedBy(logins) })
+}
+
+func newest(statuses []github.Status, statusContext string, keep func(github.Status) bool) *github.Status {
 	var ours []github.Status
 	for _, s := range statuses {
-		if s.Context == statusContext {
+		if s.Context == statusContext && keep(s) {
 			ours = append(ours, s)
 		}
 	}
@@ -86,15 +96,20 @@ const (
 func unresolved(v Verdict) bool { return v.Kind == kindNone || v.Kind == kindPending }
 
 // judge reads the newest status against a tree: "pass", "fail", "pending" (a trusted login's pending for this
-// tree) or "none" (nothing usable yet). Only a trusted login's pending counts; any other pending is ignored.
+// tree) or "none" (nothing usable yet). The newest status from a trusted login decides, so a newer one from any
+// other account cannot hide a pass. When no trusted login has posted, the newest status of anyone is read, to say
+// why it is refused. Only a trusted login's pending counts; any other pending is ignored.
 func judge(statuses []github.Status, tree string, r Rules) Verdict {
-	s := Newest(statuses)
+	s := NewestBy(statuses, status.Context, r.Trusted)
+	if s == nil {
+		s = Newest(statuses)
+	}
 	if s == nil {
 		return Verdict{kindNone, "no idem status yet"}
 	}
 	desc := s.Description
 	login := s.CreatorLogin()
-	trusted := slices.Contains(r.Trusted, login)
+	trusted := s.PostedBy(r.Trusted)
 	switch s.State {
 	case status.StatePending:
 		if n, ok := status.ParseNotice(desc); ok && n.Tree == tree && trusted {

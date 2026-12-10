@@ -141,6 +141,29 @@ func TestPendingOrderAgainstOtherStatuses(t *testing.T) {
 	expect(t, decide([]github.Status{foreign}), Wait, "waiting")
 }
 
+// GitHub logins are case-insensitive: IDEM_TRUSTED may be typed in another case than the API returns.
+func TestTrustedLoginIgnoresCase(t *testing.T) {
+	expect(t, decide([]github.Status{st(1, "success", ok(tree), "KofiCodeDat", t0)}), Pass, "attested")
+	expect(t, decide([]github.Status{st(1, "pending", status.FormatQueued(tree, 1, ""), "KOFICODEDAT", t0)}), Fail, "has not finished")
+	expect(t, decide([]github.Status{st(1, "error", status.FormatCancelled(tree), "KOFICODEDAT", t0)}), Fail, "idem did not test this commit")
+}
+
+// Only the newest status from a trusted login counts: an account that is not trusted cannot hide a pass, or fake
+// a result, by posting a newer one.
+func TestNewestTrustedStatusDecides(t *testing.T) {
+	good := st(1, "success", ok(tree), "koficodedat", t0)
+	failFrom := func(login string, id int64) github.Status {
+		return st(id, "failure", status.Format(status.Attestation{Tree: tree, Failed: []string{"audit"}}), login, t0.Add(time.Duration(id)*time.Minute))
+	}
+	expect(t, decide([]github.Status{good, failFrom("mallory", 2)}), Pass, "attested")
+	expect(t, decide([]github.Status{good, st(3, "success", ok(other), "mallory", t0.Add(3*time.Minute))}), Pass, "attested")
+	expect(t, decide([]github.Status{good, st(4, "pending", status.FormatQueued(tree, 1, ""), "mallory", t0.Add(4*time.Minute))}), Pass, "attested")
+	// A newer status from a trusted login still supersedes.
+	expect(t, decide([]github.Status{good, failFrom("koficodedat", 5), failFrom("mallory", 6)}), Fail, "failed: audit")
+	// With no trusted status at all, the newest one is judged as before.
+	expect(t, decide([]github.Status{failFrom("mallory", 7)}), Fail, "the local run failed")
+}
+
 func TestMainRoute(t *testing.T) {
 	onMain := func(statuses []github.Status) func(*Input) {
 		return func(in *Input) {
