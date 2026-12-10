@@ -1289,7 +1289,8 @@ run (it may deploy); name it with the exact `gh run rerun` command instead (toda
 First wait for that workflow's queued and running runs on the sha to finish, polling every 5 seconds for up to 2
 minutes. A run that was still running when the pass was posted has no conclusion yet, and the check for failed runs
 would skip it; it fails seconds later because verify read the `pending` or nothing. After 2 minutes, a run that is
-still going is left alone and a line says so.
+still going is left alone and a line says so. The git hook that posts a pass does not wait (git is held up until it
+returns); only `idem attest` and `idem run` do.
 
 ### 7.3 Verify (GitHub Actions)
 
@@ -1361,7 +1362,7 @@ stays red, and a later pass reruns it. Only a `pending` from a trusted login fai
 `pending` is ignored. A trusted pending is the newest trusted status, so it fails the check even when an older pass
 stands under it; the poster therefore never posts a `pending` or an `error` over a newest trusted `success` that
 names the same tree, and posts a status only when its state or description changed, keeping 100 of GitHub's 1,000
-statuses per commit and context for the final one (`internal/poster`). On `main`, a trusted `pending` on the commit itself does not
+statuses per commit and context for the final one, counted whoever posted them (`internal/poster`). On `main`, a trusted `pending` on the commit itself does not
 hide the merged PR head's pass (the route above is tried first). GitHub may not have linked the merged PR on the
 first poll, so while that PR is unknown verify keeps polling, and it fails with the pending's message only when the
 wait ends with no PR found.

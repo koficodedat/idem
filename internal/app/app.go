@@ -499,8 +499,14 @@ func (a *App) github(ctx context.Context) (*github.Client, error) {
 }
 
 // Attest posts success for sha to remote's GitHub repo if the records allow it (design §6.4). The check and the
-// post happen under the sha's posting lock, so a failure posted meanwhile can't be overtaken by this success.
+// post happen under the sha's posting lock, so a failure posted meanwhile can't be overtaken by this success. After
+// the post it waits for the verify run to finish, so it can rerun it.
 func (a *App) Attest(ctx context.Context, sha, remote string) (posted bool, why string, err error) {
+	return a.attest(ctx, sha, remote, true)
+}
+
+// attest is Attest; waiting says whether the repair afterwards waits for the verify run (the git hook does not).
+func (a *App) attest(ctx context.Context, sha, remote string, waiting bool) (posted bool, why string, err error) {
 	owner, name, ok := a.Repo.RemoteRepo(remote)
 	if !ok {
 		return false, "", fmt.Errorf("remote %s is not a github.com repository", remote)
@@ -550,7 +556,7 @@ func (a *App) Attest(ctx context.Context, sha, remote string) (posted bool, why 
 	if err != nil || !posted {
 		return false, why, err
 	}
-	a.repairCI(ctx, owner, name, sha)
+	a.repairCI(ctx, owner, name, sha, waiting)
 	return true, why, nil
 }
 
@@ -589,17 +595,18 @@ const (
 )
 
 // repairCI reruns failed pull_request runs of the workflow holding the verify step, and names failed push
-// runs (rerunning those may deploy). It first waits, up to two minutes, for queued and running runs of that workflow
-// to finish: a run still in progress has no conclusion yet, and would be missed.
-func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
+// runs (rerunning those may deploy). With waiting, it first waits up to two minutes for queued and running runs of
+// that workflow to finish: a run still in progress has no conclusion yet, and would be missed. The git hook does not
+// wait: git is held up until it returns, and only the hub posts a pending that fails a run before the pass.
+func (a *App) repairCI(ctx context.Context, owner, name, sha string, waiting bool) {
 	gh, err := a.github(ctx)
 	if err != nil {
 		return
 	}
-	a.repairRuns(ctx, gh, owner, name, sha, a.VerifyWorkflow(sha))
+	a.repairRuns(ctx, gh, owner, name, sha, a.VerifyWorkflow(sha), waiting)
 }
 
-func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sha, workflow string) {
+func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sha, workflow string, waiting bool) {
 	wait, poll, now, sleep := a.repairWait, a.repairPoll, a.Now, a.sleep
 	if wait <= 0 {
 		wait = defaultRepairWait
@@ -618,22 +625,34 @@ func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sh
 			}
 		}
 	}
+	// The polls stop at the deadline, a slow request included. The reruns below use the caller's ctx.
+	pollCtx := ctx
+	if waiting {
+		var cancel context.CancelFunc
+		pollCtx, cancel = context.WithTimeout(ctx, wait)
+		defer cancel()
+	}
 	deadline := now().Add(wait)
 	var runs []github.Run
-	for {
-		var err error
-		if runs, err = gh.RunsForCommit(ctx, owner, name, sha); err != nil {
+	for seen := false; ; {
+		got, err := gh.RunsForCommit(pollCtx, owner, name, sha)
+		if err != nil {
 			fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
-			return
+			if !seen {
+				return
+			}
+			break // act on the last list: a failed run in it still needs its rerun
 		}
-		if !activeRun(runs, workflow) || ctx.Err() != nil {
+		runs, seen = got, true
+		if !waiting || !activeRun(runs, workflow) || ctx.Err() != nil {
 			break
 		}
-		if left := deadline.Sub(now()); left <= 0 {
+		left := deadline.Sub(now())
+		if left <= 0 {
 			fmt.Fprintf(a.Out, "%s is still running after %s: not rerunning it; rerun it yourself if it fails\n", workflow, wait)
 			break
 		}
-		sleep(ctx, poll)
+		sleep(pollCtx, min(poll, left))
 	}
 	rerun, push := github.SelectRerun(runs, workflow)
 	for _, r := range rerun {

@@ -235,13 +235,17 @@ func (c *Client) PostStatusURL(ctx context.Context, owner, repo, sha, state, des
 	return created.ID, nil
 }
 
-// Statuses lists every status on a commit, newest first, following pages (up to 1,000).
+// StatusListLimit is how many statuses Statuses returns at most. A list this long may be cut: older statuses of any
+// context can be missing.
+const StatusListLimit = 1000
+
+// Statuses lists the statuses on a commit, all contexts, newest first, following pages (up to StatusListLimit).
 func (c *Client) Statuses(ctx context.Context, owner, repo, sha string) ([]Status, error) {
 	if err := checkSha(sha); err != nil {
 		return nil, err
 	}
 	var all []Status
-	for page := 1; page <= 10; page++ {
+	for page := 1; page <= StatusListLimit/100; page++ {
 		var batch []Status
 		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/commits/%s/statuses?per_page=100&page=%d", repoPath(owner, repo), sha, page), nil, &batch); err != nil {
 			return nil, err

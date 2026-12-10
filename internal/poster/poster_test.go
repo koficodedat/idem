@@ -211,13 +211,41 @@ func TestKeepsRoomForTheFinalStatus(t *testing.T) {
 	wantPosted(t, post(t, c, "error", status.FormatNotTested(other, "disk full")), f, 3)
 }
 
-func TestOtherAccountsDoNotUseUpTheLimit(t *testing.T) {
+// GitHub's cap is per commit and context, whoever posted: another account's statuses use up the room too.
+func TestEveryAccountsStatusesCountTowardTheLimit(t *testing.T) {
 	var all []github.Status
 	for i := 1; i <= 900; i++ {
-		all = append(all, st(i, "pending", status.FormatRunning(tree, i, 900, "", "", ""), "mallory"))
+		all = append(all, st(i, "pending", status.FormatRunning(tree, i, 900, "", "", ""), []string{"alpha", "beta"}[i%2]))
+	}
+	c, f := newClient(t, newestFirst(all...)...)
+	wantSkipped(t, post(t, c, "pending", status.FormatQueued(other, 1, "")), f, "limit")
+	wantPosted(t, post(t, c, "success", pass(other)), f, 1)
+}
+
+// Statuses of other contexts do not count.
+func TestOtherContextsDoNotUseUpTheLimit(t *testing.T) {
+	var all []github.Status
+	for i := 1; i <= 950; i++ {
+		s := st(i, "pending", "building", "alpha")
+		s.Context = "ci"
+		all = append(all, s)
 	}
 	c, f := newClient(t, newestFirst(all...)...)
 	wantPosted(t, post(t, c, "pending", status.FormatQueued(other, 1, "")), f, 1)
+}
+
+// The listing stops at 1,000 statuses of all contexts, newest first. A full listing may hide older idem statuses, so
+// the room left is unknown and only a final status goes out.
+func TestAFullListingMeansTheRoomIsUnknown(t *testing.T) {
+	var all []github.Status
+	for i := 1; i <= github.StatusListLimit; i++ {
+		s := st(i, "pending", "building", "alpha")
+		s.Context = "ci"
+		all = append(all, s)
+	}
+	c, f := newClient(t, newestFirst(all...)...)
+	wantSkipped(t, post(t, c, "pending", status.FormatQueued(other, 1, "")), f, "limit")
+	wantPosted(t, post(t, c, "failure", fail(other)), f, 1)
 }
 
 // Reuse: the tree already passed, so a pending or an error must not replace the success. A failure may.

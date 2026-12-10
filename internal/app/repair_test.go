@@ -27,6 +27,8 @@ type fakeRuns struct {
 	reruns []string
 	clock  time.Time
 	slept  time.Duration
+	// From the Nth list request on (1-based; 0 never), the server answers 403, or hangs until the client gives up.
+	failListsFrom, hangListsFrom int
 }
 
 func newFakeRuns(t *testing.T, script ...[]github.Run) (*App, *fakeRuns, *bytes.Buffer) {
@@ -42,6 +44,16 @@ func newFakeRuns(t *testing.T, script ...[]github.Run) (*App, *fakeRuns, *bytes.
 		case r.URL.Path == "/repos/o/r/actions/runs":
 			i := min(f.lists, len(f.script)-1)
 			f.lists++
+			if f.failListsFrom > 0 && f.lists >= f.failListsFrom {
+				w.WriteHeader(403)
+				return
+			}
+			if f.hangListsFrom > 0 && f.lists >= f.hangListsFrom {
+				f.mu.Unlock()
+				<-r.Context().Done()
+				f.mu.Lock()
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{"total_count": len(f.script[i]), "workflow_runs": f.script[i]})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -67,7 +79,7 @@ func newFakeRuns(t *testing.T, script ...[]github.Run) (*App, *fakeRuns, *bytes.
 }
 
 func repair(a *App) {
-	a.repairRuns(context.Background(), a.GitHub, "o", "r", repairSha, repairWorkflow)
+	a.repairRuns(context.Background(), a.GitHub, "o", "r", repairSha, repairWorkflow, true)
 }
 
 func run(id int64, event, status, conclusion string) github.Run {
@@ -137,7 +149,7 @@ func TestRepairIgnoresOtherWorkflowsWhenWaiting(t *testing.T) {
 func TestRepairGivesUpWaiting(t *testing.T) {
 	a, f, out := newFakeRuns(t, []github.Run{run(1, "pull_request", "in_progress", "")})
 	repair(a)
-	if f.slept < 2*time.Minute || f.slept > 2*time.Minute+5*time.Second {
+	if f.slept != 2*time.Minute {
 		t.Errorf("waited %v", f.slept)
 	}
 	if len(f.reruns) != 0 {
@@ -163,8 +175,45 @@ func TestRepairStopsWaitingWhenCancelled(t *testing.T) {
 	a, f, _ := newFakeRuns(t, []github.Run{run(1, "pull_request", "in_progress", "")})
 	ctx, cancel := context.WithCancel(context.Background())
 	a.sleep = func(context.Context, time.Duration) { cancel() }
-	a.repairRuns(ctx, a.GitHub, "o", "r", repairSha, repairWorkflow)
+	a.repairRuns(ctx, a.GitHub, "o", "r", repairSha, repairWorkflow, true)
 	if f.lists > 2 {
 		t.Errorf("kept polling after the cancel: %d lists", f.lists)
+	}
+}
+
+// The git hook that posts a pass must not hold git up: it looks once and never waits.
+func TestRepairWithoutWaitingLooksOnce(t *testing.T) {
+	a, f, _ := newFakeRuns(t,
+		[]github.Run{run(1, "pull_request", "completed", "failure"), run(2, "pull_request", "in_progress", "")},
+		[]github.Run{run(1, "pull_request", "completed", "failure"), run(2, "pull_request", "completed", "failure")})
+	a.repairRuns(context.Background(), a.GitHub, "o", "r", repairSha, repairWorkflow, false)
+	if f.lists != 1 || f.slept != 0 || len(f.reruns) != 1 {
+		t.Errorf("lists %d, slept %v, reruns %v", f.lists, f.slept, f.reruns)
+	}
+}
+
+// A poll that fails after an earlier one saw a failed run must not lose that run: the hook that posted the pass
+// does not come back for it.
+func TestRepairKeepsWhatItSawWhenALaterPollFails(t *testing.T) {
+	a, f, out := newFakeRuns(t, []github.Run{run(1, "pull_request", "completed", "failure"), run(2, "pull_request", "in_progress", "")})
+	f.failListsFrom = 2
+	repair(a)
+	if len(f.reruns) != 1 || !strings.HasSuffix(f.reruns[0], "/runs/1/rerun-failed-jobs") {
+		t.Errorf("reruns %v, output %q", f.reruns, out.String())
+	}
+}
+
+// A poll that hangs is cut off at the deadline, not allowed to run past it.
+func TestRepairCutsOffAPollThatRunsPastTheDeadline(t *testing.T) {
+	a, f, _ := newFakeRuns(t, []github.Run{run(1, "pull_request", "completed", "failure"), run(2, "pull_request", "in_progress", "")})
+	f.hangListsFrom = 2
+	a.repairWait = 100 * time.Millisecond
+	start := time.Now()
+	repair(a)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("took %v", took)
+	}
+	if len(f.reruns) != 1 {
+		t.Errorf("reruns %v", f.reruns)
 	}
 }

@@ -6,8 +6,10 @@
 //     fail the CI check of a commit that passed, and an error would leave it red with no rerun. A failure may
 //     replace it.
 //   - A status identical (state and description) to the newest one a trusted login posted is not posted again.
-//   - GitHub keeps at most 1,000 statuses per commit and context, and refuses more. A pending is refused once we have
-//     posted MaxNonFinal, so there is always room for the final status (success, failure, or error for no verdict).
+//   - GitHub keeps at most 1,000 statuses per commit and context, and refuses more. A pending is refused once the
+//     commit has MaxNonFinal statuses in the context (whoever posted them), or when the listing is so long that it
+//     may have cut some off. So there is always room for the final status (success, failure, or error for no
+//     verdict).
 //
 // The caller posts one status at a time for a commit (the hub's run serializes them); the checks and the post are not
 // atomic against another poster.
@@ -23,8 +25,7 @@ import (
 	"github.com/koficodedat/idem/internal/verify"
 )
 
-// MaxNonFinal is how many statuses we may have posted for a commit before only final ones go out. GitHub's limit is
-// 1,000.
+// MaxNonFinal is how many `idem` statuses a commit may have before only final ones go out. GitHub's limit is 1,000.
 const MaxNonFinal = 900
 
 // API is the GitHub surface the poster needs; *github.Client has it.
@@ -36,7 +37,7 @@ type API interface {
 // Poster posts statuses as Login.
 type Poster struct {
 	API   API
-	Login string // the login the token posts as; its statuses are the ones counted
+	Login string // the login the token posts as; always trusted here
 	// Trusted are the logins verify trusts, besides Login (which is always trusted here).
 	Trusted []string
 }
@@ -96,8 +97,9 @@ func (pr Poster) PostIfChanged(ctx context.Context, p Post) (Result, error) {
 		return Result{Why: WhyUnchanged}, nil
 	}
 	if p.State == status.StatePending {
-		if n := countBy(all, pr.Login); n >= MaxNonFinal {
-			return Result{Why: fmt.Sprintf("%s: %d posted, the rest is kept for the final status", WhyLimit, n)}, nil
+		// The cap is per commit and context, whoever posted. A full listing may have cut older statuses off.
+		if n := countContext(all); n >= MaxNonFinal || len(all) >= github.StatusListLimit {
+			return Result{Why: fmt.Sprintf("%s: %d seen, the rest is kept for the final status", WhyLimit, n)}, nil
 		}
 	}
 	id, err := pr.API.PostStatusURL(ctx, p.Owner, p.Repo, p.Sha, p.State, p.Description, status.Context, p.TargetURL)
@@ -107,11 +109,11 @@ func (pr Poster) PostIfChanged(ctx context.Context, p Post) (Result, error) {
 	return Result{Posted: true, ID: id}, nil
 }
 
-// countBy counts the `idem` statuses login posted.
-func countBy(statuses []github.Status, login string) int {
+// countContext counts the `idem` statuses, whoever posted them.
+func countContext(statuses []github.Status) int {
 	n := 0
 	for _, s := range statuses {
-		if s.Context == status.Context && s.PostedBy([]string{login}) {
+		if s.Context == status.Context {
 			n++
 		}
 	}
