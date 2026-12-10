@@ -65,6 +65,9 @@ func newestRun(ctx context.Context, c *client.Client) (api.Run, error) {
 func watchFor(ctx context.Context, cmd *cobra.Command, c *client.Client, run api.Run) error {
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "idem: watching run %s (%s)\n", run.ID, runview.Short(run.Sha))
+	if link, err := pageLink("/r/" + run.ID); err == nil { // a page that is off or a token not yet written says nothing here
+		fmt.Fprintf(out, "idem: run page: %s\n", link)
+	}
 	w := &runview.Watch{Client: c, Reconnect: reconnectHub, Emit: func(l string) { fmt.Fprintln(out, l) }}
 	done, err := w.Run(ctx, run.ID)
 	switch {

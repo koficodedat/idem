@@ -5,11 +5,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/paths"
 )
 
 // freePort is a port nothing listens on now.
@@ -113,6 +117,86 @@ func TestAPortInUseLeavesTheHubRunningWithoutALink(t *testing.T) {
 		if p.TargetURL != "" {
 			t.Errorf("%s post links to %q although the page did not start", p.Kind, p.TargetURL)
 		}
+	}
+}
+
+// With page-token the hub writes a token file only the owner can read, the page asks for it, and the links on the
+// statuses carry none.
+func TestAPageTokenIsWrittenAndRequired(t *testing.T) {
+	port := freePort(t)
+	h := newHub(t)
+	h.o.Config.Page, h.o.Config.PagePort, h.o.Config.PageToken = true, port, true
+	h.start()
+	b, err := os.ReadFile(paths.PageToken(h.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := string(b)
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(token) {
+		t.Fatalf("token file holds %q, want 64 hex characters (32 random bytes)", token)
+	}
+	if fi, _ := os.Stat(paths.PageToken(h.dir)); fi.Mode().Perm() != 0o600 {
+		t.Errorf("token file mode %v, want 0600", fi.Mode().Perm())
+	}
+	if code, _ := fetch(t, port, "/"); code != http.StatusUnauthorized {
+		t.Errorf("without the token: %d, want 401", code)
+	}
+	jar, _ := cookiejar.New(nil)
+	hc := &http.Client{Jar: jar}
+	resp, err := hc.Get(fmt.Sprintf("http://127.0.0.1:%d/?t=%s", port, token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("with the token: %d (the redirect and the cookie should lead to the page)", resp.StatusCode)
+	}
+	run := h.submit(shaA, "feature-x")
+	eventually(t, "the run to end", func() bool { return h.runState(run.ID).State == api.StateDone })
+	want := fmt.Sprintf("http://127.0.0.1:%d/r/%s", port, run.ID)
+	for _, p := range h.posts(run.ID) {
+		if p.TargetURL != want {
+			t.Errorf("%s post links to %q, want %q with no token", p.Kind, p.TargetURL, want)
+		}
+	}
+	if strings.Contains(h.log.String(), token) {
+		t.Error("the token is in the hub's log")
+	}
+}
+
+// A token that cannot be written leaves the hub running without the page: never a page that asked for no token.
+func TestATokenThatCannotBeWrittenTurnsThePageOff(t *testing.T) {
+	port := freePort(t)
+	h := newHub(t)
+	if err := os.Mkdir(paths.PageToken(h.dir), 0o700); err != nil { // a directory where the file goes
+		t.Fatal(err)
+	}
+	h.o.Config.Page, h.o.Config.PagePort, h.o.Config.PageToken = true, port, true
+	h.start()
+	run := h.submit(shaA, "feature-x")
+	eventually(t, "the run to end", func() bool { return h.runState(run.ID).State == api.StateDone })
+	if c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); err == nil {
+		c.Close()
+		t.Error("the page is up without its token")
+	}
+	if !strings.Contains(h.log.String(), "run page") {
+		t.Errorf("no line about the page in the log:\n%s", h.log)
+	}
+	for _, p := range h.posts(run.ID) {
+		if p.TargetURL != "" {
+			t.Errorf("%s post links to %q", p.Kind, p.TargetURL)
+		}
+	}
+}
+
+func TestStartingTheHubNamesThePageAddressInTheLog(t *testing.T) {
+	port := freePort(t)
+	h := newHub(t)
+	h.o.Config.Page, h.o.Config.PagePort = true, port
+	h.start()
+	want := fmt.Sprintf("run page on http://127.0.0.1:%d/", port)
+	if !strings.Contains(h.log.String(), want) {
+		t.Errorf("the log lacks %q:\n%s", want, h.log)
 	}
 }
 

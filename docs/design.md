@@ -1156,6 +1156,7 @@ hub refuses to start on an unknown key and names it.
 | `policy` | `fifo` | the only value; held runs go first, then oldest first |
 | `page` | true | the read-only run page on 127.0.0.1 (below). `false` turns it off, and then no status links to it |
 | `page-port` | 7717 | the page's port (1024 to 65535). A port that is taken turns the page off for that run of the hub, with one line in the log |
+| `page-token` | false | the page asks for a random token (below). Use it, or `page: false`, on a machine with other users |
 | `pr-comment` | false | after a run's final failure, one comment on each open pull request of the commit, naming the failed jobs (below) |
 
 **The run page.** The hub serves a page on `http://127.0.0.1:<page-port>/`: `/` is the queue (running runs, waiting runs
@@ -1172,6 +1173,21 @@ shows). Nothing on it changes anything: it answers `GET` only (others get 405), 
 sends no CORS header, so no other page can read it. It answers only when the `Host` header is exactly
 `127.0.0.1:<port>` or `localhost:<port>`; any other name (a page that rebinds its own domain to 127.0.0.1) gets 403.
 Every answer has `Content-Security-Policy: default-src 'none'` (plus inline style only) and `Cache-Control: no-store`.
+
+**Who on this machine can read it.** The page has no login by default, and the `Host` check does not tell users apart:
+**anyone who can open a connection to 127.0.0.1 on this machine can read it**, the queue, the repo and branch names and
+the log tails included (the unix socket, by contrast, only lets the owner's uid in). On a single-user Mac that is the
+owner. On a machine with other users, turn the page off with `page: false`, or set `page-token: true`. Then the hub
+writes a new random 32-byte token (64 hex characters) to `<state>/page-token`, mode 0600, each time it starts, and the
+page answers 401 to anything that lacks it. The first load carries it as `?t=<token>`; the page sets an `HttpOnly`,
+`SameSite=Strict` cookie and sends the browser on to the same address without the token. The `target_url` on a status
+never carries the token (it would be public on GitHub); `idem queue --url` and the first lines of `idem watch` print a
+link that does, and anyone who can read the state directory can read the file anyway. A token that cannot be written
+leaves the hub running without the page. The hub logs one line at start naming the page's address, and nothing when the
+page is off.
+
+The page reads only `<job>.log` files in a run's log directory. It never opens anything else there (artifacts, anything
+under a `secrets` directory) and never reads the files the job's container saw at `idem/secrets`.
 A run is found by its id, which must have the form the hub makes. A log is read only from the run's own log directory
 (`<git-common-dir>/idem/logs/<sha>/<id>`, recorded on the run), by a job name that is a plain job name, and never through
 a link; terminal codes are removed and a line over 1,000 characters is cut. Jobs get no secrets, so a log holds what the
@@ -1304,7 +1320,7 @@ Docker socket. State files are 0600.
 | `idem hub add [--repo dir]` · `remove` | Put a repo in hub mode (`git config idem.hub true`) · take it out. |
 | `idem hub cancel <run-id\|commit>` | Cancel the newest live run of a commit. |
 | `idem wait [commit\|run-id] [--timeout d]` | Follow a run and exit with its verdict. |
-| `idem queue [--json]` | Running runs, then waiting runs in order, and how many posts wait for GitHub. |
+| `idem queue [--json] [--url]` | Running runs, then waiting runs in order, and how many posts wait for GitHub. `--url` prints the run page's address, with its token when hub.yml has `page-token`. |
 | `idem watch [commit\|run-id]` | Stream one run's progress and the live log of its running jobs (`lint \| ...`). With no argument, the newest run of this repo. Exits like `idem wait`; Ctrl-C ends the watch and leaves the run going. Reads the logs from this machine's disk. |
 | `idem submit [commit] [--branch name]` | Queue a commit's gate without pushing, for one pushed before the hub knew the repo or after its state was deleted. |
 

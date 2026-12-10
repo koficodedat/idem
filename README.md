@@ -111,7 +111,8 @@ idem doctor          # checks the service file, that the hub answers, and its PA
 ```sh
 idem wait [commit|run-id] [--timeout 9m]   # follow a run; exit 0 passed, 1 failed, 3 not tested or error,
                                            # 4 cancelled or superseded, 124 --timeout ended first (run it again)
-idem queue [--json]                        # what runs and waits, in order, and posts waiting for GitHub
+idem queue [--json] [--url]                # what runs and waits, in order, and posts waiting for GitHub;
+                                           # --url: the run page's address (with its token, if hub.yml sets page-token)
 idem watch [commit|run-id]                 # one run's progress and the live log of its running jobs;
                                            # no argument: the newest run of this repo. Ctrl-C leaves the run going
 idem submit [commit]                       # queue a commit you did not push, or after the hub lost its state
@@ -138,7 +139,7 @@ An agent with a tool call capped at 10 minutes pushes, then runs `idem wait --ti
    scheduler, not the hub, is the problem.
 
 `~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `notify: false`,
-`page: true`, `page-port: 7717`, `pr-comment: false`. The hub refuses to start on an unknown key. State lives in
+`page: true`, `page-port: 7717`, `page-token: false`, `pr-comment: false`. The hub refuses to start on an unknown key. State lives in
 `~/.local/state/idem/hub` (or `$IDEM_STATE_DIR`): plain JSON files you can read. The hub takes commands only on a unix
 socket that only your user can open.
 
@@ -149,6 +150,12 @@ the link in GitHub's phone app does not open, and the status text (place, wait, 
 shows. It answers only `GET`, only to `127.0.0.1:<port>` or `localhost:<port>` as the host, changes nothing, and loads
 nothing from elsewhere. `page: false` turns it off (and the links with it); `page-port` moves it. If the port is taken the
 hub still runs, without the page, and says so once in its log.
+
+**Other users of the machine can read it.** The page has no login by default: anyone who can open a connection to
+127.0.0.1 on this machine can read it (queue, repo and branch names, log tails). That is you, on a one-user Mac. On a
+shared machine turn it off with `page: false`, or set `page-token: true`: the hub then writes a random token to
+`<state>/page-token` (mode 0600), and the page asks for it once (`?t=...`, then an HttpOnly cookie). `idem queue --url`
+and `idem watch` print the link that has it. The link on the commit status never has it.
 
 **A comment on the pull request.** With `pr-comment: true`, a run that ends in `failure` makes one comment on each open pull
 request of the commit, naming only the failed jobs and the run link, and the next failure of that pull request changes the

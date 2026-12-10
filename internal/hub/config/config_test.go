@@ -80,6 +80,15 @@ func TestPageAndCommentKeys(t *testing.T) {
 	if c, err = Parse([]byte("page-port: 7800\n")); err != nil || !c.Page || c.PagePort != 7800 {
 		t.Fatalf("a port alone leaves the page on: %+v, %v", c, err)
 	}
+	if Defaults().PageToken {
+		t.Error("the page token is on by default")
+	}
+	if c, err = Parse([]byte("page-token: true\n")); err != nil || !c.PageToken || !c.Page {
+		t.Fatalf("page-token: %+v, %v", c, err)
+	}
+	if _, err = Parse([]byte("page-token: 1\n")); err == nil {
+		t.Error("page-token: 1 was accepted")
+	}
 	for name, in := range map[string]string{
 		"page text":         "page: yes please",
 		"port zero":         "page-port: 0",

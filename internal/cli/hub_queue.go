@@ -15,12 +15,20 @@ import (
 )
 
 func newQueue() *cobra.Command {
-	var asJSON bool
+	var asJSON, asURL bool
 	c := &cobra.Command{
 		Use:   "queue",
 		Short: "Show the hub's running and waiting runs",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if asURL {
+				link, err := pageLink("/")
+				if err != nil {
+					return &ExitError{Code: ExitUsage, Err: err}
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), link)
+				return nil
+			}
 			c, err := connectHub(cmd.Context())
 			if err != nil {
 				return err
@@ -38,6 +46,7 @@ func newQueue() *cobra.Command {
 		},
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	c.Flags().BoolVar(&asURL, "url", false, "print the address of the run page (with its token, when hub.yml has page-token) and nothing else")
 	return c
 }
 

@@ -64,6 +64,9 @@ func stateDir(home string) (string, error) {
 // Socket is the unix socket inside the state directory.
 func Socket(stateDir string) string { return filepath.Join(stateDir, "hub.sock") }
 
+// PageToken is the file inside the state directory that holds the run page's token (hub.yml: page-token).
+func PageToken(stateDir string) string { return filepath.Join(stateDir, "page-token") }
+
 // Log is the hub's log file inside the state directory.
 func Log(stateDir string) string { return filepath.Join(stateDir, "hub.log") }
 

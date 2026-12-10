@@ -14,6 +14,7 @@
 package page
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"net/http"
@@ -41,7 +42,14 @@ type Options struct {
 	// Now is the clock for ages; default time.Now. Zone shows times; default the machine's own.
 	Now  func() time.Time
 	Zone *time.Location
+	// Token, when set, is what a browser must present: as ?t=<token> on its first load (the page then sets a cookie and
+	// moves to the same address without it) or as that cookie. Empty: the page needs no token, and anyone who can open
+	// a connection to 127.0.0.1 on this machine can read it.
+	Token string
 }
+
+// CookieName is the cookie that carries the token after the first load.
+const CookieName = "idem_page"
 
 // Policy is the Content-Security-Policy of every answer. The page has inline style and nothing else: no script, no
 // font, no picture, no frame, no form, no connection to anywhere.
@@ -83,6 +91,24 @@ func New(o Options) http.Handler {
 	return http.HandlerFunc(p.serve)
 }
 
+// authorize checks the token. It returns true when the request may go on. The token in the address is exchanged for a
+// cookie and the browser is sent to the same path without it, so it does not stay in the history or in a referrer.
+func (p *page) authorize(w http.ResponseWriter, r *http.Request) bool {
+	if c, err := r.Cookie(CookieName); err == nil && same(c.Value, p.o.Token) {
+		return true
+	}
+	if same(r.URL.Query().Get("t"), p.o.Token) {
+		http.SetCookie(w, &http.Cookie{Name: CookieName, Value: p.o.Token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
+		return false
+	}
+	http.Error(w, "unauthorized: open the link that idem watch or idem queue --url prints", http.StatusUnauthorized)
+	return false
+}
+
+// same compares two tokens in constant time.
+func same(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
 // serve puts the security headers on, refuses a host that is not ours and a method that is not a read, and routes.
 func (p *page) serve(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
@@ -97,6 +123,9 @@ func (p *page) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		h.Set("Allow", "GET, HEAD")
 		http.Error(w, "this page is read-only", http.StatusMethodNotAllowed)
+		return
+	}
+	if p.o.Token != "" && !p.authorize(w, r) {
 		return
 	}
 	switch path := r.URL.Path; {
