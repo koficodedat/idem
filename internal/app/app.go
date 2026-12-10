@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,6 +58,10 @@ type App struct {
 	hosted postdeploy.Hosted
 	// sample reads the machine for the scheduler; nil means the real reading. Tests replace it.
 	sample func(context.Context) (sched.Sample, error)
+	// repairWait and repairPoll bound and pace repairCI's wait for the verify run to finish; zero means
+	// defaultRepairWait and defaultRepairPoll. sleep waits between polls; nil means a real sleep. Tests set them.
+	repairWait, repairPoll time.Duration
+	sleep                  func(context.Context, time.Duration)
 }
 
 // Open finds the repository at dir and sets up the shared state.
@@ -576,19 +581,61 @@ func (a *App) PostFailure(ctx context.Context, sha, remote, tree string, failed 
 	})
 }
 
+// How long repairCI waits for a verify run to finish, and how often it looks. A run that was in progress when the
+// pass was posted concludes (as failed) seconds to tens of seconds later.
+const (
+	defaultRepairWait = 2 * time.Minute
+	defaultRepairPoll = 5 * time.Second
+)
+
 // repairCI reruns failed pull_request runs of the workflow holding the verify step, and names failed push
-// runs (rerunning those may deploy).
+// runs (rerunning those may deploy). It first waits, up to two minutes, for queued and running runs of that workflow
+// to finish: a run still in progress has no conclusion yet, and would be missed.
 func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
 	gh, err := a.github(ctx)
 	if err != nil {
 		return
 	}
-	runs, err := gh.RunsForCommit(ctx, owner, name, sha)
-	if err != nil {
-		fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
-		return
+	a.repairRuns(ctx, gh, owner, name, sha, a.VerifyWorkflow(sha))
+}
+
+func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sha, workflow string) {
+	wait, poll, now, sleep := a.repairWait, a.repairPoll, a.Now, a.sleep
+	if wait <= 0 {
+		wait = defaultRepairWait
 	}
-	rerun, push := github.SelectRerun(runs, a.VerifyWorkflow(sha))
+	if poll <= 0 {
+		poll = defaultRepairPoll
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if sleep == nil {
+		sleep = func(ctx context.Context, d time.Duration) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(d):
+			}
+		}
+	}
+	deadline := now().Add(wait)
+	var runs []github.Run
+	for {
+		var err error
+		if runs, err = gh.RunsForCommit(ctx, owner, name, sha); err != nil {
+			fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
+			return
+		}
+		if !activeRun(runs, workflow) || ctx.Err() != nil {
+			break
+		}
+		if left := deadline.Sub(now()); left <= 0 {
+			fmt.Fprintf(a.Out, "%s is still running after %s: not rerunning it; rerun it yourself if it fails\n", workflow, wait)
+			break
+		}
+		sleep(ctx, poll)
+	}
+	rerun, push := github.SelectRerun(runs, workflow)
 	for _, r := range rerun {
 		if err := gh.RerunFailed(ctx, owner, name, r.ID); err == nil {
 			fmt.Fprintf(a.Out, "reran failed %s run %d\n", r.Path, r.ID)
@@ -597,6 +644,10 @@ func (a *App) repairCI(ctx context.Context, owner, name, sha string) {
 	for _, r := range push {
 		fmt.Fprintf(a.Out, "%s run %d (push) failed. Rerunning it may deploy: `gh run rerun %d --failed --repo %s/%s`, when you mean to.\n", r.Path, r.ID, r.ID, owner, name)
 	}
+}
+
+func activeRun(runs []github.Run, workflow string) bool {
+	return slices.ContainsFunc(runs, func(r github.Run) bool { return r.Path == workflow && r.Active() })
 }
 
 // VerifyWorkflow is the workflow file of sha's tree that uses the idem verify action (the workflow whose failed

@@ -1286,6 +1286,11 @@ A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't 
 Rerun failed `pull_request` runs of the workflow containing the verify step on that sha. Never rerun a `push`
 run (it may deploy); name it with the exact `gh run rerun` command instead (today's behaviour).
 
+First wait for that workflow's queued and running runs on the sha to finish, polling every 5 seconds for up to 2
+minutes. A run that was still running when the pass was posted has no conclusion yet, and the check for failed runs
+would skip it; it fails seconds later because verify read the `pending` or nothing. After 2 minutes, a run that is
+still going is left alone and a line says so.
+
 ### 7.3 Verify (GitHub Actions)
 
 A composite action in this repo, pinned by commit sha like every other action in these repos
@@ -1333,24 +1338,30 @@ status on the head of the PR merged as this commit when that head names main's n
 default (`IDEM_WAIT`; gamma needed this long, the status lands shortly after the push), then fails with the one
 command that fixes it. The decision logic is a pure function ported with its tests from beta's `decide.ts`.
 
-**Pending and error.** The newest `idem` status decides, as above, and these states change what verify does with it:
+**Whose status counts.** The newest `idem` status from a trusted login decides; a newer status from any other account
+is ignored, so it cannot hide a pass. Only when no trusted login has posted is the newest status of anyone read, to
+say why it is refused. Logins are compared without regard to case, as GitHub does.
+
+**Pending and error.** The newest trusted `idem` status decides, as above, and these states change what verify does with it:
 
 | Newest status | Poster | Verify |
 |---|---|---|
 | none yet | n/a | polls until the wait ends, then fails with "no idem status" |
 | `pending`, naming this commit's tree | trusted | fails at once, naming the description ("queued #2 …"), without polling |
-| `pending`, any other (untrusted poster, another tree, not an idem/1 line) | any | polls as if nothing was posted (it is still the newest status, so it hides an older pass) |
+| `pending`, any other (another tree, not an idem/1 line) | trusted | polls as if nothing was posted (it is still the newest trusted status, so it hides an older pass) |
+| `pending` | not trusted | ignored: an older trusted status still decides |
 | `error` | trusted | fails with its description |
-| `error`, `failure` | any other | fails with its description, as before |
+| `error`, `failure` | not trusted | ignored when a trusted login has posted; else fails with its description, as before |
 
 A queued or running commit can wait much longer than the poll, so polling would only spend runner minutes on a
 check that fails anyway. Failing at once is the same outcome, sooner. The message says that the check is rerun when
 idem posts a pass: a post of `success` reruns failed `pull_request` runs of the workflow that holds the verify step
 (§7.2), exactly as it does today after a late status. A `failure` or `error` post does not rerun anything: the check
 stays red, and a later pass reruns it. Only a `pending` from a trusted login fails the check at once. Another login's
-`pending` is treated as no status: it does not fail the check at once, but as the newest status it still hides an
-older pass, and verify then polls and fails with "no idem status". A trusted pending is the newest status too, so it
-fails the check even when an older pass stands under it. On `main`, a trusted `pending` on the commit itself does not
+`pending` is ignored. A trusted pending is the newest trusted status, so it fails the check even when an older pass
+stands under it; the poster therefore never posts a `pending` or an `error` over a newest trusted `success` that
+names the same tree, and posts a status only when its state or description changed, keeping 100 of GitHub's 1,000
+statuses per commit and context for the final one (`internal/poster`). On `main`, a trusted `pending` on the commit itself does not
 hide the merged PR head's pass (the route above is tried first). GitHub may not have linked the merged PR on the
 first poll, so while that PR is unknown verify keeps polling, and it fails with the pending's message only when the
 wait ends with no PR found.

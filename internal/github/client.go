@@ -171,6 +171,31 @@ func (s Status) CreatorLogin() string {
 	return s.Creator.Login
 }
 
+// PostedBy reports whether the status was posted by one of logins. GitHub logins are case-insensitive.
+func (s Status) PostedBy(logins []string) bool {
+	login := s.CreatorLogin()
+	if login == "" {
+		return false
+	}
+	for _, l := range logins {
+		if strings.EqualFold(l, login) {
+			return true
+		}
+	}
+	return false
+}
+
+// Login is the login the token belongs to.
+func (c *Client) Login(ctx context.Context) (string, error) {
+	var out struct {
+		Login string `json:"login"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/user", nil, &out); err != nil {
+		return "", err
+	}
+	return out.Login, nil
+}
+
 func repoPath(owner, repo string) string {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo)
 }
@@ -321,6 +346,15 @@ type Run struct {
 	Event      string `json:"event"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
+}
+
+// Active reports a run that has not concluded: queued, waiting for approval or a runner, or in progress.
+func (r Run) Active() bool {
+	switch r.Status {
+	case "queued", "in_progress", "waiting", "requested", "pending":
+		return true
+	}
+	return false
 }
 
 // RunsForCommit lists workflow runs whose head is sha, following pages (the endpoint returns at most 1,000).

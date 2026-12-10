@@ -151,6 +151,45 @@ func TestSelectRerun(t *testing.T) {
 	}
 }
 
+func TestRunActive(t *testing.T) {
+	for status, want := range map[string]bool{"queued": true, "in_progress": true, "waiting": true, "requested": true,
+		"pending": true, "completed": false, "": false} {
+		if got := (Run{Status: status}).Active(); got != want {
+			t.Errorf("Active(%q) = %v", status, got)
+		}
+	}
+}
+
+func TestPostedBy(t *testing.T) {
+	var s Status
+	if s.PostedBy([]string{"", "a"}) {
+		t.Error("a status with no creator is posted by nobody")
+	}
+	s.Creator = &struct {
+		Login string `json:"login"`
+	}{"Alpha"}
+	for _, c := range []struct {
+		logins []string
+		want   bool
+	}{{[]string{"alpha"}, true}, {[]string{"beta", "ALPHA"}, true}, {[]string{"beta"}, false}, {nil, false}} {
+		if got := s.PostedBy(c.logins); got != c.want {
+			t.Errorf("PostedBy(%v) = %v", c.logins, got)
+		}
+	}
+}
+
+func TestLogin(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		w.Write([]byte(`{"login":"alpha","id":1}`))
+	})
+	if got, err := c.Login(context.Background()); err != nil || got != "alpha" {
+		t.Errorf("login %q %v", got, err)
+	}
+}
+
 func TestTokenFromEnv(t *testing.T) {
 	t.Setenv("GH_TOKEN", " from-gh ")
 	if tok, err := Token(); err != nil || tok != "from-gh" {
