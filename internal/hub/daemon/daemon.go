@@ -197,13 +197,15 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	o := h.o
 	engCtx, stopAll := context.WithCancel(context.Background())
 	defer stopAll()
+	pg := h.listenPage() // before the engine: it needs to know whether statuses may link to the page
 	h.eng = core.New(core.Options{
 		Store: st, Worker: o.Worker, Poster: o.Poster, Clock: o.Clock, Settings: o.settings(),
-		History: o.history(o.Clock.Now), OnEnded: o.onEnded(),
+		History: o.history(o.Clock.Now), OnEnded: o.onEnded(), PageURL: pg.pageURL(),
 		OnError: func(err error) { h.logChange("engine", err.Error()) },
 	})
 	h.startWatchdog(engCtx) // before the slow start work, which stamps as it goes
 	h.recover(engCtx)
+	defer pg.stop()
 	if err := h.eng.Start(engCtx); err != nil {
 		return 1, fmt.Errorf("start engine: %w", err)
 	}
@@ -223,6 +225,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 		Version: o.Version, Binary: o.Binary, PID: os.Getpid(), Checks: h.checks(engCtx),
 	})
 	h.logf("idem hub %s started (pid %d, state %s)", o.Version, os.Getpid(), o.StateDir)
+	h.servePage(pg)
 
 	var serving sync.WaitGroup
 	serving.Add(2)

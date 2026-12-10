@@ -1154,6 +1154,37 @@ hub refuses to start on an unknown key and names it.
 | `keep-days` | 14 | finished runs older than this are forgotten (1 to 3650) |
 | `notify` | false | a macOS notification at the end of a run |
 | `policy` | `fifo` | the only value; held runs go first, then oldest first |
+| `page` | true | the read-only run page on 127.0.0.1 (below). `false` turns it off, and then no status links to it |
+| `page-port` | 7717 | the page's port (1024 to 65535). A port that is taken turns the page off for that run of the hub, with one line in the log |
+| `pr-comment` | false | after a run's final failure, one comment on each open pull request of the commit, naming the failed jobs (below) |
+
+**The run page.** The hub serves a page on `http://127.0.0.1:<page-port>/`: `/` is the queue (running runs, waiting runs
+with place, class and expected wait, the posts waiting for GitHub, the last runs that finished) and `/r/<run-id>` is one
+run (its state, outcome and times, its jobs with when each started and how long it took, the progress lines, and the end
+of the log, at most the last 64 KiB, of each job that runs or failed). It is server-made HTML with no script, no form and
+nothing loaded from anywhere else, and a run reloads itself every few seconds while it has no outcome. Every status the
+hub posts carries `target_url` = `http://127.0.0.1:<page-port>/r/<run-id>`, so GitHub's "Details" link opens it.
+
+What it is: a way to look at the hub from a browser on the machine the hub runs on. What it is not: it is **not
+reachable from another device**. The listener is bound to 127.0.0.1 only, so the link in GitHub's mobile app does not
+open (the status description, with the place, the expected wait, the running job and the failed jobs, is what a phone
+shows). Nothing on it changes anything: it answers `GET` only (others get 405), cancel stays on the unix socket, and it
+sends no CORS header, so no other page can read it. It answers only when the `Host` header is exactly
+`127.0.0.1:<port>` or `localhost:<port>`; any other name (a page that rebinds its own domain to 127.0.0.1) gets 403.
+Every answer has `Content-Security-Policy: default-src 'none'` (plus inline style only) and `Cache-Control: no-store`.
+A run is found by its id, which must have the form the hub makes. A log is read only from the run's own log directory
+(`<git-common-dir>/idem/logs/<sha>/<id>`, recorded on the run), by a job name that is a plain job name, and never through
+a link; terminal codes are removed and a line over 1,000 characters is cut. Jobs get no secrets, so a log holds what the
+job printed. Reaching the page from a phone (a tunnel, Tailscale) would add a path into the machine; it is not built and
+is the owner's decision.
+
+**The pull request comment.** With `pr-comment: true`, when a run's final status is `failure` the hub finds the open pull
+requests whose head is that commit and posts, on each, one comment that names only the failed jobs, the commit and the
+run link. The comment starts with a marker line, so the next failure of the same pull request changes that comment instead
+of adding another, and an unchanged one is not written again. It never comments on a pass, a not-tested result or an
+error, and it never copies a log. It uses the token of the status post, read for that delivery only. If GitHub or the
+network fails, the delivery is tried again with the status; if GitHub refuses it for good (no permission), the hub writes a
+line to its log and goes on. The run link points at the page above, so it opens only on the hub's machine.
 
 **The push, in hub mode.** A repo opts in with `idem hub add`, which sets the local git config `idem.hub=true` (not
 committed, so nothing changes for older idem, and `.idem.yml` needs no new key). The pre-push hook then:
@@ -1253,8 +1284,9 @@ the same for good in one repo. The synchronous hook stays indefinitely.
   new binary, which loads the queue. A client that is newer than the hub prints one line saying so.
 - *GitHub is down or the token is missing.* Posts wait in the outbox. A verdict never depends on GitHub.
 
-**Security.** The hub has no inbound network path. It listens on a unix socket in the state directory (mode 0700, the
-socket 0600), and checks that the peer's uid is its own. Anyone who can reach the socket can already run `idem` or `gh`
+**Security.** The hub has no inbound path from another machine. It takes commands on a unix socket in the state directory
+(mode 0700, the socket 0600), and checks that the peer's uid is its own. Its one TCP listener is the read-only run page,
+bound to 127.0.0.1 only and described above. Anyone who can reach the socket can already run `idem` or `gh`
 as the owner, so this adds no power. The hub trusts only the repo path and commit from a client: it checks the commit
 exists, computes the tree itself and reads `.idem.yml` from that commit. It runs only repos registered with
 `idem hub add`, so a stray `idem submit` in a cloned stranger's repo does nothing. It never fetches PR code and runs
@@ -1273,6 +1305,7 @@ Docker socket. State files are 0600.
 | `idem hub cancel <run-id\|commit>` | Cancel the newest live run of a commit. |
 | `idem wait [commit\|run-id] [--timeout d]` | Follow a run and exit with its verdict. |
 | `idem queue [--json]` | Running runs, then waiting runs in order, and how many posts wait for GitHub. |
+| `idem watch [commit\|run-id]` | Stream one run's progress and the live log of its running jobs (`lint \| ...`). With no argument, the newest run of this repo. Exits like `idem wait`; Ctrl-C ends the watch and leaves the run going. Reads the logs from this machine's disk. |
 | `idem submit [commit] [--branch name]` | Queue a commit's gate without pushing, for one pushed before the hub knew the repo or after its state was deleted. |
 
 `idem wait` exits 0 when the run passed, 1 when a job failed, 3 when it was not tested or ended in error, 4 when it was
@@ -1280,10 +1313,10 @@ cancelled or superseded, and 124 when its own `--timeout` ended first (the run g
 finished run returns at once. With no `--timeout` it waits as long as it takes; an agent whose tool call is capped at
 10 minutes passes `--timeout 9m`. A held push exits 0, 1 or 3 by the same rules.
 
-**Not built yet.** The pieces below are planned and do not exist: a run page and `target_url` on the status; wait
-estimates (ETA); lane and "waiting for" text in `idem queue` or in the status; `idem watch`; a hub-owned order for the
-heavy lane (priority and fair share; the scheduler's lease store still decides that); native runs and `idem lock` as
-hub clients (they still use the lease store, and the hub is one more participant in it); a PR comment; remote workers.
+**Not built yet.** The pieces below are planned and do not exist: wait estimates (ETA); lane and "waiting for" text in
+`idem queue` or in the status; a hub-owned order for the heavy lane (priority and fair share; the scheduler's lease
+store still decides that); native runs and `idem lock` as hub clients (they still use the lease store, and the hub is
+one more participant in it); remote workers; reaching the run page from another device.
 
 See §2 for the push flow, §4.8 for admission, §7.3 for how verify reads `pending` and `error`.
 
@@ -1320,7 +1353,7 @@ Commands (v0):
 | `idem lock <name> -- <cmd>` | Runs a host command under an `exclusive` lock; lets a repo's own scripts (T2 until the follow-up) share idem's e2e lock. |
 | `idem load [--json] [--watch]` · `idem report [--since 7d] [--json]` | Machine load and the queue now (§4.8.9) · what the metrics log says over a period. |
 | `idem hook <name>` | Entry points for the git hooks. |
-| `idem hub …` · `idem wait` · `idem queue` · `idem submit` | The hub and its clients (§4.10). `idem wait` exits 0 pass, 1 failure, 3 not tested or error, 4 cancelled or superseded, 124 its `--timeout` ended first. |
+| `idem hub …` · `idem wait` · `idem watch` · `idem queue` · `idem submit` | The hub and its clients (§4.10). `idem wait` exits 0 pass, 1 failure, 3 not tested or error, 4 cancelled or superseded, 124 its `--timeout` ended first. |
 | `idem verify` | The GitHub Actions side (§7.3). |
 
 Exit codes: 0 pass, 1 gate failure, 2 usage/config/precondition error or not tested (§7.1: Docker could not start a

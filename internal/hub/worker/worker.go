@@ -87,7 +87,9 @@ func (w *Worker) Run(ctx context.Context, run api.Run, view core.View) api.Verdi
 	// now. A poll shared between runs must keep each sample's START time as its age, and may only be combined with
 	// the lease records read BEFORE that sample (sched.Reading.Before, measuredBefore): a cached sample combined with
 	// newer lease records admits a job on memory that is already taken. Do it inside sched.Readings, not around Sample.
-	out, err := a.Run(ctx, runOptions(run, p.planned(c), gateOf(view)))
+	opts := runOptions(run, p.planned(c), gateOf(view))
+	opts.Logs = logsOf(view)
+	out, err := a.Run(ctx, opts)
 	return verdictOf(ctx, a.Store, run.Sha, out, err)
 }
 
@@ -95,6 +97,14 @@ func (w *Worker) Run(ctx context.Context, run api.Run, view core.View) api.Verdi
 func gateOf(v core.View) core.Gate {
 	if g, ok := v.(core.Gate); ok {
 		return g
+	}
+	return nil
+}
+
+// logsOf is how the run tells the view where its job logs go, or nil when the view keeps no such thing.
+func logsOf(v core.View) func(string) {
+	if l, ok := v.(core.Logged); ok {
+		return l.LogDir
 	}
 	return nil
 }

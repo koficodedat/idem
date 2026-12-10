@@ -73,6 +73,9 @@ type OutboxEntry struct {
 	State PostState `json:"state"`
 	Text  string    `json:"text,omitempty"` // what follows "idem/1 tree=<tree> " in the description
 
+	// TargetURL is the run page's link for the status (hub.yml: page). Empty when the page is off.
+	TargetURL string `json:"target_url,omitempty"`
+
 	// Seq numbers the posts of one kind and run that say something new (a place changed, a job started). 0 is the
 	// first. A higher Seq replaces a lower one that was not delivered yet. It is part of the id when it is not 0.
 	Seq int `json:"seq,omitempty"`

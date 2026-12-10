@@ -44,6 +44,15 @@ type fakeGitHub struct {
 	runsGate   chan struct{} // when set, a run listing waits for it to close
 	reruns     []string
 	srv        *httptest.Server
+
+	// Pull requests and comments (comment_test.go).
+	pulls         []map[string]any         // what the pulls of a commit are
+	comments      map[int][]map[string]any // the comments of each pull request
+	made          []map[string]string      // every comment created: its body and the pull request's number
+	edited        map[int64]string         // the new text of each comment that was patched
+	pullsStatus   int                      // when not 0, the status of the pulls listing
+	commentStatus int                      // when not 0, the status of a comment create or patch
+	lookups       int                      // calls that looked for pull requests or comments
 }
 
 func newGitHub(t *testing.T) *fakeGitHub {
@@ -85,6 +94,8 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		f.reruns = append(f.reruns, r.URL.Path)
 		f.mu.Unlock()
 		w.WriteHeader(201)
+	case strings.Contains(r.URL.Path, "/pulls") || strings.Contains(r.URL.Path, "/comments"):
+		f.serveComments(w, r)
 	default:
 		w.WriteHeader(404)
 	}

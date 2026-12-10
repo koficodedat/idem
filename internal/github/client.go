@@ -328,10 +328,25 @@ func (c *Client) Pull(ctx context.Context, owner, repo string, number int) (Pull
 	return out, err
 }
 
-// Comment is a comment on an issue or pull request: its text as it is now and its author's login ("" for a
+// Comment is a comment on an issue or pull request: its id, its text as it is now and its author's login ("" for a
 // deleted account).
 type Comment struct {
+	ID          int64
 	Body, Login string
+}
+
+// CreateIssueComment adds a comment to an issue or pull request and returns its id.
+func (c *Client) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (int64, error) {
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	err := c.do(ctx, http.MethodPost, fmt.Sprintf("%s/issues/%d/comments", repoPath(owner, repo), number), map[string]string{"body": body}, &out)
+	return out.ID, err
+}
+
+// UpdateIssueComment replaces the text of one comment.
+func (c *Client) UpdateIssueComment(ctx context.Context, owner, repo string, id int64, body string) error {
+	return c.do(ctx, http.MethodPatch, fmt.Sprintf("%s/issues/comments/%d", repoPath(owner, repo), id), map[string]string{"body": body}, nil)
 }
 
 // IssueComments lists every comment on an issue or pull request, oldest first, following pages (up to 1,000).
@@ -339,6 +354,7 @@ func (c *Client) IssueComments(ctx context.Context, owner, repo string, number i
 	var all []Comment
 	for page := 1; page <= 10; page++ {
 		var batch []struct {
+			ID   int64  `json:"id"`
 			Body string `json:"body"`
 			User *struct {
 				Login string `json:"login"`
@@ -349,7 +365,7 @@ func (c *Client) IssueComments(ctx context.Context, owner, repo string, number i
 			return nil, err
 		}
 		for _, b := range batch {
-			cm := Comment{Body: b.Body}
+			cm := Comment{ID: b.ID, Body: b.Body}
 			if b.User != nil {
 				cm.Login = b.User.Login
 			}

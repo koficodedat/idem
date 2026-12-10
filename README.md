@@ -36,7 +36,7 @@ git push         # from now on every push runs the gates first
 ```
 
 Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`, and the hub
-commands (`idem hub`, `idem wait`, `idem queue`, see [The hub](#the-hub)).
+commands (`idem hub`, `idem wait`, `idem watch`, `idem queue`, see [The hub](#the-hub)).
 
 **Keep the `idem:` minimum and the action pins in step.** A repo that uses a newer key (`heavy:` and `hang:` need
 `idem: 0.4.0`) raises `idem:` in `.idem.yml`. The `setup` and `verify` actions install the idem release their own
@@ -112,6 +112,8 @@ idem doctor          # checks the service file, that the hub answers, and its PA
 idem wait [commit|run-id] [--timeout 9m]   # follow a run; exit 0 passed, 1 failed, 3 not tested or error,
                                            # 4 cancelled or superseded, 124 --timeout ended first (run it again)
 idem queue [--json]                        # what runs and waits, in order, and posts waiting for GitHub
+idem watch [commit|run-id]                 # one run's progress and the live log of its running jobs;
+                                           # no argument: the newest run of this repo. Ctrl-C leaves the run going
 idem submit [commit]                       # queue a commit you did not push, or after the hub lost its state
 idem hub status                            # is it running, what is it doing, its self-checks
 idem hub logs                              # the end of its log
@@ -135,12 +137,24 @@ An agent with a tool call capped at 10 minutes pushes, then runs `idem wait --ti
 3. `scheduler: off` in `~/.config/idem/config.yml`: turns the machine scheduler off (design §4.8.8). Use it when the
    scheduler, not the hub, is the problem.
 
-`~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `notify: false`.
-The hub refuses to start on an unknown key. State lives in `~/.local/state/idem/hub` (or `$IDEM_STATE_DIR`): plain
-JSON files you can read. The hub listens only on a unix socket that only your user can open; it has no network port.
+`~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `notify: false`,
+`page: true`, `page-port: 7717`, `pr-comment: false`. The hub refuses to start on an unknown key. State lives in
+`~/.local/state/idem/hub` (or `$IDEM_STATE_DIR`): plain JSON files you can read. The hub takes commands only on a unix
+socket that only your user can open.
 
-Not built yet: a run page, wait estimates, lane text in `idem queue`, `idem watch`, and a hub-owned order for the
-heavy lane. Design §4.10.
+**The run page.** The hub also serves a read-only page on `http://127.0.0.1:7717/`: the queue, and for each run its jobs,
+timings, outcome and the end of the running job's log (the last 64 KiB). Every status the hub posts links to it
+(GitHub's "Details"). It is for a browser on the machine the hub runs on. It is **not reachable from another device**:
+the link in GitHub's phone app does not open, and the status text (place, wait, running job, failed jobs) is what a phone
+shows. It answers only `GET`, only to `127.0.0.1:<port>` or `localhost:<port>` as the host, changes nothing, and loads
+nothing from elsewhere. `page: false` turns it off (and the links with it); `page-port` moves it. If the port is taken the
+hub still runs, without the page, and says so once in its log.
+
+**A comment on the pull request.** With `pr-comment: true`, a run that ends in `failure` makes one comment on each open pull
+request of the commit, naming only the failed jobs and the run link, and the next failure of that pull request changes the
+same comment. It never comments on a pass and never copies a log. Off by default.
+
+Not built yet: wait estimates, lane text in `idem queue`, and a hub-owned order for the heavy lane. Design §4.10.
 
 ### The machine scheduler
 

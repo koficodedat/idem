@@ -19,6 +19,9 @@ type Follower struct {
 	Retry     time.Duration     // pause before reconnecting; default 1 s
 	// Stalls is how many streams in a row may end with nothing new before Follow gives up; default DefaultStalls.
 	Stalls int
+	// OnEvent, when set, gets each event the first time it arrives, before its line is emitted. A stream that is
+	// followed again does not repeat the events already given.
+	OnEvent func(api.Event)
 }
 
 // DefaultStalls is how many streams in a row may bring no new event before Follow stops trying.
@@ -40,6 +43,9 @@ func (f *Follower) Follow(ctx context.Context, id string) (api.Run, error) {
 		n := 0
 		run, err := c.Events(ctx, id, func(ev api.Event) {
 			if n++; n > seen {
+				if f.OnEvent != nil {
+					f.OnEvent(ev)
+				}
 				f.emit(EventLine(ev))
 			}
 		})

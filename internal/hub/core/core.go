@@ -53,6 +53,12 @@ type Staged interface {
 	Stage(done, total int, job string)
 }
 
+// Logged is implemented by every View the engine hands out. A worker tells it the directory its job logs go to, so the
+// hub can keep it on the run: the run page and `idem watch` read the logs from there.
+type Logged interface {
+	LogDir(dir string)
+}
+
 // Worker runs one run and says how it went. It stops when ctx is cancelled (the run was superseded or cancelled; the
 // engine ignores what a stopped worker returns). A worker facts-only interface for remote workers comes later.
 type Worker interface {

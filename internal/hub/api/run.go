@@ -131,6 +131,10 @@ type Run struct {
 	// when it showed it. Zero when it showed "wait unknown". `idem report` compares it with what happened.
 	ETAMs int64     `json:"eta_ms,omitempty"`
 	ETAAt time.Time `json:"eta_at,omitzero"`
+
+	// LogDir is the directory the worker writes the run's job logs to (<git common dir>/idem/logs/<sha>/<id>), once
+	// the worker knows it. The run page and `idem watch` read the logs from it. A later attempt replaces it.
+	LogDir string `json:"log_dir,omitempty"`
 }
 
 // Branch returns the branch name of Ref, or "" when Ref is not a branch.

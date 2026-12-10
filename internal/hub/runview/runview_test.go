@@ -184,10 +184,11 @@ func TestFollowReconnectsAndSkipsWhatItAlreadyPrinted(t *testing.T) {
 			frame("end", api.Run{ID: "r-1", Outcome: api.OutcomePass})))
 	})
 	sock := sockServe(t, mux)
-	var lines []string
+	var lines, events []string
 	f := &Follower{
 		Client: dial(t, sock), Retry: time.Millisecond, Emit: func(s string) { lines = append(lines, s) },
 		Reconnect: func(context.Context) (*client.Client, error) { return dial(t, sock), nil },
+		OnEvent:   func(ev api.Event) { events = append(events, ev.Text) },
 	}
 	run, err := f.Follow(context.Background(), "r-1")
 	if err != nil || run.Outcome != api.OutcomePass {
@@ -195,6 +196,9 @@ func TestFollowReconnectsAndSkipsWhatItAlreadyPrinted(t *testing.T) {
 	}
 	if strings.Join(lines, "|") != "idem: one|idem: two" {
 		t.Errorf("lines %q", lines)
+	}
+	if strings.Join(events, "|") != "one|two" {
+		t.Errorf("OnEvent got %q: each event once, in order", events)
 	}
 }
 

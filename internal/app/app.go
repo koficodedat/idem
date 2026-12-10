@@ -182,6 +182,9 @@ type RunOptions struct {
 	// Planned, when set, is called once the run knows whether it reuses a pass, before the first job: the jobs that
 	// will run are the live ones only when reuse is true.
 	Planned func(reuse bool)
+	// Logs, when set, is called once with the directory the job logs are written to, before the first job. The hub
+	// keeps it on the run so its page can show a job's log while the job runs.
+	Logs func(dir string)
 }
 
 // RunOutcome is a run plus the records written for it.
@@ -241,6 +244,9 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		o.Planned(out.Reused != nil)
 	}
 	logDir := a.Store.LogsDir(o.Sha, runID)
+	if o.Logs != nil {
+		o.Logs(logDir)
+	}
 	mon := a.runMonitor(runID, o.Sha, c, o)
 	mon.Start() // a first reading is ready by the time the first job starts
 	defer mon.Stop()

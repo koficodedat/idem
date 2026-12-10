@@ -45,11 +45,13 @@ type HubParts struct {
 // The poster knows each run's repository from its outbox entry (the git common dir the run was submitted with), where
 // it takes the commit's posting lock and keeps the posted marker.
 //
+// hub.yml's pr-comment turns on the poster's comment on the pull request of a failed commit.
+//
 // The hook PR adds the Validator.
-var newHubParts = func(_ config.Config, _ string) (HubParts, error) {
+var newHubParts = func(cfg config.Config, _ string) (HubParts, error) {
 	state := app.StateDir()
 	w := worker.New(worker.Options{StateDir: state})
-	p := gh.New(gh.Options{StateDir: state, Trusted: verify.ParseTrusted(os.Getenv("IDEM_TRUSTED"))})
+	p := gh.New(gh.Options{StateDir: state, Trusted: verify.ParseTrusted(os.Getenv("IDEM_TRUSTED")), PRComment: cfg.PRComment})
 	return HubParts{
 		Worker: w, Poster: p, Recover: w.Recover, WorkState: state, Close: p.Close,
 		SelfCheck: func(ctx context.Context, gitDirs []string) []api.Check {
