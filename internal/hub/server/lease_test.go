@@ -282,6 +282,76 @@ func TestHangingUpWhileQueuedLeavesTheLine(t *testing.T) {
 	}
 }
 
+// At the cap the hub answers 429 with words the person can read, and holds nothing for the refused request.
+func TestLeaseRequestPastTheCapIsRefusedWith429(t *testing.T) {
+	eng, ts := fairHub(t)
+	for i := 0; i < core.MaxLeases; i++ {
+		l, err := eng.AcquireLease(lightReq(), api.RepoRef{CommonDir: "/w/alpha/.git", Name: "alpha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(l.Close)
+	}
+	body, _ := json.Marshal(lightReq())
+	resp, err := http.Post(ts.URL+"/v1/leases", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var eb api.ErrorBody
+	_ = json.NewDecoder(resp.Body).Decode(&eb)
+	if resp.StatusCode != http.StatusTooManyRequests || eb.Code != api.CodeBusy || !strings.Contains(eb.Error, "scheduler's files") {
+		t.Errorf("%d %+v", resp.StatusCode, eb)
+	}
+	if n := len(eng.Leases().Leases); n != core.MaxLeases {
+		t.Errorf("%d leases, want %d", n, core.MaxLeases)
+	}
+}
+
+// rawLease opens a lease request by hand, so the body can be sent in odd ways.
+func rawLease(t *testing.T, ts *httptest.Server, head, body string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("POST /v1/leases HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" + head + "\r\n" + body)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// A body that never ends (chunked, no last chunk) must not leave the lease held after the client is gone: the hub reads
+// the whole body before it opens the lease, or does not wait for the end of it at all.
+func TestUnterminatedBodyDoesNotLeakALease(t *testing.T) {
+	eng, ts := fairHub(t)
+	body, _ := json.Marshal(heavyReq())
+	conn := rawLease(t, ts, "Transfer-Encoding: chunked\r\n", fmt.Sprintf("%x\r\n%s\r\n", len(body), body))
+	time.Sleep(300 * time.Millisecond)
+	if n := len(eng.Leases().Leases); n != 0 {
+		t.Fatalf("%d lease(s) opened before the request body ended", n)
+	}
+	conn.Close()
+	time.Sleep(1500 * time.Millisecond)
+	if n := len(eng.Leases().Leases); n != 0 {
+		t.Errorf("%d lease(s) held 1.5 s after the client's connection closed", n)
+	}
+}
+
+// The same with a body padded with white space after the request, past what the decoder's first read takes.
+func TestPaddedBodyDoesNotLeakALease(t *testing.T) {
+	eng, ts := fairHub(t)
+	body, _ := json.Marshal(heavyReq())
+	b := string(body) + strings.Repeat(" ", 8192)
+	conn := rawLease(t, ts, "Content-Length: "+strconv.Itoa(len(b))+"\r\n", b)
+	untilLeases(t, eng, 1)
+	conn.Close()
+	time.Sleep(1500 * time.Millisecond)
+	if n := len(eng.Leases().Leases); n != 0 {
+		t.Errorf("%d lease(s) held 1.5 s after the client's connection closed", n)
+	}
+}
+
 // What the lease stream needs from the wire: an abrupt close of the connection (a killed client) frees the lease too.
 func TestKilledClientFreesTheLease(t *testing.T) {
 	eng, ts := fairHub(t)

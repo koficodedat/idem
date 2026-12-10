@@ -28,8 +28,9 @@ type Engine interface {
 	Place(id string) int
 	// Queue is the waiting runs in the order they start, their places and the known expected waits.
 	Queue() (queued []api.Run, place map[string]int, wait map[string]time.Duration)
-	// OpenLease registers a host command's lease (core.Engine.OpenLease); the caller closes it.
-	OpenLease(req api.LeaseRequest, repo api.RepoRef) *core.Lease
+	// AcquireLease registers a host command's lease (core.Engine.AcquireLease), or fails with core.ErrTooManyLeases; the
+	// caller closes it.
+	AcquireLease(req api.LeaseRequest, repo api.RepoRef) (*core.Lease, error)
 	// Leases lists the open leases and who asked since the hub started.
 	Leases() api.LeaseList
 }

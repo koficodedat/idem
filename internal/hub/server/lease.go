@@ -88,7 +88,11 @@ func (s *Server) openLease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "", "streaming is not supported here")
 		return
 	}
-	l := s.o.Engine.OpenLease(req, s.leaseRepo(r.Context(), req.Cwd))
+	l, err := s.o.Engine.AcquireLease(req, s.leaseRepo(r.Context(), req.Cwd))
+	if err != nil {
+		writeError(w, http.StatusTooManyRequests, api.CodeBusy, err.Error())
+		return
+	}
 	defer l.Close()
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")

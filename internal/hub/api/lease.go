@@ -30,6 +30,8 @@ const (
 const (
 	LeaseQueuedEvent  = "queued"
 	LeaseGrantedEvent = "granted"
+	// LeaseEndEvent says the hub lets go of the lease (a hub that drains could send it). A client that sees it asks again.
+	LeaseEndEvent = "end"
 )
 
 // LeaseRequest is the holder's own account of itself. The hub does not trust it for anything but display and order:

@@ -64,6 +64,7 @@ const (
 	CodeDraining   = "draining"
 	CodeUnknownRun = "unknown-run"
 	CodeBadRequest = "bad-request"
+	CodeBusy       = "busy" // the hub holds as many leases as it takes
 )
 
 // Refusal is an error that says a submission cannot become a run, and why. The hook turns it into exit 2 with the

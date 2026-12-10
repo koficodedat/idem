@@ -1,6 +1,8 @@
 package core_test
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -24,6 +26,18 @@ func isReady(l *core.Lease) bool {
 	default:
 		return false
 	}
+}
+
+// priorTurn gives repo a heavy turn through a lease that is closed at once, so its last turn is on the books and older
+// than what follows.
+func (g *gateRig) priorTurn(repo string) {
+	g.t.Helper()
+	l := g.eng.OpenLease(heavyReq("lock earlier", "0.5.0"), repoRef(repo))
+	if !isReady(l) {
+		g.t.Fatal("the prior turn was not granted")
+	}
+	l.Close()
+	g.clock.Advance(time.Second)
 }
 
 func (g *gateRig) leaseWaiting(n int) {
@@ -66,6 +80,7 @@ func TestClosingALeaseFreesTheLaneAndIsRepeatable(t *testing.T) {
 // The lease and the hub's runs share one order: after alpha had the lane, beta's lease goes before alpha's next run.
 func TestHeavyLeaseIsOrderedWithRunsByFairShare(t *testing.T) {
 	g := newGateRig(t, fairSet)
+	g.priorTurn("beta") // beta's last turn is older than alpha's
 	g.submit(sub("x", "bx", "x"))
 	g.grantedIs("x")
 	g.submit(sub("a2", "b2", "a2"))
@@ -90,6 +105,50 @@ func TestHeavyLeaseIsOrderedWithRunsByFairShare(t *testing.T) {
 	l.Close()
 	g.grantedIs("x", "a2")
 	g.w.let("a2")
+}
+
+// The places shown to a run and to a lease come from the order the turns are given in: a lease queued ahead of a run
+// counts in the run's place, and the run's place counts the lease.
+func TestRunPlaceCountsAQueuedLeaseAheadOfIt(t *testing.T) {
+	g := newGateRig(t, fairSet)
+	g.priorTurn("beta")
+	x := g.submit(sub("x", "bx", "x"))
+	g.grantedIs("x")
+	a2 := g.submit(sub("a2", "b2", "a2"))
+	g.waitingFor(1)
+	l := g.eng.OpenLease(heavyReq("lock e2e", "0.5.0"), repoRef("beta")) // alpha had the last turn: beta's lease is next
+	defer l.Close()
+	if got := l.Info().Place; got != 1 {
+		t.Errorf("the lease's place is %d, want 1", got)
+	}
+	if got := g.eng.Place(a2.ID); got != 2 {
+		t.Errorf("run a2's place is %d, want 2 (the lease goes first)", got)
+	}
+	queued, place, _ := g.eng.Queue()
+	if place[a2.ID] != 2 {
+		t.Errorf("Queue says place %v for a2 (queued %d), want 2", place, len(queued))
+	}
+	g.w.let("x")
+	<-l.Ready()
+	if got := g.eng.Place(a2.ID); got != 1 {
+		t.Errorf("with the lease holding the lane a2's place is %d, want 1", got)
+	}
+	_ = x
+}
+
+// The expected wait of a run is not guessed while a lease holds or waits for the lane: its time is unknown.
+func TestNoExpectedWaitWhileALeaseHoldsTheLane(t *testing.T) {
+	r := fairRig(t, 1, alphaHistory)
+	r.submit(branchSub("s1"))
+	s2 := r.submit(branchSub("s2"))
+	if _, _, wait := r.eng.Queue(); len(wait) == 0 {
+		t.Fatal("the rig shows no expected wait even without a lease")
+	}
+	l := r.eng.OpenLease(heavyReq("lock e2e", "0.5.0"), repoRef("beta"))
+	defer l.Close()
+	if _, _, wait := r.eng.Queue(); len(wait) != 0 {
+		t.Errorf("waits %v shown for run %s with a lease on the lane", wait, s2.ID)
+	}
 }
 
 // A repo that just held a lease goes behind another repo's waiting run.
@@ -149,6 +208,86 @@ func TestLeaseOnAHubWithoutALaneIsGrantedAtOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The number of open leases is bounded: the hub refuses the next one with an error the client answers by using the files.
+func TestOpenLeasesAreCapped(t *testing.T) {
+	g := newGateRig(t, fairSet)
+	var open []*core.Lease
+	for i := 0; i < core.MaxLeases; i++ {
+		l, err := g.eng.AcquireLease(lightReq(), repoRef("alpha"))
+		if err != nil {
+			t.Fatalf("lease %d: %v", i, err)
+		}
+		open = append(open, l)
+	}
+	if _, err := g.eng.AcquireLease(lightReq(), repoRef("alpha")); !errors.Is(err, core.ErrTooManyLeases) {
+		t.Fatalf("the lease past the cap: %v", err)
+	}
+	open[0].Close()
+	l, err := g.eng.AcquireLease(lightReq(), repoRef("alpha"))
+	if err != nil {
+		t.Fatalf("after one was freed: %v", err)
+	}
+	l.Close()
+	for _, o := range open[1:] {
+		o.Close()
+	}
+}
+
+func lightReq() api.LeaseRequest {
+	return api.LeaseRequest{Command: "lock x", Cwd: "/w/x", Class: api.LeaseLight, Version: "0.5.0"}
+}
+
+// What the hub remembers about who asked is bounded, however many repos and versions come.
+func TestWhatTheHubRemembersOfLeasesIsBounded(t *testing.T) {
+	g := newGateRig(t, fairSet)
+	for i := 0; i < 3*core.MaxTracked; i++ {
+		req := heavyReq("lock x", fmt.Sprintf("0.%d.0", i))
+		g.eng.OpenLease(req, api.RepoRef{CommonDir: fmt.Sprintf("/w/r%d/.git", i), Name: "r"}).Close()
+		g.clock.Advance(time.Second)
+	}
+	got := g.eng.Leases()
+	if len(got.Seen) > core.MaxTracked {
+		t.Errorf("%d versions remembered, cap %d", len(got.Seen), core.MaxTracked)
+	}
+	if n := g.eng.TrackedRepos(); n > core.MaxTracked {
+		t.Errorf("%d repos remembered, cap %d", n, core.MaxTracked)
+	}
+}
+
+// Entries older than the window are forgotten, so a long-running hub does not keep every directory it ever saw.
+func TestOldLeaseHistoryIsForgotten(t *testing.T) {
+	g := newGateRig(t, fairSet)
+	g.eng.OpenLease(heavyReq("lock x", "0.4.0"), repoRef("alpha")).Close()
+	g.clock.Advance(15 * 24 * time.Hour)
+	g.eng.OpenLease(heavyReq("lock x", "0.5.0"), repoRef("beta")).Close()
+	for _, s := range g.eng.Leases().Seen {
+		if s.Version == "0.4.0" {
+			t.Errorf("a version last seen 15 days ago is still counted: %+v", s)
+		}
+	}
+	if n := g.eng.TrackedRepos(); n != 1 {
+		t.Errorf("%d repos remembered, want only the one seen today", n)
+	}
+}
+
+// A directory the hub has never seen does not jump ahead of a repo that just had a turn: it counts as having had its turn
+// when it first asked. Someone who asks from a new directory each time gets no better place for it.
+func TestANewDirectoryDoesNotJumpTheLine(t *testing.T) {
+	g := newGateRig(t, fairSet)
+	g.submit(sub("x", "bx", "x"))
+	g.grantedIs("x")
+	g.submit(sub("a2", "b2", "a2"))
+	g.waitingFor(1)
+	l := g.eng.OpenLease(heavyReq("lock e2e", "0.5.0"), repoRef("fresh"))
+	defer l.Close()
+	if got := l.Info().Place; got != 2 {
+		t.Errorf("the lease from a new directory is at place %d, want 2: alpha's waiting run had its last turn earlier", got)
+	}
+	g.w.let("x")
+	g.grantedIs("x", "a2")
+	g.w.let("a2")
 }
 
 func TestLeasesListHolderInfoAndCountVersions(t *testing.T) {

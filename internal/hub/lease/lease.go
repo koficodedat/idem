@@ -185,7 +185,14 @@ func (h *holding) watch(ctx context.Context, s *client.LeaseStream) {
 	defer close(h.done)
 	told := false
 	for {
-		_, _, _ = s.Next() // nothing follows `granted`: this returns when the stream ends
+		// Nothing is expected after `granted`. A frame this client does not know is from a newer hub and is skipped; only
+		// the end of the stream, an error or an explicit `end` frame means the hub let go of the lease.
+		for {
+			name, _, err := s.Next()
+			if err != nil || name == api.LeaseEndEvent {
+				break
+			}
+		}
 		s.Close()
 		if ctx.Err() != nil {
 			return

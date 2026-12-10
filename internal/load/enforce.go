@@ -125,6 +125,13 @@ func (m *Monitor) queueCtx(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(ctx, m.queueLimit())
 }
 
+// leaseCtx bounds a wait at the hub by the same limit as the store's: limits.queue, else DefaultQueue, in enforce and in
+// observe alike (observe's store path never waits, but the hub's line must not hold a command for hours). A hub run
+// (NoQueueLimit) has no limit.
+func (m *Monitor) leaseCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return m.queueCtx(ctx)
+}
+
 // admission is how a job got the machine in enforce: its lease, how long it queued, the Docker VM's size and the
 // decision that admitted it, the IDEM_CPUS its steps get (a container job), and what it last waited for. On a refusal
 // only waitedFor is set.
@@ -140,7 +147,7 @@ type admission struct {
 // admit waits for room for a job in its lane, up to the queue limit (design §4.8.3): memory and, for a heavy job, the
 // heavy slot; no CPU reading. wait receives why the job is waiting.
 func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, lane sched.Lane, ask sched.Pool, wait func(string)) (admission, error) {
-	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job}
+	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job, Version: m.Idem}
 	started := m.now()
 	qctx, cancel := m.queueCtx(ctx)
 	defer cancel()

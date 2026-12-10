@@ -8,10 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/client"
 	"github.com/koficodedat/idem/internal/hub/connect"
 	"github.com/koficodedat/idem/internal/hub/service"
+	"github.com/koficodedat/idem/internal/lock"
 )
 
 // Thresholds of the run checks (plan 8): a final result that stays unposted this long, and a queue that stands still
@@ -28,11 +31,16 @@ type hubDoctorEnv struct {
 	Opts     client.Options // how to reach the hub
 	Repo     string         // a checkout of the repo being checked
 	Now      func() time.Time
+	// StateDir and LockDir are where the scheduler's files and the machine-wide locks are, and Alive says whether a
+	// record's holder still is, for the old-store check (doctor_store.go). Alive may be nil.
+	StateDir, LockDir string
+	Alive             lock.Alive
 }
 
 func defaultHubDoctorEnv(repo string) hubDoctorEnv {
 	o, _ := connect.Options() // a bad state dir shows up as a failed connection below
-	return hubDoctorEnv{Platform: connect.Platform(), Tmp: os.TempDir(), Opts: o, Repo: repo, Now: time.Now}
+	return hubDoctorEnv{Platform: connect.Platform(), Tmp: os.TempDir(), Opts: o, Repo: repo, Now: time.Now,
+		StateDir: app.StateDir(), LockDir: LockDir(), Alive: HolderAlive(&docker.CLI{})}
 }
 
 func problem(what, why, fix string) check { return check{what: what, problem: why, fix: fix} }
@@ -44,6 +52,9 @@ func note(what string) check              { return check{ok: true, note: true, w
 // skipped.
 func hubChecks(ctx context.Context, env hubDoctorEnv) []check {
 	out := serviceChecks(env)
+	if env.StateDir != "" { // reads files only, so it does not need the hub
+		out = append(out, oldStoreChecks(env)...)
+	}
 	c, res, err := client.Connect(ctx, env.Opts)
 	if err != nil {
 		return append(out, hubDownCheck(err))
@@ -57,9 +68,9 @@ func hubChecks(ctx context.Context, env hubDoctorEnv) []check {
 	return append(out, runChecks(ctx, env, c)...)
 }
 
-// leaseChecks counts the leases the hub granted to an idem older than its own since it started. They show a binary
-// that still asks for leases in the old way, which keeps the old scheduler files in use (plan 12.1). A hub that does not
-// know leases says nothing here.
+// leaseChecks counts the leases the hub granted to an idem older than its own since it started: a lease-speaking idem that
+// has not been upgraded along with the hub. It says nothing of idem 0.4 to 0.6, which never ask the hub for a lease; the
+// old-store lines (oldStoreChecks) are what see those. A hub that does not know leases says nothing here.
 func leaseChecks(ctx context.Context, c *client.Client) []check {
 	l, err := c.Leases(ctx)
 	if err != nil {

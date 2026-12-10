@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/userconfig"
@@ -121,6 +122,65 @@ func TestCancelledHubWaitEndsEnter(t *testing.T) {
 	}
 	if n := len(m.Store.Leases()); n != 0 {
 		t.Errorf("%d store leases left", n)
+	}
+}
+
+// busyHub is a hub whose heavy lane someone else holds: Lease waits until its ctx ends, as lease.Gate does.
+type busyHub struct{}
+
+func (busyHub) Lease(ctx context.Context, _ string, _ sched.Lane, _ int64, _ func(string)) (func(), error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// In enforce the hub wait is bounded by the same queue limit as the store's, and ends as the store's does: a BusyError
+// (exit 3), never a hang.
+func TestHubWaitIsBoundedByTheQueueLimitInEnforce(t *testing.T) {
+	m := quick(t, newMon(t, oneAtATime, nil))
+	m.Mode, m.Queue, m.Leaser = userconfig.Enforce, 200*time.Millisecond, busyHub{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	s, err := m.Enter(ctx, heavyOne("e2e"), true, nil)
+	var busy *BusyError
+	if !errors.As(err, &busy) || s != nil {
+		t.Fatalf("slot %v, err %v: want a BusyError", s, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("the 200ms queue limit ended the hub wait after %v", d)
+	}
+	if n := len(m.Store.Leases()); n != 0 {
+		t.Errorf("%d store leases left", n)
+	}
+}
+
+// In observe the hub wait is bounded too (limits.queue, else 15 min), and then the job goes on with the files alone.
+func TestHubWaitIsBoundedInObserveAndFallsBackToTheFiles(t *testing.T) {
+	m := quick(t, newMon(t, oneAtATime, nil))
+	m.Queue, m.Leaser = 200*time.Millisecond, busyHub{}
+	start := time.Now()
+	s, err := m.Enter(context.Background(), heavyOne("e2e"), true, nil)
+	if err != nil || s == nil {
+		t.Fatalf("slot %v, err %v: observe goes on without the hub", s, err)
+	}
+	defer s.Done(JobEnd{OK: true})
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("the hub wait took %v", d)
+	}
+	if ls := m.Store.Leases(); len(ls) != 1 {
+		t.Errorf("store leases %+v: the job must still be counted", ls)
+	}
+}
+
+// A hub run has no push to hold up: no limit.
+func TestHubWaitHasNoLimitWithNoQueueLimit(t *testing.T) {
+	m := quick(t, newMon(t, oneAtATime, nil))
+	m.Mode, m.Queue, m.NoQueueLimit, m.Leaser = userconfig.Enforce, 50*time.Millisecond, true, busyHub{}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	_, err := m.Enter(ctx, heavyOne("e2e"), true, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err %v: only the caller's ctx may end the wait", err)
 	}
 }
 

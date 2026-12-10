@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -299,6 +300,99 @@ func TestFallbackWhenTheHubIsNotUsable(t *testing.T) {
 			t.Errorf("said %v", n.all())
 		}
 	})
+}
+
+// A frame the client does not know, after `granted`, is not the end of the lease: a newer hub may send more. Only the end
+// of the stream (or an explicit `end` frame) is.
+func TestUnknownFramesAfterGrantedDoNotEndTheLease(t *testing.T) {
+	sock := sockIn(t)
+	var mu sync.Mutex
+	asked := 0
+	hold := make(chan struct{})
+	serve(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/hello" {
+			_ = json.NewEncoder(w).Encode(api.Hello{Proto: api.Proto, Version: "0.5.0"})
+			return
+		}
+		mu.Lock()
+		asked++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		l, _ := json.Marshal(api.Lease{ID: "l-1", State: api.LeaseGranted})
+		_, _ = w.Write([]byte("event: granted\ndata: " + string(l) + "\n\n"))
+		fl.Flush()
+		_, _ = w.Write([]byte("event: from-the-future\ndata: {\"x\":1}\n\n"))
+		fl.Flush()
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+	}))
+	defer close(hold)
+	var n notes
+	g := Open(context.Background(), opts(sock, &n))
+	release, err := g.Lease(context.Background(), "e2e", sched.Heavy, 0, nil)
+	if err != nil || release == nil {
+		t.Fatalf("lease: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // many retry periods
+	mu.Lock()
+	got := asked
+	mu.Unlock()
+	if got != 1 || len(n.all()) != 0 {
+		t.Errorf("the hub was asked %d times and the person told %v: an unknown frame ended the lease", got, n.all())
+	}
+	release()
+}
+
+// The hub goes away while the command waits for its turn: nothing has started, so the caller is told once and goes on with
+// the file queue.
+func TestHubDyingBeforeTheGrantFallsBackToTheFiles(t *testing.T) {
+	h := hubrig.Start(t, hubrig.Options{Fair: true})
+	holder := h.Engine.OpenLease(api.LeaseRequest{Command: "lock x", Cwd: "/w/x", Class: api.LeaseHeavy, Version: "0.5.0"}, api.RepoRef{CommonDir: "/w/x/.git", Name: "x"})
+	defer holder.Close()
+	var n notes
+	g := Open(context.Background(), opts(h.Sock, &n))
+	type res struct {
+		rel func()
+		err error
+	}
+	got := make(chan res, 1)
+	go func() { r, err := g.Lease(context.Background(), "e2e", sched.Heavy, 0, nil); got <- res{r, err} }()
+	until(t, "the lease to queue", 2*time.Second, func() bool { _, w := h.Engine.HeavyLane(); return len(w) == 1 })
+	h.Stop()
+	select {
+	case r := <-got:
+		if r.rel != nil || r.err != nil {
+			t.Errorf("release %v, err %v: want nil, nil (the file queue)", r.rel != nil, r.err)
+		}
+		if msgs := n.all(); len(msgs) != 1 || !strings.Contains(msgs[0], "file queue") {
+			t.Errorf("the person was told %v, want one line about the file queue", msgs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Lease did not return after the hub stopped")
+	}
+}
+
+// A hub that is full (429) is one more way the hub is not usable: the files take over, silently.
+func TestHubAtItsCapLeavesTheCallerOnTheFiles(t *testing.T) {
+	sock := sockIn(t)
+	serve(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/hello" {
+			_ = json.NewEncoder(w).Encode(api.Hello{Proto: api.Proto, Version: "0.5.0"})
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(api.ErrorBody{Error: "full", Code: api.CodeBusy})
+	}))
+	var n notes
+	g := Open(context.Background(), opts(sock, &n))
+	release, err := g.Lease(context.Background(), "e2e", sched.Heavy, 0, nil)
+	if err != nil || release != nil || len(n.all()) != 0 {
+		t.Errorf("release %v, err %v, said %v", release != nil, err, n.all())
+	}
 }
 
 func serve(t *testing.T, sock string, h http.Handler) {

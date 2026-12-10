@@ -224,8 +224,18 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	var h *sched.Handle
 	var err error
 	if m.Leaser != nil { // before the store: the hub's order comes first, as a run's turn does
-		rel, lerr := m.Leaser.Lease(ctx, job.Name, lane, ask.Mem, wait)
-		if lerr != nil {
+		lctx, lcancel := m.leaseCtx(ctx)
+		hubStart := m.now()
+		rel, lerr := m.Leaser.Lease(lctx, job.Name, lane, ask.Mem, wait)
+		ranOut := ctx.Err() == nil && errors.Is(lctx.Err(), context.DeadlineExceeded)
+		lcancel() // a granted lease does not depend on lctx
+		switch {
+		case lerr != nil && ranOut && m.Enforcing():
+			// The same refusal the store's queue limit gives (exit 3), not a hang behind the hub's line.
+			return nil, m.newBusy(m.now().Sub(hubStart), "waiting for the hub's turn on the heavy lane")
+		case lerr != nil && ranOut:
+			rel = nil // observe: the hub's line was too long to wait for; the job goes on with the files alone
+		case lerr != nil:
 			return nil, lerr
 		}
 		if rel != nil {
@@ -279,7 +289,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		if have {
 			capCPU = sched.LaneCap(last, m.ceiling()*100)
 		}
-		who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}
+		who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name, Version: m.Idem}
 		if h, err = m.Store.RegisterLane(who, place, lane, ask.Mem, capCPU); err != nil {
 			s.giveBackTurn()
 			return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run

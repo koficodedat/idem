@@ -151,7 +151,7 @@ func newLock() *cobra.Command {
 			child.Stdin, child.Stdout, child.Stderr = os.Stdin, cmd.OutOrStdout(), cmd.ErrOrStderr()
 			child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			// A plain lock takes the light lane, --heavy the heavy one (design §4.8.7); neither learns it from history.
-			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd), Heavy: opts.Heavy}
+			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd), Heavy: opts.Heavy, Version: version.Version}
 			job := &config.Job{Name: name, Heavy: &opts.Heavy}
 			if cmd.Flags().Changed("cpu") || cmd.Flags().Changed("mem") {
 				w := &config.Weight{Mem: load.DefaultWeight.Mem}

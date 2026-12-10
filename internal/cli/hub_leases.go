@@ -74,8 +74,8 @@ func dash(s string) string {
 }
 
 // seenText says who has asked for leases since the hub started, and how many of those came from an idem older than the
-// hub's own. The count is the precondition for dropping the old scheduler files (plan 12.1); it begins again when the hub
-// restarts, so the hub's log is the longer record.
+// hub's own. It sees only idem versions that ask the hub for leases (0.7.0 on), so it is not the check for dropping the
+// old scheduler files; `idem doctor` reads that from the files (doctor_store.go). It begins again when the hub restarts.
 func seenText(l api.LeaseList) string {
 	if len(l.Seen) == 0 {
 		return ""

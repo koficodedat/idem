@@ -1398,10 +1398,21 @@ finished run returns at once. With no `--timeout` it waits as long as it takes; 
 10 minutes passes `--timeout 9m`. A held push exits 0, 1 or 3 by the same rules.
 
 **Not built yet.** The pieces below are planned and do not exist: removing the scheduler's tickets, `admit.lock`,
-`last-admit*`, presample sharing and the 0.3 lease reading, which waits until no idem older than the lease protocol has
-asked for 14 days (the version counts above are how that is read; they begin again when the hub restarts, so keep the
-hub's log too; an idem that never asks the hub shows in neither, only in `idem load`); remote workers; reaching the run
-page from another device.
+`last-admit*`, presample sharing and the 0.3 lease reading, which waits until no idem older than 0.7.0 has used the
+files for 14 days. The hub cannot see that: idem 0.4 to 0.6 never ask it for a lease, so the lease counts above (which
+also begin again when the hub restarts) miss exactly the binaries that matter. `idem doctor` reads it from the files
+instead, read-only: the idem version on each job line of the metrics log for the last 14 days, and the version on the
+lease, ticket and lock records that are alive now (a record with no version comes from an idem older than the field).
+It prints the oldest idem seen with its count and a line `safe to remove the old store: yes` or `no`; that line is the
+gate for removing the store. Nothing to read counts as no. Remote workers; reaching the run page from another device.
+
+The hub keeps its lease memory bounded. At most 128 leases are open; a request past that gets 429 and the command uses
+the files, as with no hub. The last-turn time of each repo and the count of each idem version are kept for 14 days, at
+most 256 of each. A directory the hub has not seen counts as having had its turn when it first asked, so asking from a
+new directory each time buys no better place in line. The wait for a lease is bounded like any queue wait: under
+`scheduler: enforce` by `limits.queue` (exit 3 when it runs out), in `observe` by `limits.queue` or 15 minutes and then
+the file path. Places and expected waits shown for runs count the waiting leases, in the order the turns are given, and
+no wait is guessed while a lease holds or waits for the lane.
 
 See §2 for the push flow, §4.8 for admission, §7.3 for how verify reads `pending` and `error`.
 
