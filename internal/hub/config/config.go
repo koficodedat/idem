@@ -32,6 +32,9 @@ const (
 	DefaultAging       = policy.DefaultAging
 	MinAging           = time.Minute
 	MaxAging           = 72 * time.Hour
+	DefaultPagePort    = 7717
+	MinPagePort        = 1024 // below it a port needs privileges
+	MaxPagePort        = 65535
 )
 
 // Config is the parsed hub.yml.
@@ -43,11 +46,24 @@ type Config struct {
 	KeepDays    int    // finished runs older than this are forgotten (run files and event logs)
 	// Aging is how long a normal run waits before it goes ahead of fair share. Only `policy: fair` reads it.
 	Aging time.Duration
+	// Page is the read-only run page on 127.0.0.1 (slice 2b). PagePort is its port. With the page off, no status
+	// links to it.
+	//
+	// The page has no login of its own: anyone who can open a connection to 127.0.0.1 on this machine can read it. On a
+	// machine with other users, turn it off (page: false) or set PageToken.
+	Page     bool
+	PagePort int
+	// PageToken makes the hub write a random token to <state>/page-token (0600) and the page ask for it (design 4.10).
+	PageToken bool
+	// PRComment posts one comment on the pull request of a commit whose run failed, naming the failed jobs. Off by
+	// default.
+	PRComment bool
 }
 
 // Defaults is the config of a machine with no file.
 func Defaults() Config {
-	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFair, KeepDays: DefaultKeepDays, Aging: DefaultAging}
+	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFair, KeepDays: DefaultKeepDays, Aging: DefaultAging,
+		Page: true, PagePort: DefaultPagePort}
 }
 
 // Settings turns the config into the knobs the engine takes.
@@ -55,7 +71,7 @@ func (c Config) Settings() policy.Settings {
 	return policy.Settings{Cap: c.Concurrency, KeepRunning: c.KeepRunning, Fair: c.Policy == PolicyFair, Aging: c.Aging}
 }
 
-var knownKeys = []string{"aging", "concurrency", "keep-days", "keep-running", "notify", "policy"}
+var knownKeys = []string{"aging", "concurrency", "keep-days", "keep-running", "notify", "page", "page-port", "page-token", "policy", "pr-comment"}
 
 // Parse decodes strictly. A key left out takes its default; a key that is not known, or a value of the wrong kind,
 // is an error that names it.
@@ -116,6 +132,10 @@ func apply(c Config, m map[string]any) (Config, error) {
 		{"policy", func(v any) error { return setPolicy(&c.Policy, v) }},
 		{"aging", func(v any) error { return setAging(&c.Aging, v) }},
 		{"keep-days", func(v any) error { return setKeepDays(&c.KeepDays, v) }},
+		{"page", func(v any) error { return setBool(&c.Page, v) }},
+		{"page-port", func(v any) error { return setPagePort(&c.PagePort, v) }},
+		{"page-token", func(v any) error { return setBool(&c.PageToken, v) }},
+		{"pr-comment", func(v any) error { return setBool(&c.PRComment, v) }},
 	} {
 		v, ok := m[f.key]
 		if !ok {
@@ -144,6 +164,15 @@ func setConcurrency(dst *int, v any) error {
 	}
 	if n < 1 || n > MaxConcurrency {
 		return fmt.Errorf("%d is not between 1 and %d", n, MaxConcurrency)
+	}
+	*dst = n
+	return nil
+}
+
+func setPagePort(dst *int, v any) error {
+	n, ok := v.(int)
+	if !ok || n < MinPagePort || n > MaxPagePort {
+		return fmt.Errorf("%v is not a whole number between %d and %d", v, MinPagePort, MaxPagePort)
 	}
 	*dst = n
 	return nil

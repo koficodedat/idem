@@ -102,6 +102,7 @@ type hub struct {
 	dir    string
 	o      Options
 	worker *hubtest.Worker
+	gh     *hubtest.GitHub
 	pins   *fakePins
 	log    *syncBuf
 	cancel context.CancelFunc
@@ -125,9 +126,11 @@ func shortDir(t *testing.T) string {
 
 func newHub(t *testing.T) *hub {
 	t.Helper()
-	h := &hub{t: t, dir: shortDir(t), worker: hubtest.NewWorker(), pins: &fakePins{}, log: &syncBuf{}}
+	h := &hub{t: t, dir: shortDir(t), worker: hubtest.NewWorker(), pins: &fakePins{}, log: &syncBuf{}, gh: &hubtest.GitHub{}}
+	cfg := config.Defaults()
+	cfg.Page = false // a test that wants the run page turns it on with a port of its own
 	h.o = Options{
-		StateDir: h.dir, Config: config.Defaults(), Worker: h.worker, Poster: &hubtest.GitHub{},
+		StateDir: h.dir, Config: cfg, Worker: h.worker, Poster: h.gh,
 		Resolver: fakeResolver{}, Pins: h.pins, Version: "0.5.0", Binary: "/opt/homebrew/bin/idem",
 		Log: h.log, Exit: func(int) {}, TermDrain: 2 * time.Second, DrainPoll: 5 * time.Millisecond,
 		Pulse: 10 * time.Millisecond, Watchdog: time.Minute,

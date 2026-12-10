@@ -143,6 +143,23 @@ func (v *view) Started() {
 	v.e.report(v.e.handle(policy.Started{RunID: v.id}))
 }
 
+// LogDir keeps the run's log directory on the run file. A failure is reported and the run goes on: the logs are only
+// harder to find.
+func (v *view) LogDir(dir string) {
+	v.e.mu.Lock()
+	defer v.e.mu.Unlock()
+	r, ok := v.e.runs[v.id]
+	if !ok || r.LogDir == dir {
+		return
+	}
+	r.LogDir = dir
+	if err := v.e.o.Store.Save(r); err != nil {
+		v.e.report(fmt.Errorf("save run %s: %w", r.ID, err))
+		return
+	}
+	v.e.runs[r.ID] = r
+}
+
 func (v *view) Progress(text string) {
 	v.e.event(api.Event{Time: v.e.now(), RunID: v.id, Kind: api.EventJob, Text: text})
 }

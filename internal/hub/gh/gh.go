@@ -56,6 +56,12 @@ type Options struct {
 	StateDir string
 	// Log receives what the rerun says ("reran failed ci.yml run 5"); default none.
 	Log io.Writer
+	// PRComment makes the poster comment on the open pull requests of a commit after it posts the commit's final failure
+	// (hub.yml: pr-comment). Default off. See comment.go.
+	PRComment bool
+	// CommentBackoff is the wait before the second try of a comment, doubled before the third; default 1 s. See
+	// comment.go.
+	CommentBackoff time.Duration
 }
 
 // Poster implements core.Poster.
@@ -125,7 +131,7 @@ func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
 	err = p.underPostLock(e, func(st *record.Store) error {
 		var perr error
 		res, perr = pr.PostIfChanged(ctx, poster.Post{Owner: e.Owner, Repo: e.Repo, Sha: e.Sha, State: string(e.State),
-			Description: status.Describe(e.Tree, e.Text)})
+			Description: status.Describe(e.Tree, e.Text), TargetURL: e.TargetURL})
 		if perr == nil && st != nil {
 			p.remember(st, e)
 		}
@@ -135,6 +141,9 @@ func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
 		return answer(err)
 	}
 	p.repairAfter(e, gh)
+	if p.wantsComment(e) {
+		p.comment(ctx, gh, login, e) // best effort: it never keeps the status from counting as delivered
+	}
 	if res.Posted {
 		return http.StatusCreated, nil
 	}

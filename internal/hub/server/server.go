@@ -61,6 +61,10 @@ type Options struct {
 	PID       int
 	Checks    func() []api.Check // the self-check slot of hello; nil: none
 	Poll      time.Duration      // how often an event stream looks for news; default 250 ms
+	// PageURL and PageToken are what hello says about the run page: its origin, empty when it is not bound, and whether
+	// it asks for a token.
+	PageURL   string
+	PageToken bool
 }
 
 // Server serves the API. Build it with New.

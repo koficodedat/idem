@@ -95,7 +95,7 @@ func (e *Engine) postShown(run api.Run, kind api.PostKind, text string) (bool, e
 	if run.Class == api.ClassReuse {
 		return false, nil
 	}
-	es := entriesFor(run, kind, api.PostPending, text, targets(run))
+	es := e.linked(run, entriesFor(run, kind, api.PostPending, text, targets(run)))
 	shown := true
 	if e.o.Settings.Fair { // progress: only what is new, numbered, and bounded (progress.go)
 		var err error
@@ -132,10 +132,24 @@ func (e *Engine) postQueued(run api.Run) error {
 // postFinal queues the run's final status. Writing it twice is harmless (same ids). A run with nothing to post to
 // is done at once.
 func (e *Engine) postFinal(run api.Run) error {
-	if err := e.enqueue(entriesFor(run, api.PostFinal, finalState(run.Outcome), run.Detail, finalTargets(run))); err != nil {
+	es := e.linked(run, entriesFor(run, api.PostFinal, finalState(run.Outcome), run.Detail, finalTargets(run)))
+	if err := e.enqueue(es); err != nil {
 		return err
 	}
 	return e.completeIfDelivered(run.ID)
+}
+
+// linked puts the run page's link on the entries, when the page is on. The link is stored with the entry: one that waits
+// in the outbox across a restart of the hub is delivered with the address it was made with, which may be a port this
+// hub no longer holds (page-port changed, or the page is off now). That is accepted: a status is a record of its time.
+func (e *Engine) linked(run api.Run, es []api.OutboxEntry) []api.OutboxEntry {
+	if e.o.PageURL == nil {
+		return es
+	}
+	for i := range es {
+		es[i].TargetURL = e.o.PageURL(run.ID)
+	}
+	return es
 }
 
 // enqueue writes the entries. A newer run's post may retire an older run's final post; that run can then end.

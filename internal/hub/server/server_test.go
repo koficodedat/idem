@@ -27,6 +27,25 @@ func TestHello(t *testing.T) {
 	}
 }
 
+// The run page's address and whether it asks for a token are the hub's to say: a client must not guess them from hub.yml,
+// which the running hub may have read differently (a port that was taken, a token that could not be written).
+func TestHelloSaysWhereThePageIs(t *testing.T) {
+	r := newRig(t)
+	h := decode[api.Hello](t, r.call("GET", "/v1/hello", nil))
+	if h.PageURL != "" || h.PageToken {
+		t.Errorf("a hub with no page said %q, token %v", h.PageURL, h.PageToken)
+	}
+	r.srv.o.PageURL, r.srv.o.PageToken = "http://127.0.0.1:7717", true
+	rec := r.call("GET", "/v1/hello", nil)
+	h = decode[api.Hello](t, rec)
+	if h.PageURL != "http://127.0.0.1:7717" || !h.PageToken {
+		t.Errorf("hello: %+v", h)
+	}
+	if strings.Contains(rec.Body.String(), "token\":\"") {
+		t.Errorf("hello carries a token value: %s", rec.Body)
+	}
+}
+
 func TestSubmitAcceptsAndPins(t *testing.T) {
 	r := newRig(t)
 	resp := r.submit(shaA, "feature-x")

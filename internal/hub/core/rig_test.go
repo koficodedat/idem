@@ -48,6 +48,8 @@ type rig struct {
 	hist   func() policy.History // the metrics log for the expected wait; nil: none
 	ended  func(api.Run)         // OnEnded; nil: none
 	custom core.Worker           // replaces the scripted worker when set
+	// pageURL is the run page's link for a run; nil: no page.
+	pageURL func(runID string) string
 
 	mu   sync.Mutex
 	errs []error
@@ -77,7 +79,7 @@ func (r *rig) newEngine(s core.Store) *core.Engine {
 	}
 	return core.New(core.Options{
 		Store: s, Worker: w, Poster: r.gh, Clock: r.clock, Settings: r.set, Spawn: r.sp.Spawn,
-		History: r.hist, OnEnded: r.ended,
+		History: r.hist, OnEnded: r.ended, PageURL: r.pageURL,
 		OnError: func(err error) { r.mu.Lock(); r.errs = append(r.errs, err); r.mu.Unlock() },
 	})
 }

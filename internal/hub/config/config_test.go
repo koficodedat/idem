@@ -65,6 +65,45 @@ func TestBadValues(t *testing.T) {
 	}
 }
 
+func TestPageAndCommentKeys(t *testing.T) {
+	d := Defaults()
+	if !d.Page || d.PagePort != 7717 || d.PRComment {
+		t.Fatalf("defaults: page %v on port %d, pr-comment %v; want the page on at 7717 and no comment", d.Page, d.PagePort, d.PRComment)
+	}
+	c, err := Parse([]byte("page: false\npage-port: 8123\npr-comment: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Page || c.PagePort != 8123 || !c.PRComment {
+		t.Fatalf("got %+v", c)
+	}
+	if c, err = Parse([]byte("page-port: 7800\n")); err != nil || !c.Page || c.PagePort != 7800 {
+		t.Fatalf("a port alone leaves the page on: %+v, %v", c, err)
+	}
+	if Defaults().PageToken {
+		t.Error("the page token is on by default")
+	}
+	if c, err = Parse([]byte("page-token: true\n")); err != nil || !c.PageToken || !c.Page {
+		t.Fatalf("page-token: %+v, %v", c, err)
+	}
+	if _, err = Parse([]byte("page-token: 1\n")); err == nil {
+		t.Error("page-token: 1 was accepted")
+	}
+	for name, in := range map[string]string{
+		"page text":         "page: yes please",
+		"port zero":         "page-port: 0",
+		"port privileged":   "page-port: 80",
+		"port too big":      "page-port: 70000",
+		"port text":         "page-port: seven",
+		"port fraction":     "page-port: 7717.5",
+		"pr-comment number": "pr-comment: 1",
+	} {
+		if _, err := Parse([]byte(in)); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
 func TestLoadMissingFileIsTheDefaults(t *testing.T) {
 	c, err := Load(filepath.Join(t.TempDir(), "hub.yml"))
 	if err != nil || c != Defaults() {

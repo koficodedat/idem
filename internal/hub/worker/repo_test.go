@@ -119,6 +119,30 @@ func TestTheViewOfAFairHubIsTheRunsHeavyGate(t *testing.T) {
 	}
 }
 
+// logView is a view that keeps the log directory it is told, as the engine's does.
+type logView struct {
+	recView
+	dir string
+}
+
+func (v *logView) LogDir(dir string) { v.dir = dir }
+
+// The log directory a run's jobs write to is told to the hub's view when it can hold it; a view that cannot is skipped.
+func TestTheLogDirGoesToTheViewThatKeepsIt(t *testing.T) {
+	if logsOf(&recView{}) != nil {
+		t.Error("a view that keeps no log dir was given a callback")
+	}
+	v := &logView{}
+	logs := logsOf(v)
+	if logs == nil {
+		t.Fatal("no callback for a view that keeps the log dir")
+	}
+	logs("/w/alpha/.git/idem/logs/x/y")
+	if v.dir != "/w/alpha/.git/idem/logs/x/y" {
+		t.Errorf("view got %q", v.dir)
+	}
+}
+
 func TestRepoForRefusesACommitThatIsNotThere(t *testing.T) {
 	dir, common, _ := gitRepo(t, map[string]string{"a": "a"})
 	_, err := repoFor(runOf(common, dir, strings.Repeat("0", 40)))

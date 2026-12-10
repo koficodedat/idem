@@ -277,6 +277,42 @@ func TestIssueCommentsFollowsPages(t *testing.T) {
 	}
 }
 
+func TestIssueCommentsCarryTheirID(t *testing.T) {
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[{"id":41,"body":"hello","user":{"login":"bot"}}]`))
+	})
+	got, err := c.IssueComments(context.Background(), "o", "r", 7)
+	if err != nil || len(got) != 1 || got[0] != (Comment{ID: 41, Body: "hello", Login: "bot"}) {
+		t.Fatalf("%+v, %v", got, err)
+	}
+}
+
+func TestCreateAndUpdateIssueComment(t *testing.T) {
+	var calls []string
+	var bodies []map[string]string
+	c := server(t, func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		var b map[string]string
+		json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		w.WriteHeader(201)
+		w.Write([]byte(`{"id":55}`))
+	})
+	id, err := c.CreateIssueComment(context.Background(), "o", "r", 7, "first")
+	if err != nil || id != 55 {
+		t.Fatalf("create: %d, %v", id, err)
+	}
+	if err := c.UpdateIssueComment(context.Background(), "o", "r", 55, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0] != "POST /repos/o/r/issues/7/comments" || calls[1] != "PATCH /repos/o/r/issues/comments/55" {
+		t.Errorf("calls %v", calls)
+	}
+	if bodies[0]["body"] != "first" || bodies[1]["body"] != "second" {
+		t.Errorf("bodies %v", bodies)
+	}
+}
+
 func TestPullDecodesStateAndHead(t *testing.T) {
 	c := server(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/o/r/pulls/9" {

@@ -36,6 +36,9 @@ type Options struct {
 	// OnEnded is called once for each run whose outcome was just decided, with the lock held: it must be quick and
 	// must not call the engine. The daemon writes the run's line in the metrics log from it.
 	OnEnded func(api.Run)
+	// PageURL is the run page's link for a run, put on every status as its target_url. Nil: the page is off and no
+	// status links to it.
+	PageURL func(runID string) string
 }
 
 // Engine owns the runs. All changes go through one lock, each is written to disk before it counts, and policy
@@ -213,7 +216,7 @@ func newRun(in api.Run, id string, now time.Time) api.Run {
 	r := in
 	r.ID, r.Proto, r.State, r.Outcome, r.Submitted = id, api.Proto, api.StateQueued, api.OutcomeNone, now
 	r.Attempt, r.Requeued, r.Restarts, r.AttachedTo, r.SupersededBy, r.Reason, r.Detail = 0, nil, 0, "", "", "", ""
-	r.Started, r.Ended = time.Time{}, time.Time{}
+	r.Started, r.Ended, r.LogDir = time.Time{}, time.Time{}, ""
 	if r.Class == "" {
 		r.Class = api.ClassNormal
 	}

@@ -14,7 +14,7 @@ import (
 )
 
 func (s *Server) hello(w http.ResponseWriter, _ *http.Request) {
-	h := api.Hello{Proto: api.Proto, Version: s.o.Version, Binary: s.o.Binary, PID: s.o.PID}
+	h := api.Hello{Proto: api.Proto, Version: s.o.Version, Binary: s.o.Binary, PID: s.o.PID, PageURL: s.o.PageURL, PageToken: s.o.PageURL != "" && s.o.PageToken}
 	if s.o.Checks != nil {
 		h.Checks = s.o.Checks()
 	}
