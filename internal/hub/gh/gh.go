@@ -10,8 +10,10 @@ package gh
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/core"
 	"github.com/koficodedat/idem/internal/poster"
+	"github.com/koficodedat/idem/internal/record"
 	"github.com/koficodedat/idem/internal/status"
 )
 
@@ -110,8 +113,16 @@ func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
 		return answer(err)
 	}
 	pr := poster.Poster{API: gh, Login: login, Trusted: p.o.Trusted}
-	res, err := pr.PostIfChanged(ctx, poster.Post{Owner: e.Owner, Repo: e.Repo, Sha: e.Sha, State: string(e.State),
-		Description: status.Describe(e.Tree, e.Text)})
+	var res poster.Result
+	err = p.underPostLock(e, func(st *record.Store) error {
+		var perr error
+		res, perr = pr.PostIfChanged(ctx, poster.Post{Owner: e.Owner, Repo: e.Repo, Sha: e.Sha, State: string(e.State),
+			Description: status.Describe(e.Tree, e.Text)})
+		if perr == nil && st != nil {
+			p.remember(st, e)
+		}
+		return perr
+	})
 	if err != nil {
 		return answer(err)
 	}
@@ -120,6 +131,49 @@ func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
 		return http.StatusCreated, nil
 	}
 	return http.StatusOK, nil
+}
+
+// underPostLock runs post under the commit's posting lock, the one the git hook and `idem attest` take, so a hub's
+// delivery and a hook's cannot cross, and passes post the store the markers live in. A run whose repository the poster
+// cannot find, or a lock that cannot be taken (a disk problem: retrying would not help), posts without it.
+func (p *Poster) underPostLock(e api.OutboxEntry, post func(*record.Store) error) error {
+	if p.o.RepoDir == nil {
+		return post(nil)
+	}
+	dir := p.o.RepoDir(e.RunID)
+	if dir == "" {
+		return post(nil)
+	}
+	st := record.Store{Dir: filepath.Join(dir, "idem")}
+	var err error
+	locked := false
+	lerr := st.WithPostLock(e.Sha, func() error {
+		locked = true
+		err = post(&st)
+		return nil
+	})
+	if !locked {
+		fmt.Fprintf(p.log, "idem hub: no post lock for %s (%v); posting without it\n", e.Sha, lerr)
+		return post(nil)
+	}
+	return err
+}
+
+// remember keeps the store's marker true to what the hub delivered: a final success is marked posted, so the pre-push
+// hook does not post the same status again, and a final failure clears the mark, so a later success is posted again
+// (design §7.1).
+func (p *Poster) remember(st *record.Store, e api.OutboxEntry) {
+	if !e.Final() {
+		return
+	}
+	switch e.State {
+	case api.PostSuccess:
+		if err := st.MarkPosted(e.Owner, e.Repo, e.Sha, time.Now()); err != nil {
+			fmt.Fprintf(p.log, "idem hub: could not mark %s posted (%v)\n", e.Sha, err)
+		}
+	case api.PostFailure:
+		st.ClearPosted(e.Sha)
+	}
 }
 
 func (p *Poster) base() (string, error) {

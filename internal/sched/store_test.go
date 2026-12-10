@@ -553,7 +553,7 @@ func TestTicketOfAProcessStartedAfterItIsStale(t *testing.T) {
 }
 
 // A live waiter keeps its ticket however much wall time passes while it waits (a Mac asleep: its queue deadline is
-// monotonic and has not passed). Only the 6-hour rule bounds a ticket by time.
+// monotonic and has not passed). Where process start times cannot be read, the 6-hour rule bounds a ticket by time.
 func TestLiveWaiterKeepsItsTicketAcrossAClockJump(t *testing.T) {
 	s := fastStore(t.TempDir())
 	queue, cancel := context.WithTimeout(context.Background(), 15*time.Minute) // the waiter's queue limit
@@ -565,7 +565,12 @@ func TestLiveWaiterKeepsItsTicketAcrossAClockJump(t *testing.T) {
 	if len(ts) != 1 {
 		t.Fatalf("%d tickets", len(ts))
 	}
-	for _, jump := range []time.Duration{12 * time.Minute, 70 * time.Minute, 5 * time.Hour} {
+	for _, jump := range []time.Duration{12 * time.Minute, 70 * time.Minute, 5 * time.Hour, 7 * time.Hour, 30 * time.Hour} {
+		if jump > 5*time.Hour {
+			if _, known := lock.StartedAfter(os.Getpid(), time.Now()); !known {
+				break // without start times the 6-hour rule bounds a ticket
+			}
+		}
 		if why := ts[0].stale(time.Now().Add(jump)); why != "" {
 			t.Errorf("after %s of wall time the live waiter's ticket is stale: %s", jump, why)
 		}
@@ -1727,6 +1732,50 @@ func TestRegisterLaneWritesA04Lease(t *testing.T) {
 		h.Release()
 		if l.Lane != tc.lane || l.Weight != tc.want || l.Ask != (Pool{}) || l.Grant != (Pool{}) || l.Quota != 0 {
 			t.Errorf("%s cap %v: %+v", tc.lane, tc.cap, l)
+		}
+	}
+}
+
+// A live hub run's heavy `idem lock` style lease (a recorded group) older than 6 hours is still held when its pid's
+// process started before it was taken; only a reused pid is dropped (design §4.8.1).
+func TestOldHeavyLeaseOfALivePidThatStartedBeforeItIsKept(t *testing.T) {
+	if _, known := lock.StartedAfter(os.Getpid(), time.Now()); !known {
+		t.Skip("process start times cannot be read here")
+	}
+	s := fastStore(t.TempDir())
+	s.Alive = lockAlive
+	taken := time.Now().Add(time.Minute) // a lease from just after this process started
+	writeGoneLease(t, s, "held", Heavy, lock.Holder{PID: os.Getpid(), PGID: 1 << 30, PGIDAt: taken, RunID: "r-hub", Repo: "alpha", Job: "e2e", Since: taken})
+	later := taken.Add(lock.PIDReuse + time.Hour)
+	fs := s.leaseFiles()
+	if len(fs) != 1 {
+		t.Fatalf("%d lease files", len(fs))
+	}
+	if got := s.judge(fs[0], later); got != leaseLive {
+		t.Errorf("a live holder that started before its lease, 7h on: state %v, want live", got)
+	}
+	// A plain lease (no group) of the same holder.
+	writeGoneLease(t, s, "plain", Light, lock.Holder{PID: os.Getpid(), RunID: "r-hub", Repo: "alpha", Job: "unit", Since: taken})
+	for _, f := range s.leaseFiles() {
+		if got := s.judge(f, later); got != leaseLive {
+			t.Errorf("%s: state %v, want live", f.rec.Lease.ID, got)
+		}
+	}
+}
+
+// Without a readable start time nothing says the pid is the same process, so the 6-hour rule applies; with one that
+// is after the lease, the pid was reused and the lease is dropped.
+func TestOldLeaseOfAReusedPidIsStale(t *testing.T) {
+	if _, known := lock.StartedAfter(os.Getpid(), time.Now()); !known {
+		t.Skip("process start times cannot be read here")
+	}
+	s := fastStore(t.TempDir())
+	s.Alive = lockAlive
+	old := time.Now().Add(-7 * time.Hour) // this process started after it
+	writeGoneLease(t, s, "plain", Light, lock.Holder{PID: os.Getpid(), RunID: "r-old", Repo: "alpha", Job: "unit", Since: old})
+	for _, f := range s.leaseFiles() {
+		if got := s.judge(f, time.Now()); got != leaseStale {
+			t.Errorf("state %v, want stale", got)
 		}
 	}
 }

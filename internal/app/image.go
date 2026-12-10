@@ -32,6 +32,12 @@ func (a *App) GateImageRef(ctx context.Context, sha string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return ImageRefFor(c, platform)
+}
+
+// ImageRefFor is the gate image config pins for platform, as name@digest. Pure: for a caller that has already asked
+// Docker for the platform and would not ask twice.
+func ImageRefFor(c *config.Config, platform string) (string, error) {
 	digest, ok := c.Image.Platforms[platform]
 	if !ok {
 		return "", fmt.Errorf("this machine runs %s; .idem.yml pins no image for it", platform)

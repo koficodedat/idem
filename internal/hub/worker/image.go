@@ -28,11 +28,13 @@ func (w *Worker) prepare(ctx context.Context, a *app.App, sha string, p *progres
 		v := fromError(err, false)
 		return &v
 	}
-	if _, err := a.Docker.ServerPlatform(ctx); err != nil {
+	// One question to Docker, not two: a hiccup between them, or a cancel, must not read as a setup error.
+	platform, err := a.Docker.ServerPlatform(ctx)
+	if err != nil {
 		v := dockerDown(ctx, err)
 		return &v
 	}
-	ref, err := a.GateImageRef(ctx, sha)
+	ref, err := app.ImageRefFor(c, platform)
 	if err != nil {
 		v := fromError(err, false)
 		return &v

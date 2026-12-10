@@ -178,9 +178,21 @@ func TestDockerFailingToStartAJobIsNotTested(t *testing.T) {
 }
 
 func TestARepeatedMemoryKillIsNotTested(t *testing.T) {
+	// As the runner reports it in enforce: the job is marked Resource (which Failed counts), has no exit, and the run ends
+	// with a ResourceError. The hook refuses that run and posts nothing; the hub must not call it a failure.
 	err := &load.ResourceError{Job: "e2e", Attempts: 2, Exhausted: "memory"}
-	v := judge(t, context.Background(), storeWith(t, ""), outcome(false, job("e2e", nil)), err)
+	killed := runner.JobResult{Name: "e2e", Mode: "enforce", Resource: true}
+	v := judge(t, context.Background(), storeWith(t, ""), outcome(false, killed), err)
 	wantKind(t, v, api.VerdictNotTested, "memory")
+	if !strings.Contains(v.Detail, "e2e") {
+		t.Errorf("detail %q does not name the job", v.Detail)
+	}
+	// Another job failed by itself in the same run: the refusal still comes first, as it does in the hook.
+	failed := job("unit", &one)
+	wantKind(t, judge(t, context.Background(), storeWith(t, ""), outcome(false, failed, killed), err), api.VerdictNotTested, "memory")
+	// Killed for memory in observe mode (no refusal): the runner counts it a resource failure, as the hook records it.
+	seen := runner.JobResult{Name: "e2e", Mode: "observe", Resource: true}
+	wantKind(t, judge(t, context.Background(), storeWith(t, ""), outcome(false, seen), nil), api.VerdictFailure, "")
 }
 
 // A cancelled run says it was stopped; the engine ignores the answer, but it must not read as a pass or a failure.

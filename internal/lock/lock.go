@@ -36,7 +36,8 @@ type Holder struct {
 }
 
 const (
-	// PIDReuse: a lock held this long by a live pid is treated as stale (the pid was almost certainly reused).
+	// PIDReuse: a lock held this long by a live pid is treated as stale (the pid was probably reused), unless the pid's
+	// process start time can be read and says it started before the lock was taken.
 	PIDReuse = 6 * time.Hour
 	// UnreadableGrace: an unreadable lock this young may be mid-rename; treat it as live.
 	UnreadableGrace = 5 * time.Second
@@ -67,6 +68,17 @@ func StaleReason(h *Holder, now time.Time, alive Alive, fileAge time.Duration) s
 		at = h.PGIDAt
 	}
 	if at.IsZero() || now.Sub(at) > PIDReuse {
+		// A live pid is a reused one only if its process started after the holder took the lock. A long-lived holder
+		// (a hub run that waited for room, or ran one long job) started before it, however long ago that was. Where
+		// start times cannot be read, age is all there is: over 6 hours is taken as a reused pid.
+		if !at.IsZero() {
+			if after, known := StartedAfter(h.PID, at); known {
+				if after {
+					return fmt.Sprintf("pid %d started after it was taken over 6 hours ago (its pid was reused)", h.PID)
+				}
+				return ""
+			}
+		}
 		return fmt.Sprintf("pid %d has held it for over 6 hours (its pid was probably reused)", h.PID)
 	}
 	return ""

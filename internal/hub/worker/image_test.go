@@ -27,7 +27,7 @@ func scripted(t *testing.T, down bool, pullBody string) *docker.CLI {
 	if down {
 		version = "echo 'Cannot connect to the Docker daemon' >&2; exit 1"
 	}
-	script := "#!/bin/sh\nmarker=" + filepath.Join(dir, "pulled") + "\ncase \"$1\" in\n" +
+	script := "#!/bin/sh\nmarker=" + filepath.Join(dir, "pulled") + "\necho \"$1\" >> " + filepath.Join(dir, "calls") + "\ncase \"$1\" in\n" +
 		"version) " + version + ";;\n" +
 		"image) test -f \"$marker\" && echo sha256:x || { echo 'Error: No such image' >&2; exit 1; };;\n" +
 		"pull) " + pullBody + ";;\n" +
@@ -121,6 +121,51 @@ func TestACancelledRunStopsThePull(t *testing.T) {
 	start := time.Now()
 	got := newWorker(time.Minute).prepare(ctx, a, sha, p)
 	if got == nil || got.Reason != "interrupted" || time.Since(start) > 10*time.Second {
+		t.Fatalf("verdict %+v after %v", got, time.Since(start))
+	}
+}
+
+// calls counts how many times the scripted docker was run with sub as its first argument.
+func calls(t *testing.T, d *docker.CLI, sub string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(d.Bin), "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, l := range strings.Fields(string(raw)) {
+		if l == sub {
+			n++
+		}
+	}
+	return n
+}
+
+// Docker is asked for its platform once. A second question could fail, or be cut by a cancel, between the two, and
+// that would read as a setup error (a final "error" verdict) for a machine that was only busy.
+func TestPrepareAsksDockerForItsPlatformOnce(t *testing.T) {
+	d := scripted(t, false, "touch \"$marker\"")
+	a, sha, p := appFor(t, pinned, d, &recView{})
+	if got := newWorker(time.Minute).prepare(context.Background(), a, sha, p); got != nil {
+		t.Fatalf("verdict %+v", got)
+	}
+	if n := calls(t, d, "version"); n != 1 {
+		t.Errorf("docker version ran %d times, want 1", n)
+	}
+}
+
+// A run cancelled while Docker is asked for its platform is interrupted, never an error.
+func TestACancelledRunDuringThePlatformQueryIsInterrupted(t *testing.T) {
+	d := scripted(t, false, "exit 9")
+	if err := os.WriteFile(d.Bin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a, sha, p := appFor(t, pinned, d, &recView{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	start := time.Now()
+	got := newWorker(time.Minute).prepare(ctx, a, sha, p)
+	if got == nil || got.Kind != api.VerdictNotTested || got.Reason != "interrupted" || time.Since(start) > 10*time.Second {
 		t.Fatalf("verdict %+v after %v", got, time.Since(start))
 	}
 }

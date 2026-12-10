@@ -24,7 +24,7 @@ const maxReason = 75
 //
 //   - pass: every job passed and a pass record vouches for it. The detail is the success line.
 //   - failure: a job failed by itself. sched.Judge decides that, per job (runner.Result.Failed); a failure beats every
-//     other ending, as it does in the hook.
+//     other ending, as it does in the hook, except a refusal (busy, or a memory kill again), which the hook puts first.
 //   - not tested: the machine, not the code, ended the run (a clock, Docker, memory, a signal). The engine requeues it
 //     once for each reason.
 //   - error: a precondition a retry cannot change (no config, image not pinned, idem too old).
@@ -33,6 +33,12 @@ const maxReason = 75
 func verdictOf(ctx context.Context, store record.Store, sha string, out *app.RunOutcome, err error) api.Verdict {
 	if ctx.Err() != nil {
 		return notTested("interrupted", "the run was stopped")
+	}
+	if load.IsRefusal(err) {
+		// The machine ended the run (busy past limits.queue, or a job killed for memory again at 1.5 times its weight).
+		// The runner marks that job failed (sched.VerdictResource counts as one), but the hook refuses such a run and
+		// posts nothing, so the hub answers not tested, never a failure the code did not earn.
+		return fromError(err, out != nil && out.Result != nil)
 	}
 	if out != nil && out.Result != nil && out.Config != nil {
 		if failed := out.Result.Failed(out.Config.JobOrder); len(failed) > 0 {
