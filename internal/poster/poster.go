@@ -5,7 +5,8 @@
 //   - A pending or error status never replaces a newest trusted success that names the same tree. A pending would
 //     fail the CI check of a commit that passed, and an error would leave it red with no rerun. A failure may
 //     replace it.
-//   - A status identical (state and description) to the newest one a trusted login posted is not posted again.
+//   - A status identical (state and description) to the newest one in the context, when a trusted login posted that
+//     one, is not posted again. If another account posted since, the repeat goes out and puts the result back.
 //   - GitHub keeps at most 1,000 statuses per commit and context, and refuses more. A pending is refused once the
 //     commit has MaxNonFinal statuses in the context (whoever posted them), or when the listing is so long that it
 //     may have cut some off. So there is always room for the final status (success, failure, or error for no
@@ -93,7 +94,10 @@ func (pr Poster) PostIfChanged(ctx context.Context, p Post) (Result, error) {
 			return Result{Why: WhyKeptSuccess}, nil
 		}
 	}
-	if newest != nil && newest.State == p.State && newest.Description == p.Description {
+	// The required check reads the newest status of anyone, so that one is what a repeat is compared with. It counts
+	// as a repeat only when a trusted login posted it: verify ignores the rest.
+	if last := verify.NewestIn(all, status.Context); last != nil && last.PostedBy(trusted) &&
+		last.State == p.State && last.Description == p.Description {
 		return Result{Why: WhyUnchanged}, nil
 	}
 	if p.State == status.StatePending {

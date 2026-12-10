@@ -175,17 +175,31 @@ func TestLoginsIgnoreCase(t *testing.T) {
 	wantSkipped(t, post(t, c, "pending", q), f, "unchanged")
 }
 
-// Another account's status neither counts toward the limit nor stands for "unchanged".
-func TestIgnoresOtherAccountsAndContexts(t *testing.T) {
+// The required check is judged by the newest status in the context from anyone. If another account posted after
+// ours, our identical post is not a duplicate: it puts the result back. Statuses of other contexts do not matter.
+func TestPostsAgainWhenAnotherAccountPostedLater(t *testing.T) {
+	good := pass(tree)
+	c, f := newClient(t, newestFirst(st(1, "success", good, "alpha"), st(2, "failure", fail(tree), "mallory"))...)
+	wantPosted(t, post(t, c, "success", good), f, 1)
+	c, f = newClient(t, newestFirst(st(1, "pending", status.FormatQueued(tree, 1, ""), "alpha"), st(2, "pending", status.FormatQueued(tree, 2, ""), "mallory"))...)
+	wantPosted(t, post(t, c, "pending", status.FormatQueued(tree, 1, "")), f, 1)
+}
+
+func TestIgnoresOtherContextsForUnchanged(t *testing.T) {
 	q := status.FormatQueued(tree, 1, "")
-	foreign := st(2, "pending", q, "mallory")
-	elsewhere := st(3, "pending", q, "alpha")
+	elsewhere := st(2, "failure", "build broke", "alpha")
 	elsewhere.Context = "ci"
-	c, f := newClient(t, newestFirst(st(1, "pending", q, "alpha"), foreign, elsewhere)...)
-	// The newest status of ours is the first one; it is unchanged even though others posted since.
+	c, f := newClient(t, newestFirst(st(1, "pending", q, "alpha"), elsewhere)...)
 	wantSkipped(t, post(t, c, "pending", q), f, "unchanged")
-	c, f = newClient(t, newestFirst(foreign, elsewhere)...)
+	c, f = newClient(t, elsewhere)
 	wantPosted(t, post(t, c, "pending", q), f, 1)
+}
+
+// An untrusted account's copy of our status does not count as ours: verify ignores it.
+func TestAnUntrustedCopyIsNotUnchanged(t *testing.T) {
+	good := pass(tree)
+	c, f := newClient(t, newestFirst(st(1, "failure", fail(tree), "alpha"), st(2, "success", good, "mallory"))...)
+	wantPosted(t, post(t, c, "success", good), f, 1)
 }
 
 func manyOurs(n int) []github.Status {

@@ -204,10 +204,36 @@ func TestRepairKeepsWhatItSawWhenALaterPollFails(t *testing.T) {
 }
 
 // A poll that hangs is cut off at the deadline, not allowed to run past it.
+// With the real clock and timeouts, a run that never ends gives the "still running" line, not a context error.
+func TestRepairRealTimeoutSaysStillRunning(t *testing.T) {
+	a, f, out := newFakeRuns(t, []github.Run{run(1, "pull_request", "in_progress", "")})
+	a.Now, a.sleep = nil, nil
+	a.repairWait, a.repairPoll = 100*time.Millisecond, 20*time.Millisecond
+	repair(a)
+	if !strings.Contains(out.String(), "still running") || strings.Contains(out.String(), "deadline") {
+		t.Errorf("output %q", out.String())
+	}
+	if len(f.reruns) != 0 {
+		t.Errorf("reruns %v", f.reruns)
+	}
+}
+
+// The same when the last poll is the one that hangs.
+func TestRepairHungPollSaysStillRunning(t *testing.T) {
+	a, f, out := newFakeRuns(t, []github.Run{run(1, "pull_request", "in_progress", "")})
+	f.hangListsFrom = 2
+	a.Now, a.sleep = nil, nil
+	a.repairWait, a.repairPoll = 100*time.Millisecond, 20*time.Millisecond
+	repair(a)
+	if !strings.Contains(out.String(), "still running") || strings.Contains(out.String(), "deadline") {
+		t.Errorf("output %q", out.String())
+	}
+}
+
 func TestRepairCutsOffAPollThatRunsPastTheDeadline(t *testing.T) {
 	a, f, _ := newFakeRuns(t, []github.Run{run(1, "pull_request", "completed", "failure"), run(2, "pull_request", "in_progress", "")})
 	f.hangListsFrom = 2
-	a.repairWait = 100 * time.Millisecond
+	a.repairWait, a.repairPoll = 100*time.Millisecond, 10*time.Millisecond
 	start := time.Now()
 	repair(a)
 	if took := time.Since(start); took > 5*time.Second {

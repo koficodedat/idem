@@ -625,21 +625,30 @@ func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sh
 			}
 		}
 	}
-	// The polls stop at the deadline, a slow request included. The reruns below use the caller's ctx.
+	// The polls stop at the deadline, a slow request included. The reruns below use the caller's ctx. The timeout is a
+	// poll longer than the deadline, so the deadline check below fires first when requests are quick.
 	pollCtx := ctx
 	if waiting {
 		var cancel context.CancelFunc
-		pollCtx, cancel = context.WithTimeout(ctx, wait)
+		pollCtx, cancel = context.WithTimeout(ctx, wait+poll)
 		defer cancel()
 	}
 	deadline := now().Add(wait)
+	stillRunning := func() {
+		fmt.Fprintf(a.Out, "%s is still running after %s: not rerunning it; rerun it yourself if it fails\n", workflow, wait)
+	}
 	var runs []github.Run
 	for seen := false; ; {
 		got, err := gh.RunsForCommit(pollCtx, owner, name, sha)
 		if err != nil {
-			fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
 			if !seen {
+				fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
 				return
+			}
+			if ctx.Err() == nil && pollCtx.Err() != nil {
+				stillRunning() // a poll that outlived the wait
+			} else {
+				fmt.Fprintf(a.Out, "could not check ci runs: %v\n", err)
 			}
 			break // act on the last list: a failed run in it still needs its rerun
 		}
@@ -649,7 +658,7 @@ func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sh
 		}
 		left := deadline.Sub(now())
 		if left <= 0 {
-			fmt.Fprintf(a.Out, "%s is still running after %s: not rerunning it; rerun it yourself if it fails\n", workflow, wait)
+			stillRunning()
 			break
 		}
 		sleep(pollCtx, min(poll, left))
