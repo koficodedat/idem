@@ -43,6 +43,10 @@ type Options struct {
 	// MetricsDir is the scheduler's metrics log (STATE/metrics, shared with sync runs). The hub reads it for the
 	// expected wait and appends one line for each run it decides. Empty: no waits shown, no lines written.
 	MetricsDir string
+	// HeavyLane is the user config's heavy-lane (how many heavy jobs the machine runs at once; 0 is 1) and NoGate is
+	// true when its scheduler is off. The hub's own order for the heavy lane follows them.
+	HeavyLane int
+	NoGate    bool
 
 	// The parts that touch the world. TODO(worker): the real Worker and Poster come from internal/hub/worker and
 	// internal/hub/gh; the hub run command passes them in (internal/cli/hubparts.go).
@@ -192,7 +196,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	engCtx, stopAll := context.WithCancel(context.Background())
 	defer stopAll()
 	h.eng = core.New(core.Options{
-		Store: st, Worker: o.Worker, Poster: o.Poster, Clock: o.Clock, Settings: o.Config.Settings(),
+		Store: st, Worker: o.Worker, Poster: o.Poster, Clock: o.Clock, Settings: o.settings(),
 		History: o.history(o.Clock.Now), OnEnded: o.onEnded(),
 		OnError: func(err error) { h.logChange("engine", err.Error()) },
 	})

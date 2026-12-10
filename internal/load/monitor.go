@@ -150,6 +150,12 @@ type HeavyGate interface {
 	Turn(ctx context.Context, job string, wait func(string)) (release func(), err error)
 }
 
+// TurnStarter is implemented by a HeavyGate that wants to know when the job it gave a turn has its ticket and starts, as
+// against when the turn was given: the hub counts a repo's last heavy turn from the start.
+type TurnStarter interface {
+	TurnStarted(job string)
+}
+
 // Slot is one job's lease and measurements.
 type Slot struct {
 	m      *Monitor
@@ -254,6 +260,9 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	}
 	s.start = m.now()
 	s.h = h
+	if st, ok := m.HeavyGate.(TurnStarter); ok && s.gate != nil {
+		st.TurnStarted(job.Name)
+	}
 	m.mu.Lock()
 	if m.slots == nil {
 		m.slots = map[string]*Slot{}

@@ -53,9 +53,10 @@ type Engine struct {
 	wake    chan struct{}                 // wakes Serve when a held verdict is due sooner than it planned for
 	root    context.Context
 
-	gate   gateState      // who holds the heavy lane and who waits for it (Settings.Fair)
-	hist   policy.History // the metrics log as the expected wait reads it
-	histAt time.Time      // when hist was read; zero before the first read
+	gate   gateState         // who holds the heavy lane and who waits for it (Settings.Fair)
+	hist   policy.History    // the metrics log as the expected wait reads it
+	histAt time.Time         // when hist was read; zero before the first read
+	told   map[toldKey]*told // what each run's status lines have been told (progress.go); nil until first used
 }
 
 // New builds an engine. It does not touch the disk until Start.
@@ -280,5 +281,5 @@ func (e *Engine) handle(ev policy.Event) error {
 			return err
 		}
 	}
-	return e.refreshLine() // places and waits may have changed
+	return e.refreshLine("") // places and waits may have changed
 }

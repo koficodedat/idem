@@ -20,6 +20,7 @@ import (
 	"github.com/koficodedat/idem/internal/hub/selfupdate"
 	"github.com/koficodedat/idem/internal/hub/service"
 	"github.com/koficodedat/idem/internal/hub/store"
+	"github.com/koficodedat/idem/internal/userconfig"
 	"github.com/koficodedat/idem/internal/version"
 )
 
@@ -41,6 +42,17 @@ func announceHeld(out io.Writer, dir string, now time.Time) bool {
 		_ = os.Chtimes(stamp, now, now)
 	}
 	return true
+}
+
+// machineLane reads the machine's heavy lane from the user config, the file the scheduler's store reads: how many heavy
+// jobs run at once, and whether the scheduler is off (then the hub has no lane to order). A config that cannot be read
+// gives the defaults, as it does for the worker's monitor, which says so in its own notes.
+func machineLane() (width int, off bool) {
+	uc, err := userconfig.LoadDefault()
+	if err != nil {
+		uc = userconfig.Defaults()
+	}
+	return uc.HeavyLane, uc.Scheduler == userconfig.Off
 }
 
 func hubRunCmd(env hubEnv) *cobra.Command {
@@ -66,8 +78,9 @@ func hubRunCmd(env hubEnv) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
 			defer stop()
+			lane, noGate := machineLane()
 			o := daemon.Options{
-				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster,
+				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster, HeavyLane: lane, NoGate: noGate,
 				MetricsDir: filepath.Join(parts.WorkState, "metrics"), // the log sync runs write, and `idem report` reads
 				Resolver:   accept.Git{}, Validator: hubValidator(parts.Validator), Pins: accept.New(),
 				Version: version.Version, Checks: parts.Checks, Log: cmd.ErrOrStderr(),

@@ -12,9 +12,27 @@ import (
 // hubRun is a line of a run the hub decided: outcome, minutes from accepting it to the verdict, the wait it first
 // showed in minutes (0 for none) and how often it was requeued.
 func hubRun(repo, outcome string, verdictMin, etaMin float64, attempt int) metrics.Line {
-	return metrics.Line{
+	l := metrics.Line{
 		V: 1, At: t0, Kind: metrics.KindHubRun, Repo: repo, Run: "r", Mode: "hub", Outcome: outcome, Class: "normal",
 		DurMs: int64(verdictMin * 60000), ETAMs: int64(etaMin * 60000), Attempt: attempt,
+	}
+	if etaMin > 0 {
+		l.ETAActualMs = l.DurMs // the wait was shown when the hub accepted the run
+	}
+	return l
+}
+
+// The wait is compared with the time from when it was shown. A run that waited 20 minutes before any wait was shown, and
+// then took 10 against a predicted 10, was right.
+func TestETAErrorCountsFromWhenTheWaitWasShown(t *testing.T) {
+	l := hubRun("alpha", "pass", 30, 10, 0)
+	l.ETAActualMs = (10 * time.Minute).Milliseconds()
+	r := Build([]metrics.Line{l}, t0.Add(-time.Hour), t0.Add(time.Hour))
+	if a := r.Hub.Repos[0]; a.ETARuns != 1 || a.ETAErrorP50 != 1 {
+		t.Errorf("eta: runs %d p50 %v, want 1.0 (10m of a predicted 10m)", a.ETARuns, a.ETAErrorP50)
+	}
+	if a := r.Hub.Repos[0]; a.VerdictP50S != 1800 {
+		t.Errorf("the verdict time still counts from the accept: %v", a.VerdictP50S)
 	}
 }
 

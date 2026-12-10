@@ -85,17 +85,34 @@ func (e *Engine) stopWorker(id string) {
 
 // post queues a pending status for each GitHub remote. A reuse run posts no pending: its standing success stays.
 func (e *Engine) post(run api.Run, kind api.PostKind, text string) error {
+	_, err := e.postShown(run, kind, text)
+	return err
+}
+
+// postShown is post, and says whether the text is on the run's status line now: it was written, or it was already
+// there. A post held back by the limits of progress.go is not.
+func (e *Engine) postShown(run api.Run, kind api.PostKind, text string) (bool, error) {
 	if run.Class == api.ClassReuse {
-		return nil
+		return false, nil
 	}
 	es := entriesFor(run, kind, api.PostPending, text, targets(run))
+	shown := true
 	if e.o.Settings.Fair { // progress: only what is new, numbered, and bounded (progress.go)
 		var err error
-		if es, err = e.sequenced(es); err != nil {
-			return err
+		if es, shown, err = e.sequenced(es); err != nil {
+			return false, err
 		}
 	}
-	return e.enqueue(es)
+	if err := e.enqueue(es); err != nil {
+		return false, err
+	}
+	if e.o.Settings.Fair {
+		for _, x := range es {
+			x.Created = e.now()
+			e.noteTold(x)
+		}
+	}
+	return shown, nil
 }
 
 func (e *Engine) postQueued(run api.Run) error {
@@ -103,7 +120,7 @@ func (e *Engine) postQueued(run api.Run) error {
 		return nil
 	}
 	if e.o.Settings.Fair {
-		return e.refreshLine()
+		return e.refreshLine(run.ID)
 	}
 	text := "queued"
 	if p := policy.Info(e.snapshot(), run.ID).Position; p > 0 {

@@ -32,7 +32,8 @@ type HubRepo struct {
 	VerdictP50S float64 `json:"verdictP50S"`
 	VerdictP90S float64 `json:"verdictP90S"`
 	// ETARuns is how many of those runs had a wait shown. ETAErrorP50 and ETAErrorP90 are the median and p90 of the
-	// time it really took over the time the hub first said: 1 is right, 2 is twice as long. 0 without such runs.
+	// time it really took, from when the hub first said it, over what the hub said: 1 is right, 2 is twice as long. 0
+	// without such runs.
 	ETARuns     int     `json:"etaRuns"`
 	ETAErrorP50 float64 `json:"etaErrorP50,omitempty"`
 	ETAErrorP90 float64 `json:"etaErrorP90,omitempty"`
@@ -78,8 +79,8 @@ func hubRepo(name string, ls []metrics.Line) HubRepo {
 			rp.NotTested++
 		case "pass", "failure":
 			verdicts = append(verdicts, float64(l.DurMs)/1000)
-			if l.ETAMs > 0 {
-				errs = append(errs, float64(l.DurMs)/float64(l.ETAMs))
+			if l.ETAMs > 0 && l.ETAActualMs > 0 { // from when the wait was shown, not from the accept
+				errs = append(errs, float64(l.ETAActualMs)/float64(l.ETAMs))
 			}
 		}
 	}

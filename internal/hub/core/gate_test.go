@@ -23,11 +23,26 @@ type turnWorker struct {
 	maxHold  int
 	errs     map[string]error // the error Turn returned, by sha
 	hold     map[string]chan struct{}
+	begin    map[string]chan struct{} // when slowStart: closed to let the job get its ticket and start
 	panicSha string
+	// slowStart makes a job wait, after its turn, for the test to say its ticket came (begin): a turn is not a start.
+	slowStart bool
 }
 
+func (w *turnWorker) beginGate(sha string) chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.begin[sha] == nil {
+		w.begin[sha] = make(chan struct{})
+	}
+	return w.begin[sha]
+}
+
+// start lets the job of sha tell the gate it started (with slowStart).
+func (w *turnWorker) start(sha string) { close(w.beginGate(hex40(sha))) }
+
 func newTurnWorker() *turnWorker {
-	return &turnWorker{hold: map[string]chan struct{}{}, errs: map[string]error{}}
+	return &turnWorker{hold: map[string]chan struct{}{}, begin: map[string]chan struct{}{}, errs: map[string]error{}}
 }
 
 func (w *turnWorker) gate(sha string) chan struct{} {
@@ -72,6 +87,20 @@ func (w *turnWorker) Run(ctx context.Context, run api.Run, view core.View) api.V
 	w.mu.Unlock()
 	if boom {
 		panic("worker died holding the turn")
+	}
+	if s, ok := view.(interface{ TurnStarted(string) }); ok { // the scheduler's monitor says so when the ticket came
+		if w.slowStart {
+			select {
+			case <-w.beginGate(run.Sha):
+			case <-ctx.Done(): // stopped before its ticket came
+				w.mu.Lock()
+				w.holding--
+				w.mu.Unlock()
+				release()
+				return api.Verdict{Kind: api.VerdictNotTested, Reason: "stopped"}
+			}
+		}
+		s.TurnStarted("e2e")
 	}
 	select {
 	case <-w.gate(run.Sha):
@@ -262,13 +291,67 @@ func TestHeavyAtIsKeptOnTheRunAndSurvivesARestart(t *testing.T) {
 	g := newGateRig(t, fairSet)
 	run := g.submit(sub("x", "bx", "x"))
 	g.grantedIs("x")
+	g.until("the run to record that its heavy job started", func() bool { r, _ := g.eng.Get(run.ID); return !r.HeavyAt.IsZero() })
 	got, _ := g.eng.Get(run.ID)
-	if got.HeavyAt.IsZero() {
-		t.Fatal("the run does not record when it had the heavy lane")
-	}
 	runs, _, err := g.store.LoadRuns()
 	if err != nil || len(runs) != 1 || !runs[0].HeavyAt.Equal(got.HeavyAt) {
 		t.Errorf("on disk: %+v %v", runs, err)
 	}
 	g.w.let("x")
+}
+
+// A turn is not a start: the repo's last heavy turn is the time its job got the ticket and began. A run that is
+// cancelled between the two never had one, so its repo is not sent to the back of the line for it.
+func TestHeavyAtIsStampedWhenTheJobStartsNotWhenTheTurnIsGiven(t *testing.T) {
+	g := newGateRig(t, fairSet)
+	g.w.slowStart = true
+	x := g.submit(sub("x", "bx", "x"))
+	g.grantedIs("x")
+	y := g.submit(sub("y", "by", "y"))
+	g.waitingFor(1)
+	if r, _ := g.eng.Get(x.ID); !r.HeavyAt.IsZero() {
+		t.Errorf("heavy_at %v was set when the turn was given", r.HeavyAt)
+	}
+	g.clock.Advance(time.Minute)
+	g.w.start("x")
+	g.until("the job's start to be recorded", func() bool { r, _ := g.eng.Get(x.ID); return !r.HeavyAt.IsZero() })
+	if r, _ := g.eng.Get(x.ID); !r.HeavyAt.Equal(epoch.Add(2*time.Second + time.Minute)) {
+		t.Errorf("heavy_at %v, want the time the job started", r.HeavyAt)
+	}
+	// y waits behind x; it is granted the turn when x is done, then cancelled before it started.
+	g.w.let("x")
+	g.grantedIs("x", "y")
+	if err := g.eng.Cancel(y.ID); err != nil {
+		t.Fatal(err)
+	}
+	g.until("the run to end", func() bool { r, _ := g.eng.Get(y.ID); return r.State.Terminal() || r.State == api.StatePosting })
+	if r, _ := g.eng.Get(y.ID); !r.HeavyAt.IsZero() {
+		t.Errorf("a run that never started its heavy job has heavy_at %v", r.HeavyAt)
+	}
+}
+
+// With heavy-lane 2 the hub gives out two turns at once, as many as the store has places for.
+func TestAWiderHeavyLaneGivesSeveralTurns(t *testing.T) {
+	set := fairSet
+	set.HeavyLane = 2
+	g := newGateRig(t, set)
+	g.submit(sub("x", "bx", "x"))
+	g.grantedIs("x")
+	g.submit(sub("y", "by", "y"))
+	g.grantedIs("x", "y")
+	g.submit(sub("z", "bz", "z"))
+	g.waitingFor(1)
+	holders, waiting := g.eng.HeavyLane()
+	if len(holders) != 2 || len(waiting) != 1 {
+		t.Errorf("holders %v waiting %v, want two holders and z waiting", holders, waiting)
+	}
+	g.w.let("x")
+	g.grantedIs("x", "y", "z")
+	g.w.let("y")
+	g.w.let("z")
+	g.w.mu.Lock()
+	defer g.w.mu.Unlock()
+	if g.w.maxHold != 2 {
+		t.Errorf("%d runs held the heavy lane at once, want 2", g.w.maxHold)
+	}
 }

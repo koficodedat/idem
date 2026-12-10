@@ -147,54 +147,200 @@ type Turn struct {
 // RepoName is the name the metrics log files a run's lines under: the checkout's directory name.
 func RepoName(r api.Run) string { return r.Repo.Name }
 
-// ETA is the expected time from now to the verdict of run id, which is waiting in line (Line): the median heavy work
-// of the runs ahead of it, plus what the holder of the lane has left; its own light jobs run meanwhile, so the wait
-// is the longer of the two; then its own heavy jobs. A run attached to another takes its host's figure. A reuse run
-// has none. It is false whenever a figure it needs is not known.
-func ETA(runs, line []api.Run, id string, holder *Turn, h History, now time.Time) (time.Duration, bool) {
-	r, ok := find(runs, id)
-	if !ok {
-		return 0, false
-	}
-	for i := 0; r.AttachedTo != "" && i < len(runs); i++ {
-		if r, ok = find(runs, r.AttachedTo); !ok {
-			return 0, false
-		}
-	}
-	if r.Class == api.ClassReuse {
-		return 0, false
-	}
-	light, heavy, ok := h.Work(RepoName(r))
-	if !ok {
-		return 0, false
-	}
-	if heavy == 0 {
-		return light, true // light jobs never wait for the heavy lane
-	}
-	var ahead time.Duration
+// ETA is the expected time from now to the verdict of run id. See ETAs.
+func ETA(runs, line []api.Run, id string, holders []Turn, set Settings, h History, now time.Time) (time.Duration, bool) {
+	d, ok := ETAs(runs, line, holders, set, h, now)[id]
+	return d, ok
+}
+
+// The phases of one run in the forecast.
+const (
+	phaseQueued = iota // waits for a slot
+	phaseLight         // its light jobs run
+	phaseWait          // asks for the heavy lane
+	phaseHeavy         // holds the heavy lane
+	phaseDone
+)
+
+// node is one run in the forecast. Times are offsets from now.
+type node struct {
+	run          api.Run
+	light, heavy time.Duration
+	known        bool // the metrics log has what the forecast needs for this run
+	start        int  // phase it is in now
+	slot         int  // place in the order of dispatch; -1 for a run that is working
+	prio         int  // place in the order for the heavy lane
+	phase        int
+	end          time.Duration // when its light or heavy phase ends
+	done         time.Duration
+}
+
+// ETAs is the expected time from now to the verdict of every run that waits or works, as far as the metrics log says.
+// It plays the next hours forward: runs take a slot in the order policy dispatches them (up to the cap); a run's
+// light jobs run first; then it asks for the heavy lane, which gives its places (set.HeavyLane, each holder's median
+// less what it has done) to the asking run that comes first in the order of policy; then the heavy jobs run. Runs
+// that work now take part: a working run that has not asked for the lane yet will, at the end of its light jobs.
+// line is Line: its working runs are the ones that already ask. A run attached to another takes its host's figure. A
+// reuse run has none. A run is left out when a run that comes before it (or works) has no known time.
+func ETAs(runs, line []api.Run, holders []Turn, set Settings, h History, now time.Time) map[string]time.Duration {
+	atGate := map[string]bool{}
 	for _, x := range line {
-		if x.ID == r.ID {
-			break
+		if x.State.Active() {
+			atGate[x.ID] = true
 		}
-		if x.Class == api.ClassReuse {
+	}
+	var nodes []*node
+	byID := map[string]*node{}
+	add := func(n *node) {
+		nodes = append(nodes, n)
+		byID[n.run.ID] = n
+	}
+	for _, t := range holders {
+		run, ok := find(runs, t.RunID)
+		if !ok {
+			continue // its run is gone from the books; the worker is stopping
+		}
+		p, known := h.JobP50(RepoName(run), t.Job)
+		add(&node{run: run, known: known, start: phaseHeavy, slot: -1, end: max(p-now.Sub(t.Since), 0)})
+	}
+	for _, r := range runs {
+		if r.AttachedTo != "" || r.Class == api.ClassReuse || byID[r.ID] != nil {
 			continue
 		}
-		_, hv, ok := h.Work(RepoName(x))
-		if !ok {
-			return 0, false
+		if !r.State.Active() && r.State != api.StateQueued {
+			continue
 		}
-		ahead += hv
-	}
-	if holder != nil {
-		held := time.Duration(0)
-		if run, ok := find(runs, holder.RunID); ok {
-			p, ok := h.JobP50(RepoName(run), holder.Job)
-			if !ok {
-				return 0, false
+		n := &node{run: r, slot: -1}
+		n.light, n.heavy, n.known = h.Work(RepoName(r))
+		switch {
+		case r.State == api.StateQueued:
+			n.start = phaseQueued
+		case atGate[r.ID]:
+			n.start = phaseWait
+		case !r.HeavyAt.IsZero():
+			n.start, n.light, n.heavy = phaseLight, 0, 0 // it had its turn: it is about to be done
+		default:
+			n.start = phaseLight
+			n.end = n.light
+			if !r.Started.IsZero() {
+				n.end = max(n.light-now.Sub(r.Started), 0)
 			}
-			held = max(p-now.Sub(holder.Since), 0)
 		}
-		ahead += held
+		add(n)
 	}
-	return max(ahead, light) + heavy, true
+	free := set.cap()
+	for _, n := range nodes {
+		if n.start != phaseQueued {
+			free--
+		}
+		n.phase = n.start
+	}
+	var cands []api.Run
+	for _, n := range nodes {
+		cands = append(cands, n.run)
+	}
+	for i, r := range rankTurn(cands, runs, set, now) {
+		byID[r.ID].prio = i
+	}
+	var slots []*node
+	for i, r := range OrderAt(runs, set, now) {
+		if n := byID[r.ID]; n != nil {
+			n.slot = i
+			slots = append(slots, n)
+		}
+	}
+	simulate(nodes, slots, free, set.Width())
+
+	out := map[string]time.Duration{}
+	for _, n := range nodes {
+		if n.phase == phaseDone && !blocked(nodes, n) {
+			out[n.run.ID] = n.done
+		}
+	}
+	for _, r := range runs { // an attached run has its host's figure
+		host := r
+		for i := 0; host.AttachedTo != "" && i < len(runs); i++ {
+			host, _ = find(runs, host.AttachedTo)
+		}
+		if d, ok := out[host.ID]; ok && r.AttachedTo != "" && r.State == api.StateQueued {
+			out[r.ID] = d
+		}
+	}
+	return out
+}
+
+// simulate plays the nodes forward until all are done. free is the number of free slots and width the places on the
+// heavy lane. slots is the queued nodes in the order policy dispatches them.
+func simulate(nodes, slots []*node, free, width int) {
+	var t time.Duration
+	for guard := 0; guard < 8*len(nodes)+16; guard++ {
+		changed := false
+		heavy := 0
+		for _, n := range nodes {
+			switch {
+			case n.phase == phaseLight && n.end <= t:
+				changed = true
+				if n.heavy > 0 {
+					n.phase = phaseWait
+				} else {
+					n.phase, n.done = phaseDone, n.end
+					free++
+				}
+			case n.phase == phaseHeavy && n.end <= t:
+				n.phase, n.done, changed = phaseDone, n.end, true
+				free++
+			}
+			if n.phase == phaseHeavy {
+				heavy++
+			}
+		}
+		for _, n := range slots {
+			if n.phase == phaseQueued && free > 0 {
+				n.phase, n.end = phaseLight, t+n.light
+				free--
+				changed = true
+			}
+		}
+		for heavy < width {
+			var next *node
+			for _, n := range nodes {
+				if n.phase == phaseWait && (next == nil || n.prio < next.prio) {
+					next = n
+				}
+			}
+			if next == nil {
+				break
+			}
+			next.phase, next.end = phaseHeavy, t+next.heavy
+			heavy++
+			changed = true
+		}
+		if changed {
+			continue
+		}
+		first, found := time.Duration(0), false
+		for _, n := range nodes {
+			if (n.phase == phaseLight || n.phase == phaseHeavy) && (!found || n.end < first) {
+				first, found = n.end, true
+			}
+		}
+		if !found {
+			return
+		}
+		t = max(first, t)
+	}
+}
+
+// blocked says that the time of n depends on a run whose time is not known: one that works now, or one that goes
+// before n for a slot or for the heavy lane.
+func blocked(nodes []*node, n *node) bool {
+	for _, u := range nodes {
+		if u == n || u.known {
+			continue
+		}
+		if u.start != phaseQueued || u.slot < n.slot || u.prio < n.prio {
+			return true
+		}
+	}
+	return !n.known
 }

@@ -12,7 +12,7 @@ import (
 const historyWindow = 30 * 24 * time.Hour
 
 // hubRunLine is the metrics line of a run the hub just decided (plan 7.4): the numbers `idem report` prints for the
-// hub, measured from the hub accepting the run.
+// hub, measured from the hub accepting the run (the figure the wait is compared with, from when it was shown).
 func hubRunLine(r api.Run, version string) metrics.Line {
 	l := metrics.Line{
 		V: metrics.Version, At: r.Ended, Kind: metrics.KindHubRun, Repo: r.Repo.Name, Sha: r.Sha, Run: r.ID, Idem: version,
@@ -25,7 +25,18 @@ func hubRunLine(r api.Run, version string) metrics.Line {
 	if !r.Started.IsZero() {
 		l.QueueMs = r.Started.Sub(r.Submitted).Milliseconds()
 	}
+	if r.ETAMs > 0 && !r.ETAAt.IsZero() { // the forecast is for the time from when it was shown
+		l.ETAActualMs = r.Ended.Sub(r.ETAAt).Milliseconds()
+	}
 	return l
+}
+
+// settings are the engine's knobs: hub.yml's, and the machine's heavy lane. The lane is the user config's, the one the
+// scheduler's store reads: as wide as heavy-lane says, and not there at all with scheduler: off.
+func (o Options) settings() policy.Settings {
+	s := o.Config.Settings()
+	s.HeavyLane, s.NoGate = o.HeavyLane, o.NoGate
+	return s
 }
 
 // onEnded writes the run's line. A log that cannot be written never stops a run.

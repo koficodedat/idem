@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/sched"
 )
 
 // fakeGate is the hub's gate on the heavy lane.
@@ -17,6 +18,19 @@ type fakeGate struct {
 	released int
 	err      error
 	hold     chan struct{} // when set, Turn waits for it or for ctx
+	waiting  chan struct{} // when set, Turn sends on it once it has told wait and is about to block
+	started  []string      // jobs TurnStarted was told about
+	leasesAt []int         // the store's leases at each TurnStarted
+	leases   func() int    // counts the store's leases, for leasesAt
+}
+
+func (g *fakeGate) TurnStarted(job string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.started = append(g.started, job)
+	if g.leases != nil {
+		g.leasesAt = append(g.leasesAt, g.leases())
+	}
 }
 
 func (g *fakeGate) Turn(ctx context.Context, job string, wait func(string)) (func(), error) {
@@ -29,6 +43,9 @@ func (g *fakeGate) Turn(ctx context.Context, job string, wait func(string)) (fun
 	if g.hold != nil {
 		if wait != nil {
 			wait("the hub's turn")
+		}
+		if g.waiting != nil {
+			g.waiting <- struct{}{}
 		}
 		select {
 		case <-g.hold:
@@ -85,7 +102,8 @@ func TestHeavyJobHoldsTheHubTurnUntilDone(t *testing.T) {
 	}
 }
 
-// With no gate a heavy job takes its ticket as it always did.
+// With no gate a heavy job takes its ticket in the store as it always did: one heavy lease while it runs, none after,
+// and the job asks nobody for a turn.
 func TestHeavyJobWithoutGateIsUnchanged(t *testing.T) {
 	m := quick(t, newMon(t, oneAtATime, nil))
 	m.AdmitAlways, m.NoQueueLimit = true, true
@@ -93,12 +111,36 @@ func TestHeavyJobWithoutGateIsUnchanged(t *testing.T) {
 	if err != nil || s == nil {
 		t.Fatal(s, err)
 	}
+	ls := m.Store.Leases()
+	if len(ls) != 1 || ls[0].Job != "e2e" || ls[0].Lane != sched.Heavy {
+		t.Fatalf("leases while the job runs: %+v, want one heavy lease for e2e", ls)
+	}
 	s.Done(JobEnd{OK: true})
+	if n := len(m.Store.Leases()); n != 0 {
+		t.Errorf("%d leases after Done", n)
+	}
+}
+
+// The gate hears that the job started once it has its ticket, so the hub counts the turn from then.
+func TestHeavyJobTellsTheGateWhenItStarts(t *testing.T) {
+	g := &fakeGate{}
+	m := gated(t, g)
+	g.leases = func() int { return len(m.Store.Leases()) }
+	s, err := m.Enter(context.Background(), heavyOne("e2e"), false, nil)
+	if err != nil || s == nil {
+		t.Fatal(s, err)
+	}
+	defer s.Done(JobEnd{OK: true})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.started) != 1 || g.started[0] != "e2e" || len(g.leasesAt) != 1 || g.leasesAt[0] != 1 {
+		t.Errorf("started %v with leases %v, want e2e told once, after the ticket", g.started, g.leasesAt)
+	}
 }
 
 // The turn comes before the store's ticket: while the hub holds a job back, it takes no place in the machine's line.
 func TestHeavyJobWaitsForTheTurnBeforeTheTicket(t *testing.T) {
-	g := &fakeGate{hold: make(chan struct{})}
+	g := &fakeGate{hold: make(chan struct{}), waiting: make(chan struct{})}
 	m := gated(t, g)
 	var why string
 	var mu sync.Mutex
@@ -110,7 +152,11 @@ func TestHeavyJobWaitsForTheTurnBeforeTheTicket(t *testing.T) {
 		}
 		got <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-g.waiting: // the gate has told wait and holds the job back
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job never reached the gate")
+	}
 	if n := len(m.Store.Leases()); n != 0 {
 		t.Errorf("%d leases while the turn was not given", n)
 	}
@@ -132,12 +178,16 @@ func TestHeavyJobWaitsForTheTurnBeforeTheTicket(t *testing.T) {
 
 // A cancelled run leaves the gate's line and gets the cancellation back, not a busy machine.
 func TestHeavyJobCancelledWhileWaitingForTheTurn(t *testing.T) {
-	g := &fakeGate{hold: make(chan struct{})}
+	g := &fakeGate{hold: make(chan struct{}), waiting: make(chan struct{})}
 	m := gated(t, g)
 	ctx, cancel := context.WithCancel(context.Background())
 	got := make(chan error, 1)
 	go func() { _, err := m.Enter(ctx, heavyOne("e2e"), false, nil); got <- err }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-g.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job never reached the gate")
+	}
 	cancel()
 	err := <-got
 	if err == nil || IsRefusal(err) || !errors.Is(err, context.Canceled) {
@@ -156,14 +206,32 @@ func TestHeavyJobGivesTheTurnBackWhenAdmissionEnds(t *testing.T) {
 	defer first.Done(JobEnd{OK: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	got := make(chan error, 1)
-	go func() { _, err := m.Enter(ctx, heavyOne("e2e"), true, nil); got <- err }()
-	time.Sleep(100 * time.Millisecond)
+	waits := make(chan struct{}, 1)
+	go func() {
+		_, err := m.Enter(ctx, heavyOne("e2e"), true, func(string) {
+			select {
+			case waits <- struct{}{}:
+			default:
+			}
+		})
+		got <- err
+	}()
+	select {
+	case <-waits: // it has the turn and waits for room
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job never waited for room")
+	}
 	cancel()
 	if err := <-got; err == nil {
 		t.Fatal("the cancelled job was admitted")
 	}
 	if _, released := g.state(); released != 1 {
 		t.Errorf("the turn was released %d times, want 1", released)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.started) != 0 {
+		t.Errorf("the gate was told %v started for a job that never ran", g.started)
 	}
 }
 
