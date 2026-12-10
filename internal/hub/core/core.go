@@ -36,6 +36,23 @@ type View interface {
 	Progress(text string)
 }
 
+// Gate is implemented by the View of an engine that owns the heavy order (policy: fair). A worker asks it for its turn
+// on the heavy lane before it asks the machine's scheduler for a heavy job, and gives the turn back when the job is
+// done, so the hub has at most one heavy ticket in the scheduler's store and decides which run holds it. The
+// signature is internal/load's HeavyGate, so a View can be handed to the scheduler as it is. A View that is not a Gate
+// (policy: fifo, test doubles) leaves every heavy job in the store's FIFO.
+type Gate interface {
+	// Turn blocks until it is the turn of the run's job. wait, when not nil, is told why it waits. It returns ctx's
+	// error when the run is stopped while it waits.
+	Turn(ctx context.Context, job string, wait func(string)) (release func(), err error)
+}
+
+// Staged is implemented by the View of an engine that posts progress (policy: fair). A worker tells it when a job
+// starts: done jobs have ended, of total, and job is the one that began. The engine posts a pending status for it.
+type Staged interface {
+	Stage(done, total int, job string)
+}
+
 // Worker runs one run and says how it went. It stops when ctx is cancelled (the run was superseded or cancelled; the
 // engine ignores what a stopped worker returns). A worker facts-only interface for remote workers comes later.
 type Worker interface {

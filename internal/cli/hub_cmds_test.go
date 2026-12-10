@@ -359,6 +359,34 @@ func TestPrintQueueShowsTheBacklogAndClampsAges(t *testing.T) {
 	mustContain(t, b.String(), "3 status post(s) waiting", "0s") // a submit time in the future reads as 0s
 }
 
+// The queue shows the place the hub sent and the wait it expects; a run with no wait says so.
+func TestPrintQueueShowsPlaceAndExpectedWait(t *testing.T) {
+	now := time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)
+	run := func(id string) api.Run {
+		return api.Run{ID: id, Sha: strings.Repeat("a", 40), Ref: "refs/heads/x", Class: api.ClassNormal, Submitted: now}
+	}
+	q := api.Queue{
+		Queued: []api.Run{run("r-1"), run("r-2")},
+		Place:  map[string]int{"r-1": 3, "r-2": 4}, // two working runs wait for the lane ahead of them
+		WaitMs: map[string]int64{"r-1": (12*time.Minute + 10*time.Second).Milliseconds()},
+	}
+	var b bytes.Buffer
+	if err := printQueue(&b, q, now); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	mustContain(t, out, "#3", "#4", "~13m", "wait unknown")
+	// A hub that sends no places and waits is read as before: by position in the list.
+	b.Reset()
+	if err := printQueue(&b, api.Queue{Queued: []api.Run{run("r-1")}}, now); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, b.String(), "#1")
+	if strings.Contains(b.String(), "wait unknown") == false {
+		t.Errorf("no wait column:\n%s", b.String())
+	}
+}
+
 func TestHubCancelBySha(t *testing.T) {
 	r := newCmdRig(t, hubrig.Options{})
 	r.hub.Engine.Pause()

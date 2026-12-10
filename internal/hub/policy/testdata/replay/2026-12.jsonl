@@ -1,0 +1,11 @@
+{"v":1,"at":"2026-12-01T10:02:00Z","kind":"job","repo":"alpha","sha":"a100001","run":"a1","job":"unit","idem":"0.4.0","mode":"enforce","lane":"light","outcome":"pass","queueMs":0,"durMs":120000}
+{"v":1,"at":"2026-12-01T10:10:00Z","kind":"job","repo":"alpha","sha":"a100001","run":"a1","job":"e2e","idem":"0.4.0","mode":"enforce","lane":"heavy","outcome":"pass","queueMs":0,"durMs":600000}
+{"v":1,"at":"2026-12-01T10:10:00Z","kind":"run","repo":"alpha","sha":"a100001","run":"a1","idem":"0.4.0","mode":"enforce","outcome":"pass","queueMs":0,"durMs":600000,"jobsPassed":2,"jobsTotal":2}
+{"v":1,"at":"2026-12-01T10:20:00Z","kind":"job","repo":"alpha","sha":"a200002","run":"a2","job":"e2e","idem":"0.4.0","mode":"enforce","lane":"heavy","outcome":"pass","queueMs":600000,"durMs":600000}
+{"v":1,"at":"2026-12-01T10:20:00Z","kind":"run","repo":"alpha","sha":"a200002","run":"a2","idem":"0.4.0","mode":"enforce","outcome":"pass","queueMs":600000,"durMs":1190000,"jobsPassed":1,"jobsTotal":1}
+{"v":1,"at":"2026-12-01T10:30:00Z","kind":"job","repo":"alpha","sha":"a300003","run":"a3","job":"e2e","idem":"0.4.0","mode":"enforce","lane":"heavy","outcome":"pass","queueMs":1200000,"durMs":600000}
+{"v":1,"at":"2026-12-01T10:30:00Z","kind":"run","repo":"alpha","sha":"a300003","run":"a3","idem":"0.4.0","mode":"enforce","outcome":"pass","queueMs":1200000,"durMs":1780000,"jobsPassed":1,"jobsTotal":1}
+{"v":1,"at":"2026-12-01T10:40:00Z","kind":"job","repo":"beta","sha":"b100001","run":"b1","job":"e2e","idem":"0.4.0","mode":"enforce","lane":"heavy","outcome":"pass","queueMs":1800000,"durMs":600000}
+{"v":1,"at":"2026-12-01T10:40:00Z","kind":"run","repo":"beta","sha":"b100001","run":"b1","idem":"0.4.0","mode":"enforce","outcome":"pass","queueMs":1800000,"durMs":2370000,"jobsPassed":1,"jobsTotal":1}
+{"v":1,"at":"2026-12-01T10:48:00Z","kind":"job","repo":"beta","sha":"b200002","run":"b2","job":"e2e","idem":"0.4.0","mode":"enforce","lane":"heavy","outcome":"not-tested","queueMs":2400000,"durMs":480000}
+{"v":1,"at":"2026-12-01T10:48:00Z","kind":"run","repo":"beta","sha":"b200002","run":"b2","idem":"0.4.0","mode":"enforce","outcome":"cancelled-deadline","queueMs":2400000,"durMs":2840000,"jobsTotal":1}

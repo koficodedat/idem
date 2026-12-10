@@ -100,9 +100,22 @@ func TestRepoForIgnoresAMainDirOfAnotherRepository(t *testing.T) {
 }
 
 func TestARunOfTheHubHasNoClockAndAlwaysQueuesWithoutALimit(t *testing.T) {
-	o := runOptions(api.Run{Sha: "abc", Ranges: []string{"x..abc"}}, nil)
+	o := runOptions(api.Run{Sha: "abc", Ranges: []string{"x..abc"}}, nil, nil)
 	if o.RunLimit >= 0 || !o.AdmitAlways || !o.NoQueueLimit || o.Sha != "abc" || len(o.Ranges) != 1 || o.Native || o.NoReuse || len(o.Only) != 0 {
 		t.Errorf("options %+v", o)
+	}
+	if o.HeavyGate != nil {
+		t.Errorf("a run without a gate got one: %v", o.HeavyGate)
+	}
+}
+
+// A view that is the hub's gate (policy: fair) is passed on to the scheduler; one that is not leaves the store's FIFO.
+func TestTheViewOfAFairHubIsTheRunsHeavyGate(t *testing.T) {
+	if o := runOptions(api.Run{Sha: "abc"}, nil, gateOf(&recView{})); o.HeavyGate != nil {
+		t.Errorf("a view that is not a gate became one: %v", o.HeavyGate)
+	}
+	if o := runOptions(api.Run{Sha: "abc"}, nil, gateOf(gatedView{&recView{}})); o.HeavyGate == nil {
+		t.Error("the hub's gate was not passed on")
 	}
 }
 

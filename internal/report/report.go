@@ -24,6 +24,8 @@ type Report struct {
 	Since   time.Time `json:"since"`
 	Until   time.Time `json:"until"`
 	Repos   []Repo    `json:"repos"`
+	// Hub is what the hub did with its runs (hub plan 7.4); nil when it decided none in the period.
+	Hub *Hub `json:"hub,omitempty"`
 }
 
 // Repo is one repository's figures.
@@ -202,6 +204,7 @@ func Build(lines []metrics.Line, since, until time.Time) Report {
 		}
 		r.Repos = append(r.Repos, rp)
 	}
+	r.Hub = buildHub(lines, since)
 	return r
 }
 
@@ -321,7 +324,7 @@ func ParseSince(s string) (time.Duration, error) {
 func (r Report) Text() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "idem report · %s to %s\n", r.Since.Local().Format("2006-01-02 15:04"), r.Until.Local().Format("2006-01-02 15:04"))
-	if len(r.Repos) == 0 {
+	if len(r.Repos) == 0 && r.Hub == nil {
 		b.WriteString("\nno measurements in this period\n")
 		return b.String()
 	}
@@ -347,6 +350,9 @@ func (r Report) Text() string {
 				fmt.Fprintf(&b, "  %s %s: %s\n", rp.Name, j.Name, strings.Join(parts, " · "))
 			}
 		}
+	}
+	if r.Hub != nil {
+		r.Hub.text(&b)
 	}
 	return b.String()
 }

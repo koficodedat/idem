@@ -3,6 +3,7 @@ package status
 import (
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -131,6 +132,32 @@ func TestNoticesAreNotAttestations(t *testing.T) {
 	} {
 		if a, ok := Parse(s); ok {
 			t.Errorf("Parse(%q) accepted: %+v", s, a)
+		}
+	}
+}
+
+// The hub keeps the text after the prefix in its outbox; QueuedText and RunningText are what FormatQueued and
+// FormatRunning put there, so the two cannot drift apart.
+func TestDetailTextMatchesTheFullFormats(t *testing.T) {
+	p := "idem/1 tree=" + tree + " "
+	if got, want := QueuedText(3, "12m"), FormatQueued(tree, 3, "12m"); p+got != want {
+		t.Errorf("queued %q vs %q", got, want)
+	}
+	if got, want := RunningText(1, 3, "e2e", "", ""), FormatRunning(tree, 1, 3, "e2e", "", ""); p+got != want {
+		t.Errorf("running %q vs %q", got, want)
+	}
+}
+
+func TestWaitText(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "1m"}, {20 * time.Second, "1m"}, {time.Minute, "1m"}, {61 * time.Second, "2m"}, {12*time.Minute + 10*time.Second, "13m"},
+		{59 * time.Minute, "59m"}, {60 * time.Minute, "1h"}, {75 * time.Minute, "1h15m"}, {26 * time.Hour, "26h"},
+	} {
+		if got := Wait(c.d); got != c.want {
+			t.Errorf("Wait(%v) = %q, want %q", c.d, got, c.want)
 		}
 	}
 }

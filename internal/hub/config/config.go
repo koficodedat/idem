@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -27,6 +28,10 @@ const (
 	DefaultKeepDays    = 14
 	MaxKeepDays        = 3650
 	PolicyFIFO         = "fifo"
+	PolicyFair         = "fair"
+	DefaultAging       = policy.DefaultAging
+	MinAging           = time.Minute
+	MaxAging           = 72 * time.Hour
 )
 
 // Config is the parsed hub.yml.
@@ -34,21 +39,23 @@ type Config struct {
 	KeepRunning bool   // a newer push does not interrupt a run that already started
 	Notify      bool   // a macOS notification at the end of a run
 	Concurrency int    // runs the hub works on at once
-	Policy      string // "fifo" in slice 1
+	Policy      string // "fair" (the order of slice 2: classes, fair share, aging, ETA, progress) or "fifo" (slice 1)
 	KeepDays    int    // finished runs older than this are forgotten (run files and event logs)
+	// Aging is how long a normal run waits before it goes ahead of fair share. Only `policy: fair` reads it.
+	Aging time.Duration
 }
 
 // Defaults is the config of a machine with no file.
 func Defaults() Config {
-	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFIFO, KeepDays: DefaultKeepDays}
+	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFair, KeepDays: DefaultKeepDays, Aging: DefaultAging}
 }
 
 // Settings turns the config into the knobs the engine takes.
 func (c Config) Settings() policy.Settings {
-	return policy.Settings{Cap: c.Concurrency, KeepRunning: c.KeepRunning}
+	return policy.Settings{Cap: c.Concurrency, KeepRunning: c.KeepRunning, Fair: c.Policy == PolicyFair, Aging: c.Aging}
 }
 
-var knownKeys = []string{"concurrency", "keep-days", "keep-running", "notify", "policy"}
+var knownKeys = []string{"aging", "concurrency", "keep-days", "keep-running", "notify", "policy"}
 
 // Parse decodes strictly. A key left out takes its default; a key that is not known, or a value of the wrong kind,
 // is an error that names it.
@@ -107,6 +114,7 @@ func apply(c Config, m map[string]any) (Config, error) {
 		{"notify", func(v any) error { return setBool(&c.Notify, v) }},
 		{"concurrency", func(v any) error { return setConcurrency(&c.Concurrency, v) }},
 		{"policy", func(v any) error { return setPolicy(&c.Policy, v) }},
+		{"aging", func(v any) error { return setAging(&c.Aging, v) }},
 		{"keep-days", func(v any) error { return setKeepDays(&c.KeepDays, v) }},
 	} {
 		v, ok := m[f.key]
@@ -152,10 +160,26 @@ func setKeepDays(dst *int, v any) error {
 
 func setPolicy(dst *string, v any) error {
 	s, ok := v.(string)
-	if !ok || s != PolicyFIFO {
-		return fmt.Errorf("%v is not supported; only %q exists", v, PolicyFIFO)
+	if !ok || (s != PolicyFIFO && s != PolicyFair) {
+		return fmt.Errorf("%v is not supported; use %q or %q", v, PolicyFair, PolicyFIFO)
 	}
 	*dst = s
+	return nil
+}
+
+func setAging(dst *time.Duration, v any) error {
+	s, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("%v is not a duration such as 30m", v)
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("%q is not a duration such as 30m", s)
+	}
+	if d < MinAging || d > MaxAging {
+		return fmt.Errorf("%s is not between %s and %s", s, MinAging, MaxAging)
+	}
+	*dst = d
 	return nil
 }
 

@@ -45,6 +45,9 @@ type rig struct {
 	sp     *hubtest.Spawner
 	eng    *core.Engine
 	set    policy.Settings
+	hist   func() policy.History // the metrics log for the expected wait; nil: none
+	ended  func(api.Run)         // OnEnded; nil: none
+	custom core.Worker           // replaces the scripted worker when set
 
 	mu   sync.Mutex
 	errs []error
@@ -68,8 +71,13 @@ func (r *rig) restart() {
 }
 
 func (r *rig) newEngine(s core.Store) *core.Engine {
+	var w core.Worker = r.worker
+	if r.custom != nil {
+		w = r.custom
+	}
 	return core.New(core.Options{
-		Store: s, Worker: r.worker, Poster: r.gh, Clock: r.clock, Settings: r.set, Spawn: r.sp.Spawn,
+		Store: s, Worker: w, Poster: r.gh, Clock: r.clock, Settings: r.set, Spawn: r.sp.Spawn,
+		History: r.hist, OnEnded: r.ended,
 		OnError: func(err error) { r.mu.Lock(); r.errs = append(r.errs, err); r.mu.Unlock() },
 	})
 }

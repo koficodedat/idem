@@ -111,7 +111,18 @@ func TestRunMonitorFollowsTheRunOptions(t *testing.T) {
 	if !m.AdmitAlways || !m.NoQueueLimit {
 		t.Errorf("hub options not applied: %+v", m)
 	}
+	if m.HeavyGate != nil || a.runMonitor("R3", "abc", c, RunOptions{}).HeavyGate != nil {
+		t.Error("a run without a gate got one")
+	}
+	g := testGate{}
+	if m := a.runMonitor("R4", "abc", c, RunOptions{HeavyGate: g}); m.HeavyGate != g {
+		t.Errorf("the hub's gate was not passed on: %v", m.HeavyGate)
+	}
 }
+
+type testGate struct{}
+
+func (testGate) Turn(context.Context, string, func(string)) (func(), error) { return func() {}, nil }
 
 // fakeDocker is a docker client that answers `version`, `image inspect` and `pull` from a script, so the image tests
 // need no daemon. Its pull creates the marker that makes the image present.

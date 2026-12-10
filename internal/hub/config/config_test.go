@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEmptyFileIsTheDefaults(t *testing.T) {
@@ -18,7 +19,7 @@ func TestEmptyFileIsTheDefaults(t *testing.T) {
 
 func TestDefaults(t *testing.T) {
 	d := Defaults()
-	if d.KeepRunning || d.Notify || d.Concurrency != 6 || d.Policy != "fifo" || d.KeepDays != 14 {
+	if d.KeepRunning || d.Notify || d.Concurrency != 6 || d.Policy != "fair" || d.KeepDays != 14 || d.Aging != 30*time.Minute {
 		t.Fatalf("defaults: %+v", d)
 	}
 }
@@ -113,7 +114,43 @@ func TestKeepDays(t *testing.T) {
 
 func TestSettings(t *testing.T) {
 	s := Config{KeepRunning: true, Concurrency: 4, Policy: "fifo"}.Settings()
-	if !s.KeepRunning || s.Cap != 4 {
+	if !s.KeepRunning || s.Cap != 4 || s.Fair {
 		t.Fatalf("got %+v", s)
+	}
+	s = Config{Concurrency: 4, Policy: "fair", Aging: 45 * time.Minute}.Settings()
+	if !s.Fair || s.Aging != 45*time.Minute {
+		t.Fatalf("got %+v", s)
+	}
+}
+
+// The default is the fair order; fifo is the slice 1 order and the way back.
+func TestPolicyKey(t *testing.T) {
+	if s := Defaults().Settings(); !s.Fair {
+		t.Errorf("the default policy is not fair: %+v", s)
+	}
+	for in, want := range map[string]bool{"policy: fair": true, "policy: fifo": false} {
+		c, err := Parse([]byte(in))
+		if err != nil || c.Settings().Fair != want {
+			t.Errorf("%q: %+v %v", in, c, err)
+		}
+	}
+	if _, err := Parse([]byte("policy: lifo")); err == nil || !strings.Contains(err.Error(), "fair") || !strings.Contains(err.Error(), "fifo") {
+		t.Errorf("an unknown policy must name the two that exist: %v", err)
+	}
+}
+
+func TestAgingKey(t *testing.T) {
+	c, err := Parse([]byte("aging: 45m\n"))
+	if err != nil || c.Aging != 45*time.Minute {
+		t.Fatalf("got %+v, %v", c, err)
+	}
+	c, err = Parse([]byte("aging: 1h30m\n"))
+	if err != nil || c.Aging != 90*time.Minute {
+		t.Fatalf("got %+v, %v", c, err)
+	}
+	for _, bad := range []string{"aging: 0", "aging: 0s", "aging: -5m", "aging: soon", "aging: 30", "aging: 1000h", "aging: 10s"} {
+		if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "aging") {
+			t.Errorf("%q: want an error that names the key, got %v", bad, err)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -35,6 +36,11 @@ const sep = " · "
 // FormatQueued renders a pending description for a commit that waits. A place below 1 and an empty wait are left
 // out. wait is a duration such as "6m"; the text adds the "~".
 func FormatQueued(tree string, place int, wait string) string {
+	return fit(tree, QueuedText(place, wait))
+}
+
+// QueuedText is the text after the prefix of a queued description: what FormatQueued adds to "idem/1 tree=<tree> ".
+func QueuedText(place int, wait string) string {
 	s := "queued"
 	if place >= 1 {
 		s += " #" + strconv.Itoa(place)
@@ -42,12 +48,32 @@ func FormatQueued(tree string, place int, wait string) string {
 	if wait != "" {
 		s += sep + "~" + wait
 	}
-	return fit(tree, s)
+	return s
+}
+
+// Wait renders an expected wait for FormatQueued: whole minutes, rounded up and at least one ("~1m"), or hours and
+// minutes from an hour on ("1h15m"). A wait in minutes that jitters by seconds must not look like news.
+func Wait(d time.Duration) string {
+	m := int((d + time.Minute - 1) / time.Minute)
+	switch {
+	case m < 1:
+		m = 1
+	case m >= 60 && m%60 == 0:
+		return strconv.Itoa(m/60) + "h"
+	case m >= 60:
+		return strconv.Itoa(m/60) + "h" + strconv.Itoa(m%60) + "m"
+	}
+	return strconv.Itoa(m) + "m"
 }
 
 // FormatRunning renders a pending description for a commit that runs. total below 1 leaves the count out; an empty
 // job, elapsed or left is left out. elapsed and left are durations such as "2m10s"; the text adds the "~".
 func FormatRunning(tree string, done, total int, job, elapsed, left string) string {
+	return fit(tree, RunningText(done, total, job, elapsed, left))
+}
+
+// RunningText is the text after the prefix of a running description: what FormatRunning adds to the prefix.
+func RunningText(done, total int, job, elapsed, left string) string {
 	s := "running"
 	if total >= 1 {
 		s += " " + strconv.Itoa(done) + "/" + strconv.Itoa(total)
@@ -61,7 +87,7 @@ func FormatRunning(tree string, done, total int, job, elapsed, left string) stri
 	if left != "" {
 		s += sep + "~" + left + " left"
 	}
-	return fit(tree, s)
+	return s
 }
 
 // FormatNotTested renders an error description: idem could not give a verdict, and says why. Long reasons are cut.

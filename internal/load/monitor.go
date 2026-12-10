@@ -64,6 +64,10 @@ type Monitor struct {
 	// NoQueueLimit removes the limit on a wait for room and on a wait for an exclusive lock: a job waits as long as it
 	// takes, and only the run's own end stops it. The hub sets it: a queued run has no push to hold up.
 	NoQueueLimit bool
+	// HeavyGate, when set, is the hub's own order for the heavy lane (hub plan 4.1): a heavy job asks it for the turn
+	// before it takes a ticket in the store, so the hub keeps at most one heavy ticket there and decides which of its
+	// runs uses it. Nil, the sync run's value, leaves every heavy job in the store's FIFO.
+	HeavyGate HeavyGate
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
@@ -138,9 +142,18 @@ func (m *Monitor) Admission(job string) (Admitted, bool) {
 	return a, ok
 }
 
+// HeavyGate gives out the turn on the heavy lane to the heavy jobs of one process (the hub's runs).
+type HeavyGate interface {
+	// Turn blocks until it is the turn of job, and tells wait why it waits. The turn lasts until release is called.
+	// It returns ctx's error when the wait is cancelled. Any other error means the gate cannot be used: the job then
+	// goes to the store's line without a turn.
+	Turn(ctx context.Context, job string, wait func(string)) (release func(), err error)
+}
+
 // Slot is one job's lease and measurements.
 type Slot struct {
 	m      *Monitor
+	gate   func() // gives back the hub's turn; nil without one
 	job    string
 	native bool
 	h      *sched.Handle
@@ -193,8 +206,14 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	var err error
 	if m.Queueing() {
 		var a admission
+		turn, terr := m.takeTurn(ctx, lane, job.Name, wait)
+		if terr != nil {
+			return nil, terr
+		}
+		s.gate = turn
 		a, err = m.admit(ctx, job.Name, place, lane, ask, wait)
 		if err != nil {
+			s.giveBackTurn()
 			var busy *BusyError
 			if errors.As(err, &busy) {
 				l := s.entry
@@ -247,6 +266,31 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		s.fill(last) // never samples here: Enter must not delay the job
 	}
 	return s, nil
+}
+
+// takeTurn asks the hub's gate for the heavy lane. It returns a release that is safe to call more than once, or nil
+// when there is no gate or the job is light. A cancelled ctx is the only error; a gate that fails otherwise is left
+// out, so a fault in the hub's order cannot fail a gate (the job takes its place in the store's line instead).
+func (m *Monitor) takeTurn(ctx context.Context, lane sched.Lane, job string, wait func(string)) (func(), error) {
+	if m.HeavyGate == nil || lane != sched.Heavy {
+		return nil, nil
+	}
+	rel, err := m.HeavyGate.Turn(ctx, job, wait)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	var once sync.Once
+	return func() { once.Do(rel) }, nil
+}
+
+// giveBackTurn releases the hub's turn, if the slot has one.
+func (s *Slot) giveBackTurn() {
+	if s.gate != nil {
+		s.gate()
+	}
 }
 
 // fill records the machine as the job found it. The first sample taken after Enter does this when none was
@@ -625,6 +669,7 @@ func (s *Slot) Done(e JobEnd) {
 	if s.h != nil {
 		s.h.Release()
 	}
+	s.giveBackTurn() // after the lease: the next run asks the store only once this one's ticket is gone
 	s.m.mu.Lock()
 	delete(s.m.slots, s.job)
 	if s.m.peaks == nil {

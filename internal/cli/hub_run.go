@@ -68,7 +68,8 @@ func hubRunCmd(env hubEnv) *cobra.Command {
 			defer stop()
 			o := daemon.Options{
 				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster,
-				Resolver: accept.Git{}, Validator: hubValidator(parts.Validator), Pins: accept.New(),
+				MetricsDir: filepath.Join(parts.WorkState, "metrics"), // the log sync runs write, and `idem report` reads
+				Resolver:   accept.Git{}, Validator: hubValidator(parts.Validator), Pins: accept.New(),
 				Version: version.Version, Checks: parts.Checks, Log: cmd.ErrOrStderr(),
 				Recover: parts.Recover, SelfCheck: parts.SelfCheck, Close: parts.Close,
 			}

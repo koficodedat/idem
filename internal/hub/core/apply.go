@@ -56,6 +56,9 @@ func (e *Engine) after(d policy.Decision, prev, next api.Run) error {
 		return e.post(next, api.PostRunning, "running")
 	case policy.OpFinish, policy.OpInterrupt:
 		e.stopWorker(next.ID)
+		if e.o.OnEnded != nil {
+			e.o.OnEnded(next)
+		}
 		return e.postFinal(next)
 	case policy.OpDone:
 		return e.purge(next.ID)
@@ -85,12 +88,22 @@ func (e *Engine) post(run api.Run, kind api.PostKind, text string) error {
 	if run.Class == api.ClassReuse {
 		return nil
 	}
-	return e.enqueue(entriesFor(run, kind, api.PostPending, text, targets(run)))
+	es := entriesFor(run, kind, api.PostPending, text, targets(run))
+	if e.o.Settings.Fair { // progress: only what is new, numbered, and bounded (progress.go)
+		var err error
+		if es, err = e.sequenced(es); err != nil {
+			return err
+		}
+	}
+	return e.enqueue(es)
 }
 
 func (e *Engine) postQueued(run api.Run) error {
 	if run.State != api.StateQueued {
 		return nil
+	}
+	if e.o.Settings.Fair {
+		return e.refreshLine()
 	}
 	text := "queued"
 	if p := policy.Info(e.snapshot(), run.ID).Position; p > 0 {
