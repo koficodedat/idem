@@ -61,6 +61,7 @@ check() { # check <what> <command...>: passes when the command succeeds
 	if "$@" >/dev/null 2>&1; then say "  ok    $what"; else say "  FAIL  $what"; FAILS=$((FAILS + 1)); fi
 }
 eq() { [ "$1" = "$2" ]; }                       # eq <got> <want>
+between() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; } # between <got> <low> <high>
 has() { printf '%s' "$1" | grep -q -- "$2"; } # has <text> <pattern>
 lacks() { ! has "$1" "$2"; }
 
@@ -217,7 +218,7 @@ s_feature() {
 	check "the commit is pinned while the run waits or works" has "$(git -C "$W/w/alpha1" for-each-ref refs/idem/hub)" "$sha"
 	wait_run alpha1
 	check "idem wait ends 0" eq "$WAIT_RC" 0
-	check "GitHub got one pending" eq "$(gh_posts alpha1 "$sha" pending)" 1
+	check "GitHub got progress pendings (1 to 5), not a flood" between "$(gh_posts alpha1 "$sha" pending)" 1 5
 	check "GitHub got one success" eq "$(gh_posts alpha1 "$sha" success)" 1
 	check "the pending names the tree" has "$(gh_line "$sha" pending)" "idem/1 tree=$tree"
 	check "the success names the tree and the platform" has "$(gh_line "$sha" success)" "idem/1 tree=$tree img=$PLATFORM"
@@ -328,7 +329,7 @@ s_kill9() {
 	check "idem wait ends 0 after the restart" eq "$WAIT_RC" 0
 	check "the old hub's containers are gone" wait_until 15 no_containers "$old"
 	sleep 2
-	check "GitHub got one pending" eq "$(gh_posts alpha1 "$sha" pending)" 1
+	check "GitHub got progress pendings (1 to 5), not a flood" between "$(gh_posts alpha1 "$sha" pending)" 1 5
 	check "GitHub got one success" eq "$(gh_posts alpha1 "$sha" success)" 1
 }
 
