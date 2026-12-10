@@ -42,6 +42,8 @@ type Engine struct {
 	cancels map[string]context.CancelFunc // per active run; cancelling stops its worker
 	live    map[string]bool               // runs whose worker has not returned yet
 	held    map[string]*heldVerdict       // verdicts that could not be saved yet
+	gen     map[string]uint64             // per run: how many workers were started; ties a verdict to its worker
+	wake    chan struct{}                 // wakes Serve when a held verdict is due sooner than it planned for
 	root    context.Context
 }
 
@@ -58,7 +60,8 @@ func New(o Options) *Engine {
 	}
 	e := &Engine{
 		o: o, runs: map[string]api.Run{}, cancels: map[string]context.CancelFunc{}, root: context.Background(),
-		live: map[string]bool{}, held: map[string]*heldVerdict{}, outbox: NewOutbox(o.Store, o.Poster, o.Clock),
+		live: map[string]bool{}, held: map[string]*heldVerdict{}, gen: map[string]uint64{},
+		wake: make(chan struct{}, 1), outbox: NewOutbox(o.Store, o.Poster, o.Clock),
 	}
 	e.outbox.OnDelivered = e.delivered
 	return e

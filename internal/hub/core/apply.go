@@ -68,7 +68,9 @@ func (e *Engine) spawn(run api.Run) {
 	ctx, cancel := context.WithCancel(e.root)
 	e.cancels[run.ID] = cancel
 	e.live[run.ID] = true
-	e.o.Spawn(func() { e.execute(ctx, run) })
+	e.gen[run.ID]++
+	gen := e.gen[run.ID]
+	e.o.Spawn(func() { e.execute(ctx, run, gen) })
 }
 
 func (e *Engine) stopWorker(id string) {

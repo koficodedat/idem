@@ -77,6 +77,10 @@ type OutboxEntry struct {
 	// win: an older run's undelivered post is retired instead of landing after a newer result.
 	RunAt time.Time `json:"run_at,omitzero"`
 
+	// Clone is the git common dir of the run's repository. Two clones of one GitHub repo have separate runs of the
+	// same sha; only runs of one clone retire each other's posts.
+	Clone string `json:"clone,omitempty"`
+
 	Created     time.Time `json:"created,omitzero"`
 	Due         time.Time `json:"due,omitzero"`     // earliest next attempt
 	Expires     time.Time `json:"expires,omitzero"` // zero for final posts: they never expire
