@@ -65,9 +65,18 @@ func TestHubRunRecoversAtStartAndReportsTheSelfChecks(t *testing.T) {
 	log := fakeDockerOnPath(t)
 	startRun(t, r) // no withParts: the real worker and poster
 	waitHello(t, r.state)
-	_, hello, err := client.Connect(context.Background(), client.Options{Socket: filepath.Join(r.state, "hub.sock"), HelloTimeout: 15 * time.Second})
-	if err != nil {
-		t.Fatal(err)
+	// The self-checks run in the background: hello says "checking" until the first result is in.
+	var hello client.HelloResult
+	for i := 0; i < 1500; i++ {
+		var err error
+		_, hello, err = client.Connect(context.Background(), client.Options{Socket: filepath.Join(r.state, "hub.sock"), HelloTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hello.Hello.Checks) > 0 && hello.Hello.Checks[0].Name != "self-check" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	checks := map[string]bool{}
 	for _, c := range hello.Hello.Checks {

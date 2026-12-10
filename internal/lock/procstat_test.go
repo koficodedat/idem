@@ -1,6 +1,7 @@
 package lock
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
@@ -34,47 +35,123 @@ func TestStartFromTicks(t *testing.T) {
 	}
 }
 
-// The boot time is read once: a wall clock that steps forward afterwards (btime moves with it) does not move the start
-// times computed from it, so a process is not taken for one that started after its lock.
-func TestBootTimeIsReadOnce(t *testing.T) {
-	reads := 0
-	boot := time.Unix(1_700_000_000, 0)
-	b := &bootClock{read: func() (time.Time, bool) { reads++; return boot, true }}
-	first, ok := b.get()
-	if !ok || !first.Equal(boot) {
-		t.Fatalf("first read %v %v", first, ok)
+func TestParseUptime(t *testing.T) {
+	d, ok := parseUptime([]byte("12345.67 98765.43\n"))
+	if !ok || d != 12345*time.Second+670*time.Millisecond {
+		t.Errorf("uptime %v %v", d, ok)
 	}
-	boot = boot.Add(3 * time.Hour) // the wall clock stepped forward
-	second, _ := b.get()
-	if !second.Equal(first) || reads != 1 {
-		t.Errorf("second read %v after %d reads: the boot time moved with the clock", second, reads)
+	for _, bad := range []string{"", "x 1", "-5 1", "\n"} {
+		if _, ok := parseUptime([]byte(bad)); ok {
+			t.Errorf("%q parsed", bad)
+		}
 	}
 }
 
-// A boot time that could not be read is tried again next time, not remembered as missing.
-func TestBootTimeIsTriedAgainAfterAFailure(t *testing.T) {
+// The boot time is the wall clock minus the time since boot, so it moves when the wall clock steps. Each boot time seen
+// is kept as a frame, and a process's start is the earliest it has in any frame: a record written before a step is in
+// the old frame, one written after it in the new, and neither may make a live holder look newer than its record.
+func TestBootTimeFollowsTheWallClockWithoutMovingEarlierStarts(t *testing.T) {
+	boot := time.Unix(1_700_000_000, 0)
+	reads := 0
+	b := &bootFrames{read: func() (time.Time, bool) { reads++; return boot, true }}
+	const ticks = 123456 // 1234.56 s after boot
+	first, ok := b.start(ticks)
+	if !ok || !first.Equal(boot.Add(1234*time.Second+560*time.Millisecond)) {
+		t.Fatalf("first start %v %v", first, ok)
+	}
+	// Wall-clock jitter inside the margin changes nothing and adds no frame.
+	boot = boot.Add(startMargin / 2)
+	if got, _ := b.start(ticks); !got.Equal(first) || len(b.frames) != 1 {
+		t.Errorf("jitter: start %v, %d frames", got, len(b.frames))
+	}
+	boot = time.Unix(1_700_000_000, 0)
+	// The wall clock steps FORWARD 3 h: the boot time derived now is 3 h later. A record written before the step
+	// (its time in the old frame) must not read as older than the process: the earlier frame still counts.
+	boot = boot.Add(3 * time.Hour)
+	got, _ := b.start(ticks)
+	if !got.Equal(first) {
+		t.Errorf("after a forward step a start moved to %v, want it still %v (records written before the step)", got, first)
+	}
+	if len(b.frames) != 2 {
+		t.Errorf("%d frames after one step, want 2", len(b.frames))
+	}
+	// A step BACK of 5 h from there: records written after it are in a frame 5 h before the one before.
+	boot = boot.Add(-5 * time.Hour)
+	got, _ = b.start(ticks)
+	want := time.Unix(1_700_000_000, 0).Add(-2*time.Hour + 1234*time.Second + 560*time.Millisecond)
+	if !got.Equal(want) {
+		t.Errorf("after a step back the start is %v, want %v: the earliest frame decides", got, want)
+	}
+	// Stepping back to a boot time already seen adds no frame.
+	boot = time.Unix(1_700_000_000, 0)
+	b.start(ticks)
+	if len(b.frames) != 3 {
+		t.Errorf("%d frames after a return to a seen boot time, want 3", len(b.frames))
+	}
+}
+
+// A process is judged to have started after a record only when it did in every frame the clock has had: a holder whose
+// record is in either frame of a stepped clock is never taken for a reused pid.
+func TestAStepOfTheWallClockNeverMakesALiveHolderLookReused(t *testing.T) {
+	boot0 := time.Unix(1_700_000_000, 0)
+	for name, step := range map[string]time.Duration{"forward 3h": 3 * time.Hour, "back 3h": -3 * time.Hour} {
+		boot := boot0
+		b := &bootFrames{read: func() (time.Time, bool) { return boot, true }}
+		const ticks = 360000 // started 1 h after boot
+		b.start(ticks)
+		boot = boot0.Add(step) // the clock steps; a later read sees the new frame
+		start, _ := b.start(ticks)
+		// The holder took its lock 10 minutes after it started, by the clock of the frame it was in: before the step in
+		// the old frame, or after it in the new one.
+		for frame, since := range map[string]time.Time{
+			"old frame": boot0.Add(time.Hour + 10*time.Minute),
+			"new frame": boot0.Add(step).Add(time.Hour + 10*time.Minute),
+		} {
+			if start.After(since.Add(startMargin)) {
+				t.Errorf("%s, record in the %s: the process looks started after its record (start %v, record %v)", name, frame, start, since)
+			}
+		}
+	}
+}
+
+// A boot time that cannot be read says so; nothing is remembered from a failed read.
+func TestBootTimeFailsOpen(t *testing.T) {
 	works := false
-	b := &bootClock{read: func() (time.Time, bool) { return time.Unix(5, 0), works }}
-	if _, ok := b.get(); ok {
+	b := &bootFrames{read: func() (time.Time, bool) { return time.Unix(5, 0), works }}
+	if _, ok := b.start(1); ok || len(b.frames) != 0 {
 		t.Fatal("a failed read reported success")
 	}
 	works = true
-	if got, ok := b.get(); !ok || !got.Equal(time.Unix(5, 0)) {
+	if got, ok := b.start(100); !ok || !got.Equal(time.Unix(6, 0)) {
 		t.Errorf("after the read works: %v %v", got, ok)
 	}
 }
 
-// The start time of a process is only as exact as the clocks it is read from; a Linux one is derived from the boot
-// time, so it gets the wider margin.
+// The margin is part of what the checks mean: a process that started exactly the margin after a record is still the
+// record's own, one millisecond later is not. A Linux start time is derived from the boot time, so its margin is wider.
 func TestAProcessStartedWithinTheMarginIsNotAfter(t *testing.T) {
-	old := startOf
-	start := time.Now()
-	startOf = func(int) (time.Time, bool) { return start, true }
-	defer func() { startOf = old }()
-	if after, known := StartedAfter(1, start.Add(-startMargin/2)); !known || after {
-		t.Errorf("started half a margin after the record: after %v known %v", after, known)
+	want := time.Second
+	if runtime.GOOS == "linux" {
+		want = 5 * time.Second
 	}
-	if after, _ := StartedAfter(1, start.Add(-startMargin-time.Second)); !after {
-		t.Error("started well after the record: not after")
+	if startMargin != want {
+		t.Fatalf("startMargin is %v on %s, want %v: a change of the margin needs this test and its comment changed", startMargin, runtime.GOOS, want)
+	}
+	old := startOf
+	defer func() { startOf = old }()
+	at := time.Now()
+	for name, c := range map[string]struct {
+		start time.Time
+		after bool
+	}{
+		"just inside":  {at.Add(want - time.Millisecond), false},
+		"exactly":      {at.Add(want), false},
+		"just outside": {at.Add(want + time.Millisecond), true},
+		"before":       {at.Add(-time.Hour), false},
+	} {
+		startOf = func(int) (time.Time, bool) { return c.start, true }
+		if after, known := StartedAfter(1, at); !known || after != c.after {
+			t.Errorf("%s: after %v known %v, want after %v", name, after, known, c.after)
+		}
 	}
 }

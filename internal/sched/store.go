@@ -477,6 +477,20 @@ func (s Store) Leases() []Lease {
 	return ls
 }
 
+// LiveLeases is Leases that removes nothing: a lease whose holder is gone is left out of the list and left on disk. For
+// a reader that only looks (idem doctor).
+func (s Store) LiveLeases() []Lease {
+	var out []Lease
+	now := time.Now()
+	for _, f := range s.leaseFiles() {
+		if s.judge(f, now) != leaseStale {
+			out = append(out, f.asLease())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Admitted.Before(out[j].Admitted) })
+	return out
+}
+
 // cleanup is what a waiter clears before it waits again (design §4.8.3, "A holder that is gone"): the orphans' runs to
 // reap and the gone heavy lock holders' process groups to stop. It is done without the admit lock: a reap or a stop
 // can take seconds, and every other waiter would wait for it. The leases count until they are gone, so admission

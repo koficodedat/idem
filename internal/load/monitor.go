@@ -64,11 +64,6 @@ type Monitor struct {
 	// NoQueueLimit removes the limit on a wait for room and on a wait for an exclusive lock: a job waits as long as it
 	// takes, and only the run's own end stops it. The hub sets it: a queued run has no push to hold up.
 	NoQueueLimit bool
-	// Shared, when set, is the process's one machine poll: Start attaches to it instead of polling for itself, so
-	// several runs in one process (the hub's) read the machine once per interval between them. Take and Stats should
-	// then be its Sample and Containers, so the monitor's other readers and its waiters use the same cache. Nil (a sync
-	// run) polls alone.
-	Shared *Shared
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
@@ -474,24 +469,6 @@ func (m *Monitor) Start() {
 	}
 	m.stop, m.done = make(chan struct{}), make(chan struct{})
 	m.pollCtx, m.pollStop = context.WithCancel(context.Background())
-	if m.Shared != nil {
-		readings := m.Shared.attach()
-		go func() {
-			defer close(m.done)
-			defer m.Shared.detach(readings)
-			for {
-				select {
-				case <-m.stop:
-					return
-				case r := <-readings:
-					m.pollWith(
-						func(context.Context) (sched.Sample, error) { return r.sm, r.err },
-						func(context.Context) ([]sample.RunStat, error) { return r.stats, r.statsErr })
-				}
-			}
-		}()
-		return
-	}
 	every := m.Poll
 	if every <= 0 {
 		every = DefaultPoll
@@ -512,11 +489,7 @@ func (m *Monitor) Start() {
 	}()
 }
 
-func (m *Monitor) pollOnce() { m.pollWith(m.Take, m.Stats) }
-
-// pollWith is one poll: take reads the machine and stats the containers, either from Docker or, for a monitor on a
-// shared poll, from the reading that poll handed it. A nil one reads nothing.
-func (m *Monitor) pollWith(take func(context.Context) (sched.Sample, error), stats func(context.Context) ([]sample.RunStat, error)) {
+func (m *Monitor) pollOnce() {
 	ctx, cancel := context.WithTimeout(m.pollCtx, 20*time.Second)
 	defer cancel()
 	snapshot := func() []*Slot {
@@ -528,10 +501,10 @@ func (m *Monitor) pollWith(take func(context.Context) (sched.Sample, error), sta
 		}
 		return out
 	}
-	if take != nil {
+	if m.Take != nil {
 		// Partial readings are kept here; Admission names what is missing. A whole one is also kept in the store's
 		// Readings, with the leases read before it, for this run's waiters (design §4.8.3).
-		r, _ := m.Store.Read(ctx, take)
+		r, _ := m.Store.Read(ctx, m.Take)
 		sm := r.Sample
 		m.mu.Lock()
 		m.last, m.haveLast, m.lastAt = sm, true, m.now()
@@ -543,12 +516,12 @@ func (m *Monitor) pollWith(take func(context.Context) (sched.Sample, error), sta
 			}
 		}
 	}
-	if stats != nil {
-		if rs, err := stats(ctx); err == nil {
+	if m.Stats != nil {
+		if stats, err := m.Stats(ctx); err == nil {
 			for _, s := range snapshot() {
 				re := nameRe(m.RunID, s.job)
 				var use sched.Pool
-				for _, c := range rs {
+				for _, c := range stats {
 					if re.MatchString(c.Name) {
 						use.CPU += c.CPU
 						use.Mem += c.Mem

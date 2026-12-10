@@ -2,6 +2,7 @@ package sched
 
 import (
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 
@@ -19,7 +20,10 @@ func TestAZombiesTicketHoldsNoPlace(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for lock.PIDAlive(cmd.Process.Pid) {
 		if time.Now().After(deadline) {
-			t.Skip("process states cannot be read here, or the child did not exit")
+			if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+				t.Skip("process states cannot be read here")
+			}
+			t.Fatal("an exited, unreaped child still counts as alive: a zombie holds a place")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

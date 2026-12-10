@@ -35,24 +35,67 @@ func startFromTicks(boot time.Time, ticks uint64) time.Time {
 	return boot.Add(time.Duration(ticks) * time.Second / clockTicks)
 }
 
-// bootClock is the machine's boot time, read once. /proc/stat's btime is the wall clock minus the time since boot, so
-// it moves when the wall clock steps (NTP, a resume from sleep); every start time computed from a later read would move
-// with it, and a live holder would look like a process that started after its lock. Read once, a step after the first
-// read changes nothing here.
-type bootClock struct {
-	read func() (time.Time, bool)
-
-	mu sync.Mutex
-	t  time.Time
-	ok bool
+// parseUptime reads /proc/uptime: the seconds since boot, suspend included, as its first field.
+func parseUptime(raw []byte) (time.Duration, bool) {
+	f := strings.Fields(string(raw))
+	if len(f) == 0 {
+		return 0, false
+	}
+	s, err := strconv.ParseFloat(f[0], 64)
+	if err != nil || s < 0 {
+		return 0, false
+	}
+	return time.Duration(s * float64(time.Second)), true
 }
 
-// get is the boot time as first read. A read that failed is not remembered: the next call tries again.
-func (b *bootClock) get() (time.Time, bool) {
+// maxFrames bounds the boot times kept. A machine's wall clock does not step often; past the bound the oldest frame is
+// forgotten, which can only make a record older than it look newer than its process, once.
+const maxFrames = 8
+
+// bootFrames turns ticks since boot into a wall-clock start time that survives the wall clock being stepped.
+//
+// The boot time a start is counted from is the wall clock minus the time since boot (/proc/uptime), so it is only as
+// steady as the wall clock: after a step (NTP, a manual change) it differs, by the size of the step. A record's time
+// (a lock's Since) is in the frame of the clock when it was written, before the step or after it, and which one is not
+// known. So every boot time seen is kept as a frame, and a process's start is the EARLIEST it has in any frame: it
+// started after a record only if it did by every clock the machine has had, and a live holder never looks reused
+// because the clock moved, forward or back. A genuine reuse is still seen unless a step hid it, which only makes a
+// stale lock last, never frees a live one.
+type bootFrames struct {
+	// read is the boot time now: the wall clock minus the time since boot. False: it cannot be read.
+	read func() (time.Time, bool)
+
+	mu     sync.Mutex
+	frames []time.Time
+}
+
+// start is when a process that started ticks clock ticks after boot started, in the earliest frame. False when the boot
+// time cannot be read.
+func (b *bootFrames) start(ticks uint64) (time.Time, bool) {
+	cur, ok := b.read()
+	if !ok {
+		return time.Time{}, false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.ok {
-		b.t, b.ok = b.read()
+	seen := false
+	for _, f := range b.frames {
+		if d := cur.Sub(f); d <= startMargin && d >= -startMargin {
+			seen = true
+			break
+		}
 	}
-	return b.t, b.ok
+	if !seen {
+		if len(b.frames) >= maxFrames {
+			b.frames = b.frames[1:]
+		}
+		b.frames = append(b.frames, cur)
+	}
+	earliest := b.frames[0]
+	for _, f := range b.frames[1:] {
+		if f.Before(earliest) {
+			earliest = f
+		}
+	}
+	return startFromTicks(earliest, ticks), true
 }

@@ -156,7 +156,7 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 	add(merr == nil, fmt.Sprintf("machine scheduler: %s, ceiling %.0f%% (measurements in %s)", uc.Scheduler, uc.Ceiling, a.MetricsDir()),
 		fmt.Sprint(merr), "make "+a.MetricsDir()+" writable, or set `scheduler: off` in ~/.config/idem/config.yml")
 
-	for _, note := range stuckHolderNotes(time.Now()) {
+	for _, note := range stuckHolderNotes(time.Now(), a.Docker) {
 		out = append(out, check{ok: true, note: true, what: note})
 	}
 
