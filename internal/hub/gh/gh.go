@@ -1,0 +1,193 @@
+// Package gh is the hub's real poster: it implements core.Poster over GitHub's commit-status API (hub plan 3.2, 17).
+//
+// The rules about what may be posted are not here. They live in internal/poster, which this package calls for every
+// post: nothing changes is not posted twice, a pending or an error never goes over a trusted success for the same tree,
+// and at most 900 statuses of a commit are non-final, so the final status always has room. This package supplies the
+// rest: the token, the status description, the mapping of GitHub's answer to the outbox's retry rule, and the rerun of
+// a verify run that failed on the pending status.
+package gh
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/koficodedat/idem/internal/app"
+	"github.com/koficodedat/idem/internal/git"
+	"github.com/koficodedat/idem/internal/github"
+	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/core"
+	"github.com/koficodedat/idem/internal/poster"
+	"github.com/koficodedat/idem/internal/status"
+)
+
+// repairBudget bounds one rerun after a pass: the wait for the verify run (two minutes) and the rerun calls.
+const repairBudget = 3 * time.Minute
+
+// Options set up a Poster. The zero value posts to GitHub with GH_TOKEN, else `gh auth token`.
+type Options struct {
+	// BaseURL is the API endpoint; default IDEM_GITHUB_API when set (https, or http for this machine), else GitHub.
+	BaseURL string
+	// HTTP is the client for every call; default one with a 30 s timeout.
+	HTTP *http.Client
+	// Token reads the token for one post. It is called for every post and its answer is used for that post and its
+	// rerun only. Default github.TokenContext.
+	Token func(ctx context.Context) (string, error)
+	// Trusted are logins whose idem status counts as ours, besides the one the token posts as (IDEM_TRUSTED).
+	Trusted []string
+	// RepoDir gives the git dir of the repository a run belongs to, for the rerun after a pass (it reads the workflow
+	// files of the commit). Nil, or an empty answer, means no rerun for that run.
+	RepoDir func(runID string) string
+	// StateDir is idem's state directory, which the rerun's App names; default app.StateDir().
+	StateDir string
+	// Log receives what the rerun says ("reran failed ci.yml run 5"); default none.
+	Log io.Writer
+}
+
+// Poster implements core.Poster.
+type Poster struct {
+	o      Options
+	ctx    context.Context
+	cancel context.CancelFunc
+	log    io.Writer
+	wg     sync.WaitGroup
+
+	mu       sync.Mutex
+	repairs  map[string]bool // owner/repo@sha with a rerun under way
+	closeOne sync.Once
+}
+
+var _ core.Poster = (*Poster)(nil)
+
+// New returns a poster. Close it when the hub stops.
+func New(o Options) *Poster {
+	if o.Token == nil {
+		o.Token = github.TokenContext
+	}
+	if o.StateDir == "" {
+		o.StateDir = app.StateDir()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Poster{o: o, ctx: ctx, cancel: cancel, log: &lockedWriter{w: logOrDiscard(o.Log)}, repairs: map[string]bool{}}
+}
+
+func logOrDiscard(w io.Writer) io.Writer {
+	if w == nil {
+		return io.Discard
+	}
+	return w
+}
+
+// Close stops the reruns that are waiting and waits for them to end.
+func (p *Poster) Close() {
+	p.closeOne.Do(p.cancel)
+	p.wg.Wait()
+}
+
+// Wait waits for the reruns under way to end.
+func (p *Poster) Wait() { p.wg.Wait() }
+
+// Post delivers one status. It returns a 2xx status when GitHub has the status, or a reason to leave it out (it is
+// the same as the newest one, or it would hide a pass, or only final statuses are left room). Anything else is for the
+// outbox to try again: the HTTP status of GitHub's answer (422 when the commit has not arrived yet, 5xx), or 0 and an
+// error when no answer came back, the token could not be read included.
+func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
+	base, err := p.base()
+	if err != nil {
+		return 0, err
+	}
+	tok, err := p.o.Token(ctx)
+	if err != nil {
+		return 0, err
+	}
+	// One attempt: the outbox owns the backoff, and a loop here would hold its flush.
+	gh := &github.Client{Token: tok, BaseURL: base, HTTP: p.o.HTTP, Retries: 1}
+	login, err := gh.Login(ctx)
+	if err != nil {
+		return answer(err)
+	}
+	pr := poster.Poster{API: gh, Login: login, Trusted: p.o.Trusted}
+	res, err := pr.PostIfChanged(ctx, poster.Post{Owner: e.Owner, Repo: e.Repo, Sha: e.Sha, State: string(e.State),
+		Description: status.Describe(e.Tree, e.Text)})
+	if err != nil {
+		return answer(err)
+	}
+	p.repairAfter(e, gh)
+	if res.Posted {
+		return http.StatusCreated, nil
+	}
+	return http.StatusOK, nil
+}
+
+func (p *Poster) base() (string, error) {
+	if p.o.BaseURL != "" {
+		return p.o.BaseURL, nil
+	}
+	return github.APIBaseFromEnv()
+}
+
+// answer maps a failed call to what the outbox records: GitHub's own status when it answered, else 0.
+func answer(err error) (int, error) {
+	var se *github.StatusError
+	if errors.As(err, &se) {
+		return se.Code, err
+	}
+	return 0, err
+}
+
+// repairAfter starts the rerun of a failed verify run after a pass. The verify action fails at once on a pending
+// status, so the check of the commit is red until the pass arrives, and a rerun is what turns it green (plan 17.1).
+// The wait for the verify run to finish takes up to two minutes, so it never runs in the caller's goroutine.
+func (p *Poster) repairAfter(e api.OutboxEntry, gh *github.Client) {
+	if !e.Final() || e.State != api.PostSuccess || p.o.RepoDir == nil {
+		return
+	}
+	dir := p.o.RepoDir(e.RunID)
+	if dir == "" || !p.claim(e) {
+		return
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		defer p.release(e)
+		ctx, cancel := context.WithTimeout(p.ctx, repairBudget)
+		defer cancel()
+		a := app.ForRepo(&git.Repo{Dir: dir, CommonDir: dir, GitDir: dir}, p.log, nil, p.o.StateDir)
+		a.GitHub = gh
+		a.RepairCI(ctx, e.Owner, e.Repo, e.Sha)
+	}()
+}
+
+func key(e api.OutboxEntry) string { return e.Owner + "/" + e.Repo + "@" + e.Sha }
+
+// claim says the commit has no rerun under way yet, and marks it: a repeated final entry must not start a second.
+func (p *Poster) claim(e api.OutboxEntry) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.repairs[key(e)] {
+		return false
+	}
+	p.repairs[key(e)] = true
+	return true
+}
+
+func (p *Poster) release(e api.OutboxEntry) {
+	p.mu.Lock()
+	delete(p.repairs, key(e))
+	p.mu.Unlock()
+}
+
+// lockedWriter lets several reruns share one log.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
+}

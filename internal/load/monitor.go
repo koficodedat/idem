@@ -58,6 +58,12 @@ type Monitor struct {
 	Queue time.Duration
 	// HeavyLane is how many heavy jobs may run at once on this machine (design §4.8.8); 0 means 1.
 	HeavyLane int
+	// AdmitAlways makes jobs wait for room as in enforce, whatever Mode is (but not when it is off). The hub sets it:
+	// queueing is its job (hub plan 4.6). Container limits and IDEM_CPUS still follow Mode, so in observe there are none.
+	AdmitAlways bool
+	// NoQueueLimit removes the limit on a wait for room and on a wait for an exclusive lock: a job waits as long as it
+	// takes, and only the run's own end stops it. The hub sets it: a queued run has no push to hold up.
+	NoQueueLimit bool
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
@@ -185,7 +191,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	s.adm = Admitted{Ask: ask, Native: native, Guessed: !basis, Lane: lane}
 	var h *sched.Handle
 	var err error
-	if m.Enforcing() {
+	if m.Queueing() {
 		var a admission
 		a, err = m.admit(ctx, job.Name, place, lane, ask, wait)
 		if err != nil {
@@ -208,7 +214,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		s.entry.QueueMs, s.entry.WaitedFor = a.queued.Milliseconds(), a.waitedFor
 		s.entry.OtherBelowFloor = s.dec.OtherBelowMem
 		s.adm.OtherCPU, s.adm.QueueMs = s.dec.OtherCPU, s.entry.QueueMs
-		if !native {
+		if !native && m.Enforcing() { // the limits follow the user's setting, not the hub's queueing
 			s.idemCPUs = a.idemCPUs
 			s.adm.IdemCPUs, s.entry.IdemCPUs = a.idemCPUs, a.idemCPUs
 			s.adm.Quota = s.cpuLimit()
@@ -284,17 +290,18 @@ func (s *Slot) fill(sm sched.Sample) {
 		e.WouldDelay = d.Why
 	}
 	s.mu.Lock()
-	if !s.m.Enforcing() { // in enforce the admission's own decision was recorded at Enter
-		// Observe never limits or delays anything: it records what enforce would have waited for and the IDEM_CPUS it
-		// would have set (design §4.8.8).
+	if !s.m.Queueing() { // when jobs queue, the admission's own decision was recorded at Enter
+		// Observe never delays anything: it records what enforce would have waited for (design §4.8.8).
 		e.OtherBelowFloor = d.OtherBelowMem
 		if !d.OK {
 			e.WaitedFor = waitedForKind(d.Kind)
 		}
-		if !s.native && sm.VMCap.CPU > 0 { // enforce admits no container without a VM reading
-			e.IdemCPUs = sched.IdemCPUs(sm, leases, s.m.ceiling()*100)
-		}
 		s.adm.OtherCPU = d.OtherCPU
+	}
+	if !s.m.Enforcing() && !s.native && sm.VMCap.CPU > 0 {
+		// Without enforce no container is limited: the line records the IDEM_CPUS enforce would have set. Enforce
+		// admits no container without a VM reading.
+		e.IdemCPUs = sched.IdemCPUs(sm, leases, s.m.ceiling()*100)
 	}
 	s.entry, s.filled = e, true // published together
 	s.mu.Unlock()

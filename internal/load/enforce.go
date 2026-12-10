@@ -105,11 +105,24 @@ func (e *ResourceError) Error() string {
 // Enforcing reports whether jobs wait for room.
 func (m *Monitor) Enforcing() bool { return m != nil && m.Mode == userconfig.Enforce }
 
+// Queueing reports whether jobs wait for room: in enforce, and when the hub asked for it (AdmitAlways) in observe.
+func (m *Monitor) Queueing() bool {
+	return m != nil && (m.Mode == userconfig.Enforce || (m.AdmitAlways && m.Enabled()))
+}
+
 func (m *Monitor) queueLimit() time.Duration {
 	if m.Queue > 0 {
 		return m.Queue
 	}
 	return DefaultQueue
+}
+
+// queueCtx bounds a wait by the queue limit, or only by ctx when there is none (NoQueueLimit).
+func (m *Monitor) queueCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if m.NoQueueLimit {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, m.queueLimit())
 }
 
 // admission is how a job got the machine in enforce: its lease, how long it queued, the Docker VM's size and the
@@ -129,7 +142,7 @@ type admission struct {
 func (m *Monitor) admit(ctx context.Context, job string, place sched.Place, lane sched.Lane, ask sched.Pool, wait func(string)) (admission, error) {
 	who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job}
 	started := m.now()
-	qctx, cancel := context.WithTimeout(ctx, m.queueLimit())
+	qctx, cancel := m.queueCtx(ctx)
 	defer cancel()
 	var a admission
 	tk, err := m.Store.TicketFor(qctx, who, place, lane, ask.Mem)
@@ -205,7 +218,7 @@ func (m *Monitor) BoundLockWait(ctx context.Context, unclocked bool) (context.Co
 	if !m.boundsLockWait(unclocked) {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, m.queueLimit())
+	return m.queueCtx(ctx)
 }
 
 // LockWaitErr turns a lock wait that ran out of its bound (not the run being cancelled) into the same *BusyError
@@ -219,6 +232,9 @@ func (m *Monitor) LockWaitErr(ctx, bound context.Context, err error, started tim
 }
 
 func (m *Monitor) boundsLockWait(unclocked bool) bool {
+	if m != nil && m.NoQueueLimit {
+		return false
+	}
 	return m.Enforcing() || (unclocked && m.Enabled())
 }
 
