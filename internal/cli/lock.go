@@ -184,6 +184,11 @@ func newLock() *cobra.Command {
 			mon := app.NewMonitor(app.MonitorSpec{StateDir: stateDir, Repo: me.Repo, RunID: me.RunID, Version: version.Version,
 				Alive: HolderAlive(&docker.CLI{}), Now: time.Now, ReapRun: reap})
 			mon.Sha = ""
+			// With a hub answering, the command takes its turn from the hub's order; the scheduler's files still count it
+			// and the exclusive lock above still excludes sync runs and older idem binaries. No hub: nothing changes.
+			if mon.Enabled() {
+				mon.Leaser = hubLeaser(ctx, "lock", wd, cmd.ErrOrStderr())
+			}
 			mon.Start()
 			defer mon.Stop()
 			slot, err := mon.Enter(ctx, job, true, func(why string) { fmt.Fprintln(cmd.ErrOrStderr(), "idem: waiting for the machine: "+why) })

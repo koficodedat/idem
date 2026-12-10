@@ -30,6 +30,11 @@ type Options struct {
 	// asks for a token. Default: no page.
 	PageURL   string
 	PageToken bool
+	// Fair gives the hub a heavy lane that orders runs and heavy leases (policy: fair). Default: no lane, so a heavy
+	// lease is granted at once.
+	Fair bool
+	// Logf gets the server's lease lines.
+	Logf func(format string, args ...any)
 }
 
 // Hub is a running test hub.
@@ -43,6 +48,8 @@ type Hub struct {
 
 	srv *server.Server
 	ln  net.Listener
+	o   Options
+	w   core.Worker
 }
 
 // Start runs a hub until the test ends. The state directory is short, because a unix socket path may hold only about
@@ -55,35 +62,52 @@ func Start(t testing.TB, o Options) *Hub {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	clk := hubtest.NewClock(time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC))
-	h := &Hub{Dir: dir, Sock: paths.Socket(dir), Clock: clk, GitHub: &hubtest.GitHub{Clock: clk}}
-	var w core.Worker = o.Worker
-	if w == nil {
+	h := &Hub{Dir: dir, Sock: paths.Socket(dir), Clock: clk, GitHub: &hubtest.GitHub{Clock: clk}, o: o}
+	h.w = o.Worker
+	if h.w == nil {
 		h.Worker = hubtest.NewWorker()
-		w = h.Worker
+		h.w = h.Worker
 	}
+	if h.o.Resolver == nil {
+		h.o.Resolver = accept.Git{}
+	}
+	if h.o.Version == "" {
+		h.o.Version = "0.5.0"
+	}
+	h.boot(t)
+	t.Cleanup(h.Stop)
+	return h
+}
+
+// boot builds the engine and the server and listens on the socket.
+func (h *Hub) boot(t testing.TB) {
+	t.Helper()
+	o := h.o
 	h.Engine = core.New(core.Options{
-		Store: hubtest.NewMemStore(), Worker: w, Poster: h.GitHub, Clock: clk, Settings: policy.Settings{Cap: 6},
+		Store: hubtest.NewMemStore(), Worker: h.w, Poster: h.GitHub, Clock: h.Clock, Settings: policy.Settings{Cap: 6, Fair: o.Fair},
 	})
 	if err := h.Engine.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if o.Resolver == nil {
-		o.Resolver = accept.Git{}
-	}
-	if o.Version == "" {
-		o.Version = "0.5.0"
-	}
 	h.srv = server.New(server.Options{
 		Engine: h.Engine, Resolver: o.Resolver, Validator: o.Validator, Accepter: accept.New(), Version: o.Version,
 		Binary: "/opt/homebrew/bin/idem", PID: 77, Checks: o.Checks, Poll: 2 * time.Millisecond,
-		PageURL: o.PageURL, PageToken: o.PageToken,
+		PageURL: o.PageURL, PageToken: o.PageToken, Logf: o.Logf,
 	})
-	if h.ln, err = net.Listen("unix", h.Sock); err != nil {
+	ln, err := net.Listen("unix", h.Sock)
+	if err != nil {
 		t.Fatal(err)
 	}
-	go h.srv.Serve(h.ln)
-	t.Cleanup(h.Stop)
-	return h
+	h.ln = ln
+	go h.srv.Serve(ln)
+}
+
+// Restart stops the hub the way a crash does (every connection closed at once) and starts a new one on the same
+// socket. Its engine is new: leases are gone, runs are gone.
+func (h *Hub) Restart(t testing.TB) {
+	t.Helper()
+	h.Stop()
+	h.boot(t)
 }
 
 // Stop shuts the hub's server down at once, in-flight streams included, and removes the socket file. A test that

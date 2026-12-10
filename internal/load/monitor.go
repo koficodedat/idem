@@ -68,6 +68,11 @@ type Monitor struct {
 	// before it takes a ticket in the store, so the hub keeps at most one heavy ticket there and decides which of its
 	// runs uses it. Nil, the sync run's value, leaves every heavy job in the store's FIFO.
 	HeavyGate HeavyGate
+	// Leaser, when set, is the hub's lease for a host command's jobs (`idem lock`, `idem run --native`; hub plan 12.1): every
+	// job asks it before it asks the store, a heavy one waits there for its turn on the hub's heavy lane, and the lease is
+	// kept until the job is done. The job still takes its own ticket and lease in the store, so old idem binaries see it.
+	// Nil, or a Leaser that has no hub to use, leaves the job as it was.
+	Leaser Leaser
 
 	mu       sync.Mutex
 	slots    map[string]*Slot
@@ -150,6 +155,14 @@ type HeavyGate interface {
 	Turn(ctx context.Context, job string, wait func(string)) (release func(), err error)
 }
 
+// Leaser gives out the hub's leases to the jobs of one host process.
+type Leaser interface {
+	// Lease asks for job's lease and, for a heavy one, waits for its turn (telling wait why). mem is the job's memory ask
+	// in bytes. release gives the lease back and may be called more than once. A nil release with a nil error means no
+	// hub could be used and the job goes on without. The only error is ctx's.
+	Lease(ctx context.Context, job string, lane sched.Lane, mem int64, wait func(string)) (release func(), err error)
+}
+
 // TurnStarter is implemented by a HeavyGate that wants to know when the job it gave a turn has its ticket and starts, as
 // against when the turn was given: the hub counts a repo's last heavy turn from the start.
 type TurnStarter interface {
@@ -210,13 +223,26 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 	s.adm = Admitted{Ask: ask, Native: native, Guessed: !basis, Lane: lane}
 	var h *sched.Handle
 	var err error
+	if m.Leaser != nil { // before the store: the hub's order comes first, as a run's turn does
+		rel, lerr := m.Leaser.Lease(ctx, job.Name, lane, ask.Mem, wait)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if rel != nil {
+			var once sync.Once
+			s.gate = func() { once.Do(rel) }
+		}
+	}
 	if m.Queueing() {
 		var a admission
 		turn, terr := m.takeTurn(ctx, lane, job.Name, wait)
 		if terr != nil {
+			s.giveBackTurn()
 			return nil, terr
 		}
-		s.gate = turn
+		if turn != nil {
+			s.gate = turn
+		}
 		a, err = m.admit(ctx, job.Name, place, lane, ask, wait)
 		if err != nil {
 			s.giveBackTurn()
@@ -255,6 +281,7 @@ func (m *Monitor) Enter(ctx context.Context, job *config.Job, native bool, wait 
 		}
 		who := lock.Holder{PID: os.Getpid(), RunID: m.RunID, Repo: m.Repo, Sha: m.Sha, Job: job.Name}
 		if h, err = m.Store.RegisterLane(who, place, lane, ask.Mem, capCPU); err != nil {
+			s.giveBackTurn()
 			return nil, nil // the lease is bookkeeping; a store that cannot be written must not stop a run
 		}
 	}

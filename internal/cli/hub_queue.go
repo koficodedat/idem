@@ -42,7 +42,15 @@ func newQueue() *cobra.Command {
 				enc.SetIndent("", "  ")
 				return enc.Encode(q)
 			}
-			return printQueue(cmd.OutOrStdout(), q, time.Now())
+			if err := printQueue(cmd.OutOrStdout(), q, time.Now()); err != nil {
+				return err
+			}
+			// Host commands that hold or wait for the heavy lane are part of the queue. A hub that does not know leases
+			// (an older one) answers with an error here, and the queue is complete without them.
+			if l, err := c.Leases(cmd.Context()); err == nil && len(l.Leases) > 0 {
+				return leaseTable(cmd.OutOrStdout(), l, time.Now())
+			}
+			return nil
 		},
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "print JSON")

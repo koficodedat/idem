@@ -78,7 +78,11 @@ func newRun() *cobra.Command {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
 			ranges := []string{a.ScanRange(sha, statusRemote(a, sha), "")}
-			out, runErr := a.Run(ctx, app.RunOptions{Sha: sha, Only: args, Native: native, Keep: keep, Parallel: parallel, Ranges: ranges})
+			ro := app.RunOptions{Sha: sha, Only: args, Native: native, Keep: keep, Parallel: parallel, Ranges: ranges}
+			if native { // only a host run joins the hub's order; a container run is the sync path, unchanged
+				ro.Leaser = hubLeaser(ctx, "run --native", a.Repo.Dir, cmd.ErrOrStderr())
+			}
+			out, runErr := a.Run(ctx, ro)
 			if out == nil || runner.IsPrecondition(runErr) {
 				return &ExitError{Code: ExitUsage, Err: runErr} // nothing ran: nothing recorded or posted
 			}

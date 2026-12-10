@@ -53,7 +53,31 @@ func hubChecks(ctx context.Context, env hubDoctorEnv) []check {
 		out = append(out, note(res.Notice+" (`idem hub restart` does it now)"))
 	}
 	out = append(out, selfChecks(res.Hello.Checks)...)
+	out = append(out, leaseChecks(ctx, c)...)
 	return append(out, runChecks(ctx, env, c)...)
+}
+
+// leaseChecks counts the leases the hub granted to an idem older than its own since it started. They show a binary
+// that still asks for leases in the old way, which keeps the old scheduler files in use (plan 12.1). A hub that does not
+// know leases says nothing here.
+func leaseChecks(ctx context.Context, c *client.Client) []check {
+	l, err := c.Leases(ctx)
+	if err != nil {
+		return nil
+	}
+	old := 0
+	var which []string
+	for _, s := range l.Seen {
+		if client.Older(s.Version, l.Hub) {
+			old += s.Count
+			which = append(which, fmt.Sprintf("%s: %d", s.Version, s.Count))
+		}
+	}
+	if old == 0 {
+		return nil
+	}
+	return []check{note(fmt.Sprintf("%d lease(s) since the hub started came from an idem older than the hub's %s (%s): upgrade that idem; `idem hub leases` has the list",
+		old, l.Hub, strings.Join(which, ", ")))}
 }
 
 // serviceChecks look at the file that starts the hub at login: installed, and running a released idem.

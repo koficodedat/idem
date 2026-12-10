@@ -144,6 +144,32 @@ func TestAHealthyHubPassesEveryCheck(t *testing.T) {
 	mustHaveCheck(t, r.checks(), "hub check docker", "hub answering", "no run of this repo is stuck")
 }
 
+// Leases from an idem older than the hub are a note: they show a binary still asking the old way.
+func TestLeasesFromOlderIdemAreANote(t *testing.T) {
+	h := hubrig.Start(t, hubrig.Options{Version: "0.7.0"})
+	r := newDoctorRig(t, h.Sock)
+	r.install(r.release())
+	for _, v := range []string{"0.6.0", "0.6.0", "0.7.0"} {
+		h.Engine.OpenLease(api.LeaseRequest{Command: "lock x", Cwd: "/w/x", Class: api.LeaseLight, Version: v}, api.RepoRef{CommonDir: "/w/x/.git", Name: "x"}).Close()
+	}
+	c := find(t, r.checks(), "lease(s) since the hub started")
+	if !c.note || !strings.Contains(c.what, "2 lease(s)") || !strings.Contains(c.what, "0.6.0: 2") || !strings.Contains(c.what, "hub's 0.7.0") {
+		t.Errorf("check %+v", c)
+	}
+}
+
+func TestLeasesFromTheHubsOwnVersionSayNothing(t *testing.T) {
+	h := hubrig.Start(t, hubrig.Options{Version: "0.7.0"})
+	r := newDoctorRig(t, h.Sock)
+	r.install(r.release())
+	h.Engine.OpenLease(api.LeaseRequest{Command: "lock x", Cwd: "/w/x", Class: api.LeaseLight, Version: "0.7.0"}, api.RepoRef{CommonDir: "/w/x/.git", Name: "x"}).Close()
+	for _, c := range r.checks() {
+		if strings.Contains(c.what, "lease") {
+			t.Errorf("unexpected check %+v", c)
+		}
+	}
+}
+
 func mustHaveCheck(t *testing.T, checks []check, parts ...string) {
 	t.Helper()
 	for _, p := range parts {

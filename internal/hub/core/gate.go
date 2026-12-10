@@ -29,6 +29,7 @@ type heavyTurn struct {
 	granted    bool
 	started    bool // the job has its ticket and runs; the run records the time
 	ended      bool
+	lease      *Lease // set when the turn is a host command's lease (lease.go), not a run's job
 }
 
 // HeavyLane says which runs hold the heavy lane and which runs wait for it, by run id, in the order they were granted
@@ -173,7 +174,7 @@ func (e *Engine) grantNext() {
 		for i, w := range e.gate.waiters {
 			ids[i] = w.runID
 		}
-		id, ok := policy.NextTurn(e.laneRuns(), ids, e.o.Settings, e.now())
+		id, ok := policy.NextTurn(e.turnRuns(), ids, e.o.Settings, e.now())
 		if !ok { // every waiting run is gone from the books: let the first one go, its worker is stopping
 			id = ids[0]
 		}
@@ -184,6 +185,9 @@ func (e *Engine) grantNext() {
 			e.gate.waiters = append(e.gate.waiters[:i], e.gate.waiters[i+1:]...)
 			w.granted, w.since = true, e.now()
 			e.gate.holders = append(e.gate.holders, w)
+			if w.lease != nil {
+				e.leases.last[w.lease.repoDir] = w.since // a lease has no run to stamp its turn on
+			}
 			close(w.ready)
 			break
 		}

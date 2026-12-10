@@ -16,6 +16,7 @@ import (
 	"github.com/koficodedat/idem/internal/git"
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/runner"
+	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/ui"
 )
 
@@ -118,6 +119,27 @@ func TestRunMonitorFollowsTheRunOptions(t *testing.T) {
 	if m := a.runMonitor("R4", "abc", c, RunOptions{HeavyGate: g}); m.HeavyGate != g {
 		t.Errorf("the hub's gate was not passed on: %v", m.HeavyGate)
 	}
+}
+
+// A sync run has no hub lease; `idem run --native` passes one in through RunOptions.
+func TestRunMonitorCarriesTheHostLease(t *testing.T) {
+	r, _ := hubRepo(t, map[string]string{".idem.yml": hubConfig})
+	a := ForRepo(r, io.Discard, nil, t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	c := &config.Config{}
+	if m := a.runMonitor("R1", "abc", c, RunOptions{}); m.Leaser != nil {
+		t.Errorf("a run without a lease got one: %v", m.Leaser)
+	}
+	l := testLeaser{}
+	if m := a.runMonitor("R2", "abc", c, RunOptions{Leaser: l}); m.Leaser != l {
+		t.Errorf("the lease was not passed on: %v", m.Leaser)
+	}
+}
+
+type testLeaser struct{}
+
+func (testLeaser) Lease(context.Context, string, sched.Lane, int64, func(string)) (func(), error) {
+	return func() {}, nil
 }
 
 type testGate struct{}
