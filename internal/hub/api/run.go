@@ -123,6 +123,14 @@ type Run struct {
 	Detail       string    `json:"detail,omitempty"`        // the text after "idem/1 tree=<tree> " in the final status
 	Started      time.Time `json:"started,omitzero"`        // first time the run reached running
 	Ended        time.Time `json:"ended,omitzero"`          // when the outcome was decided
+
+	// HeavyAt is when the run was last given the heavy lane. The repo whose newest HeavyAt is oldest goes next (plan
+	// 4.2). Only a hub with `policy: fair` sets it.
+	HeavyAt time.Time `json:"heavy_at,omitzero"`
+	// ETAMs is the expected time to a verdict, in milliseconds, that the hub first showed for the run, and ETAAt is
+	// when it showed it. Zero when it showed "wait unknown". `idem report` compares it with what happened.
+	ETAMs int64     `json:"eta_ms,omitempty"`
+	ETAAt time.Time `json:"eta_at,omitzero"`
 }
 
 // Branch returns the branch name of Ref, or "" when Ref is not a branch.

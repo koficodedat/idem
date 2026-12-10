@@ -31,7 +31,8 @@ func Backoff(attempts int) time.Duration {
 //
 // Rules:
 //   - An entry id is built from the run, the kind and the remote, so writing a post twice writes one file.
-//   - Per run and status line, a later kind replaces an earlier one that was not delivered (queued, running, final).
+//   - Per run and status line, a later kind replaces an earlier one that was not delivered (queued, running, final),
+//     and so does a later Seq of one kind (a changed place, a new job).
 //     A delivered entry stays on disk until its run is done, so a restart can tell "posted" from "never written".
 //   - A pending entry expires after PendingTTL. A final entry never does.
 //   - When one sha has several runs (it was pushed again), the newest run's posts win. An older run's undelivered
@@ -135,7 +136,7 @@ func (o *Outbox) Enqueue(e api.OutboxEntry) error {
 		return err
 	}
 	for _, x := range existing {
-		if x.ID == e.ID || sameLine(x, e) && x.Kind.Rank() >= e.Kind.Rank() {
+		if x.ID == e.ID || sameLine(x, e) && !newerPost(e, x) {
 			return nil
 		}
 	}
@@ -159,7 +160,7 @@ func (o *Outbox) Enqueue(e api.OutboxEntry) error {
 		}
 		var err error
 		switch {
-		case sameLine(x, e) && x.Kind.Rank() < e.Kind.Rank():
+		case sameLine(x, e) && newerPost(e, x):
 			err = o.store.DeleteOutbox(x.ID)
 		case retires(e, x):
 			err = o.retire(x)

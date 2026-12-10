@@ -43,6 +43,13 @@ type Queue struct {
 	Running []Run `json:"running"`
 	Queued  []Run `json:"queued"`
 	Outbox  int   `json:"outbox"`
+
+	// Place is each waiting run's place in line for the heavy lane, 1 for the next, by run id. It counts the working
+	// runs that already wait for their turn. Absent from a hub that does not send it: use the index in Queued then.
+	Place map[string]int `json:"place,omitempty"`
+	// WaitMs is the expected time to a verdict of the runs whose wait is known, by run id (plan 4.7). A run that is
+	// not in the map has "wait unknown".
+	WaitMs map[string]int64 `json:"wait_ms,omitempty"`
 }
 
 // ErrorBody is what the hub sends with any non-2xx answer.

@@ -17,6 +17,7 @@ func (e *Engine) execute(ctx context.Context, run api.Run, gen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.stopWorker(run.ID)
+	e.dropRunTurns(run.ID) // a worker that died holding the heavy lane must not keep it
 	delete(e.live, run.ID) // from here the run's own state decides whether it holds a slot
 	if e.root.Err() != nil {
 		return
@@ -34,7 +35,14 @@ func (e *Engine) runWorker(ctx context.Context, run api.Run) (v api.Verdict) {
 			v = api.Verdict{Kind: api.VerdictError, Reason: "worker-panic", Detail: fmt.Sprintf("worker panicked: %v", p)}
 		}
 	}()
-	return e.o.Worker.Run(ctx, run, &view{e: e, id: run.ID})
+	vw := &view{e: e, id: run.ID}
+	e.mu.Lock()
+	fair := e.o.Settings.Fair
+	e.mu.Unlock()
+	if fair {
+		return e.o.Worker.Run(ctx, run, gateView{vw}) // the worker may ask for its turn on the heavy lane
+	}
+	return e.o.Worker.Run(ctx, run, vw)
 }
 
 // heldVerdict is a verdict that could not be written yet. The run stays active, and so keeps its slot, and the

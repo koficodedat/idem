@@ -24,6 +24,10 @@ type Engine interface {
 	BranchDeleted(commonDir, ref string) error
 	Nudge(sha string) error
 	Health() api.Health
+	// Place is the run's place in line, 1 for the next; 0 when it is not waiting.
+	Place(id string) int
+	// Queue is the waiting runs in the order they start, their places and the known expected waits.
+	Queue() (queued []api.Run, place map[string]int, wait map[string]time.Duration)
 }
 
 // Resolver reads the repo for a submission (internal/hub/accept.Git). Errors that a person can fix are *api.Refusal.

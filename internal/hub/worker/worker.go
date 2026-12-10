@@ -87,14 +87,27 @@ func (w *Worker) Run(ctx context.Context, run api.Run, view core.View) api.Verdi
 	// now. A poll shared between runs must keep each sample's START time as its age, and may only be combined with
 	// the lease records read BEFORE that sample (sched.Reading.Before, measuredBefore): a cached sample combined with
 	// newer lease records admits a job on memory that is already taken. Do it inside sched.Readings, not around Sample.
-	out, err := a.Run(ctx, runOptions(run, p.planned(c)))
+	out, err := a.Run(ctx, runOptions(run, p.planned(c), gateOf(view)))
 	return verdictOf(ctx, a.Store, run.Sha, out, err)
+}
+
+// gateOf is the view as the run's gate on the heavy lane, or nil when the hub does not own that order (policy: fifo).
+func gateOf(v core.View) core.Gate {
+	if g, ok := v.(core.Gate); ok {
+		return g
+	}
+	return nil
 }
 
 // runOptions is what makes a run of the hub differ from a sync run: no run clock, queueing for the machine even when
 // the user's scheduler is observe, and no limit on that wait. Nobody waits on the push, and the queue is the hub's job.
-func runOptions(run api.Run, planned func(reuse bool)) app.RunOptions {
-	return app.RunOptions{Sha: run.Sha, Ranges: run.Ranges, RunLimit: -1, AdmitAlways: true, NoQueueLimit: true, Planned: planned}
+// With a gate, a heavy job asks the hub for its turn before it takes a ticket in the scheduler's store.
+func runOptions(run api.Run, planned func(reuse bool), gate core.Gate) app.RunOptions {
+	o := app.RunOptions{Sha: run.Sha, Ranges: run.Ranges, RunLimit: -1, AdmitAlways: true, NoQueueLimit: true, Planned: planned}
+	if gate != nil {
+		o.HeavyGate = gate // not assigned when nil: a nil core.Gate in the interface would not be a nil gate
+	}
+	return o
 }
 
 // Recover clears what a hub that died left behind: its containers and volumes (labelled with its dead pid) and its

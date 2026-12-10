@@ -334,6 +334,9 @@ func TestQueueSplitsRunningFromWaiting(t *testing.T) {
 	if q.Proto != api.Proto || len(q.Running) != 0 || len(q.Queued) != 2 || q.Queued[0].Sha != shaA {
 		t.Errorf("queue: %+v", q)
 	}
+	if q.Place[q.Queued[0].ID] != 1 || q.Place[q.Queued[1].ID] != 2 {
+		t.Errorf("places %v", q.Place)
+	}
 }
 
 func TestQueueShowsAHeldRunFirst(t *testing.T) {

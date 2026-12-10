@@ -30,6 +30,10 @@ const (
 const (
 	KindJob = "job"
 	KindRun = "run"
+	// KindHubRun is the hub's line for a run it decided (hub plan 7.4). It is not a "run" line: a hub run's jobs write
+	// the same job and run lines as a sync run, and these figures, measured from the push to the verdict, would count
+	// the run twice there.
+	KindHubRun = "hub-run"
 )
 
 // ErrFull means the monthly file has reached MaxFileBytes and the line was dropped.
@@ -134,6 +138,15 @@ type Line struct {
 	JobsTotal  int `json:"jobsTotal,omitempty"`
 	// JobsNotStarted counts jobs that never started because the run ended first.
 	JobsNotStarted int `json:"jobsNotStarted,omitempty"`
+
+	// Hub run lines only (KindHubRun). Outcome is the hub's: pass, failure, not-tested, error, cancelled or
+	// superseded. DurMs is the time from the hub accepting the run to its verdict, QueueMs the time until its first
+	// job began (0 when none did), Attempt how many times it was requeued. Class is held, reuse or normal. ETAMs is the
+	// expected time to a verdict the hub first showed, 0 when it showed none; ETAActualMs is the time from when it
+	// showed that figure to the verdict, the number the figure is compared with.
+	Class       string `json:"class,omitempty"`
+	ETAMs       int64  `json:"etaMs,omitempty"`
+	ETAActualMs int64  `json:"etaActualMs,omitempty"`
 }
 
 func file(dir string, t time.Time) string {

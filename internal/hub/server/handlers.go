@@ -11,7 +11,6 @@ import (
 
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/core"
-	"github.com/koficodedat/idem/internal/hub/policy"
 )
 
 func (s *Server) hello(w http.ResponseWriter, _ *http.Request) {
@@ -83,7 +82,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	cur, _ := s.o.Engine.Get(res.Run.ID)
 	writeJSON(w, http.StatusOK, api.SubmitResponse{
-		Run: cur, Duplicate: res.Duplicate, Position: policy.Info(s.o.Engine.Runs(), cur.ID).Position, Warning: warning,
+		Run: cur, Duplicate: res.Duplicate, Position: s.o.Engine.Place(cur.ID), Warning: warning,
 	})
 }
 
@@ -173,11 +172,18 @@ func (s *Server) branchDeleted(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) queue(w http.ResponseWriter, _ *http.Request) {
 	runs := s.o.Engine.Runs()
-	q := api.Queue{Proto: api.Proto, Running: []api.Run{}, Queued: policy.Order(runs)}
+	queued, place, wait := s.o.Engine.Queue()
+	q := api.Queue{Proto: api.Proto, Running: []api.Run{}, Queued: queued, Place: place}
 	for _, r := range runs {
 		if r.State.Active() {
 			q.Running = append(q.Running, r)
 		}
+	}
+	for id, d := range wait {
+		if q.WaitMs == nil {
+			q.WaitMs = map[string]int64{}
+		}
+		q.WaitMs[id] = d.Milliseconds()
 	}
 	if q.Queued == nil {
 		q.Queued = []api.Run{}

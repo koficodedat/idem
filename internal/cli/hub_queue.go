@@ -11,6 +11,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/runview"
+	"github.com/koficodedat/idem/internal/status"
 )
 
 func newQueue() *cobra.Command {
@@ -53,9 +54,14 @@ func printQueue(w io.Writer, q api.Queue, now time.Time) error {
 		}
 	}
 	if len(q.Queued) > 0 {
-		fmt.Fprintln(tw, "QUEUED\tREPO\tCOMMIT\tBRANCH\tCLASS\tWAITING\tAHEAD")
+		fmt.Fprintln(tw, "QUEUED\tREPO\tCOMMIT\tBRANCH\tCLASS\tWAITING\tAHEAD\tEXPECTED")
 		for i, r := range q.Queued {
-			fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%d queued, %d running\n", i+1, repoName(r), runview.Short(r.Sha), r.Branch(), r.Class, age(now, r.Submitted), i, len(q.Running))
+			place := i + 1
+			if p := q.Place[r.ID]; p > 0 {
+				place = p // the hub counts the working runs that wait for the heavy lane
+			}
+			fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%d queued, %d running\t%s\n", place, repoName(r), runview.Short(r.Sha), r.Branch(), r.Class,
+				age(now, r.Submitted), i, len(q.Running), expected(q, r.ID))
 		}
 	}
 	if err := tw.Flush(); err != nil {
@@ -65,6 +71,15 @@ func printQueue(w io.Writer, q api.Queue, now time.Time) error {
 		fmt.Fprintf(w, "%d status post(s) waiting to reach GitHub\n", q.Outbox)
 	}
 	return nil
+}
+
+// expected is the wait the hub expects before the run's verdict: "~13m" as on the commit status, or "wait unknown".
+func expected(q api.Queue, id string) string {
+	ms, ok := q.WaitMs[id]
+	if !ok {
+		return "wait unknown"
+	}
+	return "~" + status.Wait(time.Duration(ms)*time.Millisecond)
 }
 
 func repoName(r api.Run) string {

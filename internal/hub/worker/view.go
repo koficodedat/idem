@@ -57,9 +57,13 @@ func (p *progress) Started(job string) {
 	p.mu.Lock()
 	first := !p.started
 	p.started = true
+	done, total := p.done, p.total
 	p.mu.Unlock()
 	if first {
 		p.v.Started()
+	}
+	if s, ok := p.v.(core.Staged); ok {
+		s.Stage(done, total, job) // the hub's pending status names the job that began
 	}
 	p.say(job + " started")
 }

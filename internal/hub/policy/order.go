@@ -2,6 +2,7 @@ package policy
 
 import (
 	"sort"
+	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
 )
@@ -36,10 +37,10 @@ func Order(runs []api.Run) []api.Run {
 }
 
 // dispatch starts as many waiting runs as there are free slots.
-func dispatch(runs []api.Run, set Settings) []Decision {
+func dispatch(runs []api.Run, set Settings, now time.Time) []Decision {
 	free := set.cap() - active(runs) - stopping(runs, set.Live)
 	var out []Decision
-	for _, r := range Order(runs) {
+	for _, r := range OrderAt(runs, set, now) {
 		if len(out) >= free {
 			break
 		}
@@ -71,9 +72,13 @@ func active(runs []api.Run) int {
 
 // Positions maps each waiting run to its place in line, 1 for the next to start. An attached run has its host's
 // place. Active, posting and done runs have none.
-func Positions(runs []api.Run) map[string]int {
+func Positions(runs []api.Run) map[string]int { return Places(runs, Order(runs)) }
+
+// Places maps each run of line to its place, 1 for the first, and each queued run attached to one of them to its
+// host's place. line is Order or Line.
+func Places(runs, line []api.Run) map[string]int {
 	pos := map[string]int{}
-	for i, r := range Order(runs) {
+	for i, r := range line {
 		pos[r.ID] = i + 1
 	}
 	for _, r := range runs {

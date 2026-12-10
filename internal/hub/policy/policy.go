@@ -5,7 +5,8 @@
 // The rules of slice 1:
 //
 //   - Dispatch every waiting run, up to Cap active runs per hub (default 6). The order is held runs first, then FIFO
-//     by submit time. The heavy-lane order of slice 2 (fair share, aging) is not built.
+//     by submit time. With Settings.Fair the order is the one of slice 2 (fair.go): held, reuse, then normal runs by
+//     fair share across repos, with aging; and the heavy lane is given out by NextTurn in that same order.
 //   - A newer push to a branch supersedes the older runs of that branch that have another tree: a waiting run is
 //     dropped, a running one is interrupted unless Settings.KeepRunning is set. Never on the default branch.
 //   - A run with the tree of the newest push is not cancelled. A run with the same tree in the same repo attaches to
@@ -36,13 +37,44 @@ type Settings struct {
 	Cap         int  // active runs allowed; 0 means DefaultCap
 	KeepRunning bool // a newer push does not interrupt a run that already started (hub.yml)
 	Paused      bool // dispatch nothing (Docker down, disk low); everything else still works
+	// Fair turns on the order of slice 2 (plan 4.2): held, then reuse, then normal runs by fair share across repos,
+	// with aging, and the hub's own gate on the heavy lane. The zero value is the order of slice 1: held first, then
+	// oldest first. hub.yml `policy: fifo` is that.
+	Fair bool
+	// Aging is how long a normal run waits before it goes ahead of the other normal runs; 0 means DefaultAging.
+	Aging time.Duration
+	// HeavyLane is how many heavy jobs may run at once, as the scheduler's store reads it (user config heavy-lane,
+	// 1 to 8). The hub's gate grants that many turns, and the expected wait counts that many places. 0 means 1.
+	HeavyLane int
+	// NoGate is set when the user's scheduler is off: no heavy job takes a turn or a ticket, so the hub has no heavy
+	// lane to order and shows no place or wait for it.
+	NoGate bool
 	// Live lists the runs whose worker has not returned. A run that is no longer active (it was superseded or
 	// cancelled just now) but whose worker is still stopping still uses the machine, so it holds a slot.
 	Live map[string]bool
 }
 
-// DefaultSettings returns the defaults.
+// DefaultAging is how long a normal run waits before aging puts it ahead of fair share (Proposed in plan 4.2).
+const DefaultAging = 30 * time.Minute
+
+// DefaultSettings returns the defaults of the policy functions (the slice 1 order). hub.yml's defaults are in
+// internal/hub/config.
 func DefaultSettings() Settings { return Settings{Cap: DefaultCap} }
+
+func (s Settings) aging() time.Duration {
+	if s.Aging <= 0 {
+		return DefaultAging
+	}
+	return s.Aging
+}
+
+// Width is the number of turns on the heavy lane the hub gives out at once.
+func (s Settings) Width() int {
+	if s.HeavyLane <= 0 {
+		return 1
+	}
+	return s.HeavyLane
+}
 
 func (s Settings) cap() int {
 	if s.Cap <= 0 {
@@ -120,7 +152,7 @@ func Step(runs []api.Run, ev Event, set Settings, now time.Time) []Decision {
 		}
 	}
 	if !set.Paused {
-		w.add(dispatch(w.runs, set))
+		w.add(dispatch(w.runs, set, w.now))
 	}
 	return w.decisions
 }

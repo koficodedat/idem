@@ -176,6 +176,9 @@ type RunOptions struct {
 	RunLimit     time.Duration
 	AdmitAlways  bool
 	NoQueueLimit bool
+	// HeavyGate, when set, gives out the turn on the heavy lane before a heavy job asks the scheduler's store (the
+	// hub's fair order, hub plan 4.1). Nil leaves the store's FIFO.
+	HeavyGate load.HeavyGate
 	// Planned, when set, is called once the run knows whether it reuses a pass, before the first job: the jobs that
 	// will run are the live ones only when reuse is true.
 	Planned func(reuse bool)
@@ -361,7 +364,7 @@ func (a *App) runMonitor(runID, sha string, c *config.Config, o RunOptions) *loa
 	if c.Limits.Queue > 0 {
 		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
 	}
-	mon.AdmitAlways, mon.NoQueueLimit = o.AdmitAlways, o.NoQueueLimit
+	mon.AdmitAlways, mon.NoQueueLimit, mon.HeavyGate = o.AdmitAlways, o.NoQueueLimit, o.HeavyGate
 	return mon
 }
 
