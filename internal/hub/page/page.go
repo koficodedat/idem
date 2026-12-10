@@ -14,12 +14,15 @@
 package page
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
@@ -42,14 +45,23 @@ type Options struct {
 	// Now is the clock for ages; default time.Now. Zone shows times; default the machine's own.
 	Now  func() time.Time
 	Zone *time.Location
-	// Token, when set, is what a browser must present: as ?t=<token> on its first load (the page then sets a cookie and
-	// moves to the same address without it) or as that cookie. Empty: the page needs no token, and anyone who can open
-	// a connection to 127.0.0.1 on this machine can read it.
+	// Token, when set, is what a browser must present once, as ?t=<token> on its first load. The page then makes a
+	// session of its own, sets a cookie that holds the session's value (never the token) and moves the browser to the
+	// same address without the token. Empty: the page needs no token, and anyone who can open a connection to 127.0.0.1
+	// on this machine can read it.
 	Token string
 }
 
-// CookieName is the cookie that carries the token after the first load.
-const CookieName = "idem_page"
+// SessionFor is how long a login lasts. maxSessions bounds how many a page keeps: the oldest goes first.
+const (
+	SessionFor  = 8 * time.Hour
+	maxSessions = 64
+)
+
+// CookieName is the cookie of a page on this port. A browser sends the cookies of 127.0.0.1 to every port on this
+// machine, whatever the port, so the name is only a label: what keeps the cookie from being worth anything to another
+// local service is that it holds a session value, not the token.
+func CookieName(port int) string { return fmt.Sprintf("idem-hub-%d", port) }
 
 // Policy is the Content-Security-Policy of every answer. The page has inline style and nothing else: no script, no
 // font, no picture, no frame, no form, no connection to anywhere.
@@ -74,6 +86,9 @@ func NewServer(o Options) *http.Server {
 type page struct {
 	o     Options
 	hosts map[string]bool
+
+	mu       sync.Mutex
+	sessions []session // oldest first
 }
 
 // New is the page's handler.
@@ -94,16 +109,71 @@ func New(o Options) http.Handler {
 // authorize checks the token. It returns true when the request may go on. The token in the address is exchanged for a
 // cookie and the browser is sent to the same path without it, so it does not stay in the history or in a referrer.
 func (p *page) authorize(w http.ResponseWriter, r *http.Request) bool {
-	if c, err := r.Cookie(CookieName); err == nil && same(c.Value, p.o.Token) {
+	if c, err := r.Cookie(CookieName(p.o.Port)); err == nil && p.validSession(c.Value) {
 		return true
 	}
 	if same(r.URL.Query().Get("t"), p.o.Token) {
-		http.SetCookie(w, &http.Cookie{Name: CookieName, Value: p.o.Token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		v, err := p.newSession()
+		if err != nil {
+			http.Error(w, "the page could not make a session", http.StatusInternalServerError)
+			return false
+		}
+		http.SetCookie(w, &http.Cookie{Name: CookieName(p.o.Port), Value: v, Path: "/", HttpOnly: true,
+			SameSite: http.SameSiteStrictMode, MaxAge: int(SessionFor / time.Second)})
 		http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 		return false
 	}
 	http.Error(w, "unauthorized: open the link that idem watch or idem queue --url prints", http.StatusUnauthorized)
 	return false
+}
+
+type session struct {
+	value   string
+	expires time.Time
+}
+
+// newSession makes a login: 32 random bytes, kept in memory only, so a restarted hub knows none.
+func (p *page) newSession() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	s := session{value: hex.EncodeToString(raw), expires: p.o.Now().Add(SessionFor)}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.prune()
+	p.sessions = append(p.sessions, s)
+	if len(p.sessions) > maxSessions {
+		p.sessions = p.sessions[len(p.sessions)-maxSessions:]
+	}
+	return s.value, nil
+}
+
+// validSession compares the value with every live session in constant time, so the answer does not say how much of a
+// guess was right.
+func (p *page) validSession(v string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.prune()
+	ok := false
+	for _, s := range p.sessions {
+		if same(v, s.value) {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// prune forgets the sessions that ended. The caller holds the lock.
+func (p *page) prune() {
+	now := p.o.Now()
+	live := p.sessions[:0]
+	for _, s := range p.sessions {
+		if now.Before(s.expires) {
+			live = append(live, s)
+		}
+	}
+	p.sessions = live
 }
 
 // same compares two tokens in constant time.

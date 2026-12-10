@@ -154,8 +154,13 @@ hub still runs, without the page, and says so once in its log.
 **Other users of the machine can read it.** The page has no login by default: anyone who can open a connection to
 127.0.0.1 on this machine can read it (queue, repo and branch names, log tails). That is you, on a one-user Mac. On a
 shared machine turn it off with `page: false`, or set `page-token: true`: the hub then writes a random token to
-`<state>/page-token` (mode 0600), and the page asks for it once (`?t=...`, then an HttpOnly cookie). `idem queue --url`
-and `idem watch` print the link that has it. The link on the commit status never has it.
+`<state>/page-token` (mode 0600), and the page asks for it once (`?t=...`). The page then makes a session of its own
+(32 random bytes, kept in memory, good for 8 hours, gone when the hub restarts), sets it as an HttpOnly, SameSite=Strict
+cookie named `idem-hub-<port>`, and sends the browser on to the same address without the token, so the token is not
+left in the address bar or in a Referer. The cookie never holds the token, because browsers send the cookies of
+127.0.0.1 to every port on the machine, not just this one: another local web service would see the cookie, and a cookie
+that held the token would give it the page for good, while a session value ends in at most 8 hours and with the hub.
+`idem queue --url` and `idem watch` print the link that has the token. The link on the commit status never has it.
 
 **A comment on the pull request.** With `pr-comment: true`, a run that ends in `failure` makes one comment on each open pull
 request of the commit, naming only the failed jobs and the run link, and the next failure of that pull request changes the

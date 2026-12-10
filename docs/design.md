@@ -1179,8 +1179,12 @@ Every answer has `Content-Security-Policy: default-src 'none'` (plus inline styl
 the log tails included (the unix socket, by contrast, only lets the owner's uid in). On a single-user Mac that is the
 owner. On a machine with other users, turn the page off with `page: false`, or set `page-token: true`. Then the hub
 writes a new random 32-byte token (64 hex characters) to `<state>/page-token`, mode 0600, each time it starts, and the
-page answers 401 to anything that lacks it. The first load carries it as `?t=<token>`; the page sets an `HttpOnly`,
-`SameSite=Strict` cookie and sends the browser on to the same address without the token. The `target_url` on a status
+page answers 401 to anything that lacks it. The first load carries it as `?t=<token>`; the page then makes a session
+(32 random bytes, in memory, 8 hours, at most 64 at once, none after a restart), sets it in an `HttpOnly`,
+`SameSite=Strict` cookie named `idem-hub-<port>` (`Max-Age` 8 h), and sends the browser on to the same address without
+the token (every answer has `Referrer-Policy: no-referrer`). The cookie holds the session value and never the token:
+browsers send cookies for 127.0.0.1 to every local port, so any other local web service can read it, and it must be
+worth little. The `target_url` on a status
 never carries the token (it would be public on GitHub); `idem queue --url` and the first lines of `idem watch` print a
 link that does, and anyone who can read the state directory can read the file anyway. A token that cannot be written
 leaves the hub running without the page. The hub logs one line at start naming the page's address, and nothing when the
