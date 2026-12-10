@@ -356,7 +356,10 @@ func TestAStuckLoopDumpsGoroutinesAndExitsTwo(t *testing.T) {
 		t.Fatalf("the watchdog never tripped\n%s", h.log)
 	}
 	// The dump may still be written when the exit hook has run.
-	eventually(t, "the dump", func() bool { s := h.log.String(); return strings.Contains(s, "goroutine ") && strings.Contains(s, "watchdog") })
+	eventually(t, "the dump", func() bool {
+		s := h.log.String()
+		return strings.Contains(s, "goroutine ") && strings.Contains(s, "watchdog")
+	})
 	mustContain(t, h.log.String(), "goroutine ", "watchdog")
 }
 
