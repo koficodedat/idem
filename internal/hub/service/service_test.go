@@ -194,6 +194,33 @@ func TestStableBinaryPrefersTheHomebrewSymlink(t *testing.T) {
 	}
 }
 
+// idem ships as a cask: <prefix>/Caskroom/idem/<version>/idem, linked at <prefix>/bin/idem.
+func TestStableBinaryPrefersTheCaskSymlink(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "Caskroom", "idem", "0.5.0", "idem")
+	if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(real, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "bin", "idem")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRoot, _ := filepath.EvalSymlinks(root)
+	want := filepath.Join(resolvedRoot, "bin", "idem")
+	for _, exe := range []string{real, link} {
+		got, err := StableBinary(exe, filepath.EvalSymlinks)
+		if err != nil || got != want {
+			t.Errorf("StableBinary(%s) = %q, %v; want %q", exe, got, err, want)
+		}
+	}
+}
+
 func TestStableBinaryKeepsAnOrdinaryPath(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "idem")

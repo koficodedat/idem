@@ -51,10 +51,13 @@ func StableBinary(exe string, evalSymlinks func(string) (string, error)) (string
 	if err != nil {
 		return "", err
 	}
-	if i := strings.Index(real, "/Cellar/"); i > 0 {
-		link := real[:i] + "/bin/" + filepath.Base(real)
-		if got, err := evalSymlinks(link); err == nil && got == real {
-			return link, nil
+	// A formula installs under <prefix>/Cellar, a cask (how idem ships) under <prefix>/Caskroom.
+	for _, dir := range []string{"/Cellar/", "/Caskroom/"} {
+		if i := strings.Index(real, dir); i > 0 {
+			link := real[:i] + "/bin/" + filepath.Base(real)
+			if got, err := evalSymlinks(link); err == nil && got == real {
+				return link, nil
+			}
 		}
 	}
 	return real, nil
