@@ -81,13 +81,8 @@ func (s Store) alive(h lock.Holder) bool {
 	return pidAlive(h.PID)
 }
 
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
+// pidAlive: the process exists and is not a zombie (lock.PIDAlive).
+func pidAlive(pid int) bool { return lock.PIDAlive(pid) }
 
 // groupAlive reports whether process group pgid still has a member.
 func groupAlive(pgid int) bool {
@@ -480,6 +475,20 @@ func (f leaseFile) asLease() Lease {
 func (s Store) Leases() []Lease {
 	ls, _ := s.scan()
 	return ls
+}
+
+// LiveLeases is Leases that removes nothing: a lease whose holder is gone is left out of the list and left on disk. For
+// a reader that only looks (idem doctor).
+func (s Store) LiveLeases() []Lease {
+	var out []Lease
+	now := time.Now()
+	for _, f := range s.leaseFiles() {
+		if s.judge(f, now) != leaseStale {
+			out = append(out, f.asLease())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Admitted.Before(out[j].Admitted) })
+	return out
 }
 
 // cleanup is what a waiter clears before it waits again (design §4.8.3, "A holder that is gone"): the orphans' runs to

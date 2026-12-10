@@ -13,8 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/koficodedat/idem/internal/lock"
 )
 
 // CLI runs the docker command-line client. Host is this machine's idem.host label value (see HostID).
@@ -427,14 +428,8 @@ func lines(s string) []string {
 	return strings.Split(s, "\n")
 }
 
-// PIDAlive reports whether a process exists on this host (EPERM means it exists but isn't ours).
-func PIDAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
+// PIDAlive reports whether a process exists on this host and is not a zombie (EPERM means it exists but isn't ours).
+func PIDAlive(pid int) bool { return lock.PIDAlive(pid) }
 
 // HostID identifies this machine in the idem.host label. It must not change while objects exist (a renamed
 // Mac would otherwise never reap its own leftovers), so it is the hardware/OS machine id when there is one,

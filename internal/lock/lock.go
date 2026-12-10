@@ -353,8 +353,7 @@ func heavyGone(h *Holder) bool {
 	if h == nil || !h.Heavy || h.PGID <= 0 || h.PID <= 0 {
 		return false
 	}
-	err := syscall.Kill(h.PID, 0)
-	return err != nil && !errors.Is(err, syscall.EPERM)
+	return !PIDAlive(h.PID)
 }
 
 // killFn sends signals to processes and groups; tests replace it to see what would be sent. startOf reads a process's
@@ -364,10 +363,11 @@ var (
 	startOf = procStart
 )
 
-// leaderMargin allows for the clocks a leader's start time and a record's time are read from.
+// leaderMargin allows for the clocks a leader's start time and a record's time are read from. OwnsGroup uses it, and
+// a signal depends on it, so it is tight.
 const leaderMargin = time.Second
 
-// StartedAfter reports whether live process pid started after at (beyond leaderMargin), and whether its start time
+// StartedAfter reports whether live process pid started after at (beyond startMargin), and whether its start time
 // could be read at all. A record a process wrote at at names a reused pid when the pid's process started after it.
 // Both times are wall-clock, so a machine asleep in between changes nothing.
 func StartedAfter(pid int, at time.Time) (after, known bool) {
@@ -375,7 +375,7 @@ func StartedAfter(pid int, at time.Time) (after, known bool) {
 	if !ok {
 		return false, false
 	}
-	return start.After(at.Add(leaderMargin)), true
+	return start.After(at.Add(startMargin)), true
 }
 
 // OwnsGroup reports whether process group pgid is still the group idem recorded at recorded, so that idem may signal

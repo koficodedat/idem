@@ -83,6 +83,10 @@ func (w *Worker) Run(ctx context.Context, run api.Run, view core.View) api.Verdi
 	if err != nil {
 		return fromError(err, false)
 	}
+	// TODO(hub): each run's monitor polls Docker on its own every 5 s, so six runs ask six times. That is accepted for
+	// now. A poll shared between runs must keep each sample's START time as its age, and may only be combined with
+	// the lease records read BEFORE that sample (sched.Reading.Before, measuredBefore): a cached sample combined with
+	// newer lease records admits a job on memory that is already taken. Do it inside sched.Readings, not around Sample.
 	out, err := a.Run(ctx, runOptions(run, p.planned(c)))
 	return verdictOf(ctx, a.Store, run.Sha, out, err)
 }

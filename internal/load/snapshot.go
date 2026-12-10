@@ -165,6 +165,9 @@ func (s Snapshot) Text() string {
 	if h := s.heavyHolders(); len(h) > 0 {
 		fmt.Fprintf(&b, "  heavy slot held by %s\n", strings.Join(h, ", "))
 	}
+	if h := s.StuckHolders(); len(h) > 0 {
+		fmt.Fprintf(&b, "  held over 12h: %s (idem keeps a live holder's place however long it holds; if one is stuck, stop it yourself)\n", strings.Join(h, ", "))
+	}
 	b.WriteString("\nqueue\n")
 	if len(s.Queue) == 0 {
 		b.WriteString("  empty\n")
@@ -232,6 +235,45 @@ func (s Snapshot) heavyHolders() []string {
 			n += " (" + d + ")"
 		}
 		out = append(out, n)
+	}
+	return out
+}
+
+// StuckAfter is how long a running job or a waiter may hold its place before the view names it. idem never frees a
+// live holder (a stopped process is the owner's to resolve), so naming it is all idem does.
+const StuckAfter = 12 * time.Hour
+
+// StuckHolders names the running jobs and the waiters that have held their place for over StuckAfter, oldest first.
+func (s Snapshot) StuckHolders() []string {
+	type old struct {
+		name  string
+		since time.Time
+	}
+	var olds []old
+	name := func(repo, job, sha string, since time.Time) string {
+		n := repo
+		if job != "" {
+			n += " " + job
+		}
+		if sha != "" {
+			n += " @ " + short(sha)
+		}
+		return n + " (" + age(s.At.Sub(since)) + ")"
+	}
+	for _, l := range s.Leases {
+		if s.At.Sub(l.Since) > StuckAfter {
+			olds = append(olds, old{name(l.Repo, l.Job, l.Sha, l.Since), l.Since})
+		}
+	}
+	for _, w := range s.Queue {
+		if s.At.Sub(w.Since) > StuckAfter {
+			olds = append(olds, old{name(w.Repo, w.Job, w.Sha, w.Since), w.Since})
+		}
+	}
+	sort.SliceStable(olds, func(i, j int) bool { return olds[i].since.Before(olds[j].since) })
+	out := make([]string, len(olds))
+	for i, o := range olds {
+		out[i] = o.name
 	}
 	return out
 }

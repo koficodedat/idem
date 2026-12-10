@@ -70,6 +70,7 @@ func hubRunCmd(env hubEnv) *cobra.Command {
 				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster,
 				Resolver: accept.Git{}, Validator: hubValidator(parts.Validator), Pins: accept.New(),
 				Version: version.Version, Checks: parts.Checks, Log: cmd.ErrOrStderr(),
+				Recover: parts.Recover, SelfCheck: parts.SelfCheck, Close: parts.Close,
 			}
 			if exe, err := env.Exe(); err == nil {
 				o.Binary = exe

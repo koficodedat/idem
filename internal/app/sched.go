@@ -54,9 +54,16 @@ func ReapWith(d *docker.CLI) func(context.Context, string) {
 // of holders that are gone, which the scheduler store drops when it reads them. It returns how many Docker objects
 // it removed. A live idem's objects and leases, and install caches, are left alone. Exclusive locks need nothing: a
 // lock whose holder is gone is stale by the lock rule when the next job asks for it.
+//
+// Every Docker call here is bounded by ctx: the reap, and the check of each lease's holder (which asks Docker whether the
+// holder's run still has a container running). A holder Docker cannot be asked about in time counts as alive, so its
+// lease stays until the next read: a leak, never a lease freed under a running container.
 func RecoverState(ctx context.Context, d *docker.CLI, stateDir string) (int, error) {
 	n, err := d.Reap(ctx, docker.PIDAlive)
-	st := sched.Store{Dir: filepath.Join(stateDir, "sched"), Alive: holderAlive(d)}
+	if ctx.Err() != nil {
+		return n, err
+	}
+	st := sched.Store{Dir: filepath.Join(stateDir, "sched"), Alive: holderAliveCtx(ctx, d)}
 	st.Leases() // reads the leases and removes the stale ones
 	return n, err
 }

@@ -2,12 +2,16 @@ package cli
 
 import (
 	"context"
-	"errors"
+	"os"
 
+	"github.com/koficodedat/idem/internal/app"
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/config"
 	"github.com/koficodedat/idem/internal/hub/core"
+	"github.com/koficodedat/idem/internal/hub/gh"
 	"github.com/koficodedat/idem/internal/hub/server"
+	"github.com/koficodedat/idem/internal/hub/worker"
+	"github.com/koficodedat/idem/internal/verify"
 )
 
 // HubParts are the pieces of the hub that touch the outside world: the worker that runs a run, the poster that sends
@@ -17,32 +21,39 @@ type HubParts struct {
 	Worker    core.Worker
 	Poster    core.Poster
 	Validator server.Validator   // nil: no deep checks yet
-	Checks    func() []api.Check // nil: no self-checks yet
+	Checks    func() []api.Check // nil: no extra checks
+
+	// Recover clears what a dead hub left behind; the daemon calls it once at start, before it dispatches.
+	Recover func(ctx context.Context) (int, error)
+	// SelfCheck is the worker's check of the environment, with the git dirs of the repositories the hub serves.
+	SelfCheck func(ctx context.Context, gitDirs []string) []api.Check
+	// Close releases the parts when the hub stops.
+	Close func()
+	// WorkState is the state directory the worker's runs use: the one a shell's sync runs use, so that locks, leases
+	// and the machine queue are shared with them. (The hub's own state directory is another one.)
+	WorkState string
 }
 
-// newHubParts builds the parts for one hub run. cfg is the parsed hub.yml; stateDir is the hub's state directory.
+// newHubParts builds the parts for one hub run. cfg is the parsed hub.yml; hubState is the hub's own state directory
+// (its runs and outbox), which is not the directory the worker's runs use.
 //
-// TODO(worker): this is the seam. The worker PR replaces the body with the real parts:
+// The worker runs on app.StateDir(): $XDG_STATE_HOME/idem, else ~/.local/state/idem, the directory `idem` in a shell
+// uses, so a hub run and a push in a terminal queue for the same machine and take the same exclusive locks. A hub
+// under launchd has no XDG_STATE_HOME, so a shell that sets it uses another directory than the hub does; the hub's
+// plist must carry the variable the shell has, or neither sets it.
 //
-//	return HubParts{Worker: worker.New(...), Poster: gh.NewPoster(...)}, nil
+// The poster knows each run's repository from its outbox entry (the git common dir the run was submitted with), where
+// it takes the commit's posting lock and keeps the posted marker.
 //
-// and the hook PR adds its Validator. Until then the hub has stand-ins, so the daemon, the socket and the queue can
-// be built and tried on their own. A hub built with the stand-ins ends every run in error and never posts.
-var newHubParts = func(config.Config, string) (HubParts, error) {
-	return HubParts{Worker: noWorker{}, Poster: noPoster{}}, nil
-}
-
-// noWorker is the stand-in worker: it gives no verdict but an error that says why.
-type noWorker struct{}
-
-func (noWorker) Run(_ context.Context, _ api.Run, view core.View) api.Verdict {
-	view.Started()
-	return api.Verdict{Kind: api.VerdictError, Reason: "no-worker", Detail: "this idem build has no hub worker yet"}
-}
-
-// noPoster is the stand-in poster: it never delivers, so every status waits in the outbox.
-type noPoster struct{}
-
-func (noPoster) Post(context.Context, api.OutboxEntry) (int, error) {
-	return 0, errors.New("this idem build has no GitHub poster yet")
+// The hook PR adds the Validator.
+var newHubParts = func(_ config.Config, _ string) (HubParts, error) {
+	state := app.StateDir()
+	w := worker.New(worker.Options{StateDir: state})
+	p := gh.New(gh.Options{StateDir: state, Trusted: verify.ParseTrusted(os.Getenv("IDEM_TRUSTED"))})
+	return HubParts{
+		Worker: w, Poster: p, Recover: w.Recover, WorkState: state, Close: p.Close,
+		SelfCheck: func(ctx context.Context, gitDirs []string) []api.Check {
+			return worker.SelfCheck(ctx, worker.SelfCheckOptions{StateDir: state, GitDirs: gitDirs})
+		},
+	}, nil
 }

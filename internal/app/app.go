@@ -402,7 +402,11 @@ func Stopped(res *runner.Result, order []string) string {
 	return strings.Join(parts, "; ")
 }
 
-func holderAlive(d *docker.CLI) lock.Alive {
+func holderAlive(d *docker.CLI) lock.Alive { return holderAliveCtx(context.Background(), d) }
+
+// holderAliveCtx is holderAlive whose Docker question also ends with ctx. A holder that could not be asked about
+// because ctx ended, or because Docker did not answer in 10 s, counts as alive: nothing is freed on a guess.
+func holderAliveCtx(parent context.Context, d *docker.CLI) lock.Alive {
 	return func(h lock.Holder) bool {
 		if docker.PIDAlive(h.PID) {
 			return true
@@ -410,11 +414,14 @@ func holderAlive(d *docker.CLI) lock.Alive {
 		if h.RunID == "" {
 			return false
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if parent.Err() != nil {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 		running, err := d.RunningForRun(ctx, h.RunID)
 		if err != nil {
-			return errors.Is(ctx.Err(), context.DeadlineExceeded)
+			return parent.Err() != nil || errors.Is(ctx.Err(), context.DeadlineExceeded)
 		}
 		return running
 	}

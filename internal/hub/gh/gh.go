@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -41,8 +42,15 @@ type Options struct {
 	Token func(ctx context.Context) (string, error)
 	// Trusted are logins whose idem status counts as ours, besides the one the token posts as (IDEM_TRUSTED).
 	Trusted []string
-	// RepoDir gives the git dir of the repository a run belongs to, for the rerun after a pass (it reads the workflow
-	// files of the commit). Nil, or an empty answer, means no rerun for that run.
+	// RepoDir gives the repository a run belongs to, by the run's id. It must answer the repository's SHARED git common
+	// dir (git rev-parse --path-format=absolute --git-common-dir), the one directory every checkout and linked
+	// worktree of the repository shares, never a worktree's own git dir (<common>/worktrees/<name>): the posting lock
+	// and the posted markers live in <common>/idem, where the git hook and `idem attest` look, and the rerun after a
+	// pass reads the commit's workflow files from it. The directory must exist: a missing one is never created, and
+	// the post goes out without the lock, with a line in Log. An empty answer means no lock, no marker and no rerun.
+	//
+	// Default: the Clone of the outbox entry, which is the common dir the run was submitted with (api.RepoRef.CommonDir).
+	// The hub's real poster is built without RepoDir. Tests set it.
 	RepoDir func(runID string) string
 	// StateDir is idem's state directory, which the rerun's App names; default app.StateDir().
 	StateDir string
@@ -133,15 +141,27 @@ func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
 	return http.StatusOK, nil
 }
 
+// repoDir is the git common dir of the repository an entry's run belongs to: RepoDir's answer when it is set, else the
+// entry's own Clone. "" means unknown.
+func (p *Poster) repoDir(e api.OutboxEntry) string {
+	if p.o.RepoDir != nil {
+		return p.o.RepoDir(e.RunID)
+	}
+	return e.Clone
+}
+
 // underPostLock runs post under the commit's posting lock, the one the git hook and `idem attest` take, so a hub's
 // delivery and a hook's cannot cross, and passes post the store the markers live in. A run whose repository the poster
 // cannot find, or a lock that cannot be taken (a disk problem: retrying would not help), posts without it.
 func (p *Poster) underPostLock(e api.OutboxEntry, post func(*record.Store) error) error {
-	if p.o.RepoDir == nil {
+	dir := p.repoDir(e)
+	if dir == "" {
 		return post(nil)
 	}
-	dir := p.o.RepoDir(e.RunID)
-	if dir == "" {
+	// A directory that is not there is not made: it is a repository that was moved or deleted, and a lock directory
+	// created in its place would be litter in the wrong place. The post goes out without the lock.
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		fmt.Fprintf(p.log, "idem hub: no post lock for %s (repository %s is not a directory); posting without it\n", e.Sha, dir)
 		return post(nil)
 	}
 	st := record.Store{Dir: filepath.Join(dir, "idem")}
@@ -196,10 +216,10 @@ func answer(err error) (int, error) {
 // status, so the check of the commit is red until the pass arrives, and a rerun is what turns it green (plan 17.1).
 // The wait for the verify run to finish takes up to two minutes, so it never runs in the caller's goroutine.
 func (p *Poster) repairAfter(e api.OutboxEntry, gh *github.Client) {
-	if !e.Final() || e.State != api.PostSuccess || p.o.RepoDir == nil {
+	if !e.Final() || e.State != api.PostSuccess {
 		return
 	}
-	dir := p.o.RepoDir(e.RunID)
+	dir := p.repoDir(e)
 	if dir == "" || !p.claim(e) {
 		return
 	}
