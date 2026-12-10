@@ -41,11 +41,11 @@ func (c goldenCase) files(t *testing.T, branch string) map[string][]byte {
 	} else if err := os.WriteFile(ci, []byte(c.ci), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	d, err := Detect(dir, "alpha", "beta", branch)
+	ctx, err := NewContext("alpha", "beta", branch, "0.4.0", goldenSha, "0.4.0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := d.Files("0.4.0", goldenSha, "0.4.0")
+	files, _, err := Generate(pnpm{}, os.DirFS(dir), ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +87,11 @@ func checkGolden(t *testing.T, path string, got []byte) {
 	}
 }
 
+// The golden Dockerfiles are what init wrote before profiles existed, and are what every adopter's Dockerfile
+// looks like: they stay as they are. A Dockerfile init writes now has one more line, `# idem-profile: pnpm`, and
+// is otherwise byte-identical.
+const pnpmProfileLine = "# idem-profile: pnpm\n"
+
 func TestInitGolden(t *testing.T) {
 	for _, c := range goldenCases {
 		t.Run(c.name, func(t *testing.T) {
@@ -94,10 +99,26 @@ func TestInitGolden(t *testing.T) {
 			if len(files) != 3 {
 				t.Errorf("init writes %d files, want 3", len(files))
 			}
-			for _, p := range []string{config.FileName, ".idem/Dockerfile"} {
-				checkGolden(t, filepath.Join("testdata", "golden", c.name, p), files[p])
+			df := string(files[".idem/Dockerfile"])
+			if strings.Count(df, pnpmProfileLine) != 1 {
+				t.Errorf("Dockerfile lacks the profile line:\n%s", df)
 			}
+			checkGolden(t, filepath.Join("testdata", "golden", c.name, ".idem/Dockerfile"), []byte(strings.Replace(df, pnpmProfileLine, "", 1)))
+			checkGolden(t, filepath.Join("testdata", "golden", c.name, config.FileName), files[config.FileName])
 		})
+	}
+}
+
+// The profile line sits right after the marker comment, before FROM, so the marker stays the first thing a reader
+// sees and nothing in the Dockerfile moves.
+func TestDockerfileNamesItsProfile(t *testing.T) {
+	files := goldenCases[0].files(t, "main")
+	lines := strings.Split(string(files[".idem/Dockerfile"]), "\n")
+	if lines[0] != "# syntax=docker/dockerfile:1" || !strings.HasPrefix(lines[1], "# The gate image for idem") {
+		t.Errorf("marker moved: %q", lines[:2])
+	}
+	if lines[4] != "# idem-profile: pnpm" || !strings.HasPrefix(lines[5], "FROM node:") {
+		t.Errorf("profile line is not just before FROM: %q", lines[3:6])
 	}
 }
 

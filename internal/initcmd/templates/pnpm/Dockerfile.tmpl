@@ -2,6 +2,7 @@
 # The gate image for idem (https://github.com/koficodedat/idem). Built and pushed by
 # .github/workflows/idem-image.yml, never locally. `idem image inputs` hashes this file, .nvmrc and
 # packageManager{{if .Playwright}} and the Playwright version{{end}}: change any of them and the workflow builds a new image.
+# idem-profile: pnpm
 FROM node:{{.Node}}-bookworm@{{.NodeDigest}}
 {{if .Playwright}}
 ARG PLAYWRIGHT_VERSION={{.Playwright}}

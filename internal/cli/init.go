@@ -32,12 +32,16 @@ func newInit() *cobra.Command {
 			if !ok {
 				return &ExitError{Code: ExitUsage, Err: errors.New("origin is not a github.com repository: idem init names the image after it")}
 			}
-			d, err := initcmd.Detect(a.Repo.Dir, owner, name, a.DefaultBranch("origin"))
+			root := os.DirFS(a.Repo.Dir)
+			p := initcmd.Lookup("pnpm")
+			if m, _ := p.Detect(root); !m.Found {
+				return &ExitError{Code: ExitUsage, Err: errors.New("no pnpm-lock.yaml: idem init knows pnpm repos so far (write .idem.yml by hand for others)")}
+			}
+			ctx, err := initcmd.NewContext(owner, name, a.DefaultBranch("origin"), initMinimum(version.Version), resolveActionSha(cmd), strings.TrimSuffix(version.Version, "-dev"))
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			actionSha := resolveActionSha(cmd)
-			files, err := d.Files(initMinimum(version.Version), actionSha, strings.TrimSuffix(version.Version, "-dev"))
+			files, plan, err := initcmd.Generate(p, root, ctx)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
@@ -83,7 +87,7 @@ func newInit() *cobra.Command {
 			}
 			fmt.Fprintln(w, "core.hooksPath = .githooks")
 			fmt.Fprintln(w)
-			fmt.Fprint(w, d.Guidance(actionSha, strings.TrimSuffix(version.Version, "-dev")))
+			fmt.Fprint(w, initcmd.Guidance(ctx, plan.Notes))
 			return nil
 		},
 	}
