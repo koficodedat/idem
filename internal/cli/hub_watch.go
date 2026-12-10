@@ -27,7 +27,7 @@ func newWatch() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signalContext(cmd)
 			defer stop()
-			c, err := connectHub(ctx)
+			c, hello, err := connectHubHello(ctx)
 			if err != nil {
 				return err
 			}
@@ -40,7 +40,8 @@ func newWatch() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return watchFor(ctx, cmd, c, run)
+			link, _ := pageLink(hello, "/r/"+run.ID) // a page that is not bound, or a token not readable, says nothing here
+			return watchFor(ctx, cmd, c, run, link)
 		},
 	}
 }
@@ -62,10 +63,11 @@ func newestRun(ctx context.Context, c *client.Client) (api.Run, error) {
 }
 
 // watchFor follows run until its outcome or an interrupt, then exits like `idem wait`.
-func watchFor(ctx context.Context, cmd *cobra.Command, c *client.Client, run api.Run) error {
+// link is the run's page address (with the token, when the page asks for one), or "" when there is no page.
+func watchFor(ctx context.Context, cmd *cobra.Command, c *client.Client, run api.Run, link string) error {
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "idem: watching run %s (%s)\n", run.ID, runview.Short(run.Sha))
-	if link, err := pageLink("/r/" + run.ID); err == nil { // a page that is off or a token not yet written says nothing here
+	if link != "" {
 		fmt.Fprintf(out, "idem: run page: %s\n", link)
 	}
 	w := &runview.Watch{Client: c, Reconnect: reconnectHub, Emit: func(l string) { fmt.Fprintln(out, l) }}

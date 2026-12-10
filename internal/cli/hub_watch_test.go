@@ -242,7 +242,7 @@ func TestInterruptingAWatchLeavesTheRunGoing(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
 	done := make(chan error, 1)
-	go func() { done <- watchFor(ctx, cmd, c, run) }()
+	go func() { done <- watchFor(ctx, cmd, c, run, "") }()
 	waitFor10s(t, func() bool { return strings.Contains(out.String(), "jobs started") })
 	interrupt()
 	select {

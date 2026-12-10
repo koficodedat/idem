@@ -15,15 +15,21 @@ import (
 
 // connectHub reaches the hub without starting it: the commands that only read or cancel report a hub that is down.
 func connectHub(ctx context.Context) (*client.Client, error) {
+	c, _, err := connectHubHello(ctx)
+	return c, err
+}
+
+// connectHubHello is connectHub with what the hub said about itself.
+func connectHubHello(ctx context.Context) (*client.Client, api.Hello, error) {
 	o, err := connect.Options()
 	if err != nil {
-		return nil, &ExitError{Code: ExitUsage, Err: err}
+		return nil, api.Hello{}, &ExitError{Code: ExitUsage, Err: err}
 	}
-	c, _, err := client.Connect(ctx, o)
+	c, res, err := client.Connect(ctx, o)
 	if err != nil {
-		return nil, &ExitError{Code: ExitUsage, Err: fmt.Errorf("hub: %s", describeDown(err))}
+		return nil, api.Hello{}, &ExitError{Code: ExitUsage, Err: fmt.Errorf("hub: %s", describeDown(err))}
 	}
-	return c, nil
+	return c, res.Hello, nil
 }
 
 // ensureHub reaches the hub and, when its service is installed, starts it once (plan 3.4). `idem submit` uses it,

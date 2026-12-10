@@ -23,49 +23,61 @@ func hubYML(t *testing.T, text string) {
 	t.Setenv(paths.EnvConfigDir, dir)
 }
 
-func TestQueueURLPrintsThePageAddress(t *testing.T) {
-	r := newCmdRig(t, hubrig.Options{})
-	hubYML(t, "page-port: 7800\n")
+func writeToken(t *testing.T, r *cmdRig, text string) {
+	t.Helper()
+	if err := os.WriteFile(paths.PageToken(r.hub.Dir), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The address comes from the hub that runs (hello), not from hub.yml: a hub.yml that says something else, as when the
+// hub has not been restarted since it changed, does not matter.
+func TestQueueURLPrintsTheAddressTheHubSays(t *testing.T) {
+	r := newCmdRig(t, hubrig.Options{PageURL: "http://127.0.0.1:7800"})
+	t.Setenv(paths.EnvConfigDir, t.TempDir()) // no hub.yml: the defaults say 7717
 	code, out, errOut := r.run("queue", "--url")
 	if code != 0 || strings.TrimSpace(out) != "http://127.0.0.1:7800/" {
 		t.Errorf("exit %d: %q %q", code, out, errOut)
 	}
 }
 
-// With page-token the link carries the token from the state directory, for the owner to open; nothing else does.
+// With a token the link carries the one in the state directory, for the owner to open; nothing else prints it.
 func TestQueueURLCarriesTheTokenWhenThePageAsksForOne(t *testing.T) {
-	r := newCmdRig(t, hubrig.Options{})
-	hubYML(t, "page-token: true\n")
+	r := newCmdRig(t, hubrig.Options{PageURL: "http://127.0.0.1:7717", PageToken: true})
 	if code, _, errOut := r.run("queue", "--url"); code != 2 || !strings.Contains(errOut, "token") {
 		t.Errorf("no token file yet: exit %d %q", code, errOut)
 	}
-	if err := os.WriteFile(paths.PageToken(r.hub.Dir), []byte(pageToken+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeToken(t, r, pageToken+"\n")
 	code, out, _ := r.run("queue", "--url")
 	if code != 0 || strings.TrimSpace(out) != "http://127.0.0.1:7717/?t="+pageToken {
 		t.Errorf("exit %d: %q", code, out)
 	}
-	// The ordinary queue text does not print the token.
 	if _, out, _ := r.run("queue"); strings.Contains(out, pageToken) {
 		t.Error("idem queue printed the token")
 	}
 }
 
+// A token file left by an earlier hub is not used when this hub has a page that asks for none.
+func TestAStaleTokenFileIsNotUsedWhenThePageAsksForNone(t *testing.T) {
+	r := newCmdRig(t, hubrig.Options{PageURL: "http://127.0.0.1:7717"})
+	writeToken(t, r, pageToken)
+	if _, out, _ := r.run("queue", "--url"); strings.Contains(out, "t=") {
+		t.Errorf("the link has a token: %q", out)
+	}
+}
+
+// A page that is not bound says nothing, whatever hub.yml says.
 func TestQueueURLSaysWhenThePageIsOff(t *testing.T) {
 	r := newCmdRig(t, hubrig.Options{})
-	hubYML(t, "page: false\n")
-	if code, _, errOut := r.run("queue", "--url"); code != 2 || !strings.Contains(errOut, "page: false") {
-		t.Errorf("exit %d %q", code, errOut)
+	hubYML(t, "page: true\n")
+	if code, out, errOut := r.run("queue", "--url"); code != 2 || out != "" || !strings.Contains(errOut, "not running") {
+		t.Errorf("exit %d %q %q", code, out, errOut)
 	}
 }
 
 func TestWatchPrintsTheRunPageLink(t *testing.T) {
-	r := newCmdRig(t, hubrig.Options{})
-	hubYML(t, "page-token: true\n")
-	if err := os.WriteFile(paths.PageToken(r.hub.Dir), []byte(pageToken), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	r := newCmdRig(t, hubrig.Options{PageURL: "http://127.0.0.1:7717", PageToken: true})
+	writeToken(t, r, pageToken)
 	r.run("submit", "--branch", "feature-x")
 	id := r.hub.Runs()[0].ID
 	waitFor10s(t, func() bool { return r.hub.Runs()[0].Outcome == api.OutcomePass })
@@ -75,7 +87,7 @@ func TestWatchPrintsTheRunPageLink(t *testing.T) {
 
 func TestWatchSaysNothingAboutAPageThatIsOff(t *testing.T) {
 	r := newCmdRig(t, hubrig.Options{})
-	hubYML(t, "page: false\n")
+	hubYML(t, "page: true\n")
 	r.run("submit", "--branch", "feature-x")
 	waitFor10s(t, func() bool { return r.hub.Runs()[0].Outcome == api.OutcomePass })
 	_, out, _ := r.run("watch", r.hub.Runs()[0].ID)

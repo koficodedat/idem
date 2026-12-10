@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -163,7 +164,14 @@ func open(dir, job string) (*os.File, int64, error) {
 	if err := contained(dir, p); err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(p)
+	return openFile(p)
+}
+
+// openFile opens a log that contained has looked at, without trusting that look: the file may have been swapped since.
+// O_NOFOLLOW refuses a link at the last name, O_NONBLOCK keeps the open of a pipe from waiting for a writer, and the
+// Fstat of the open file (not of the name) must say it is a plain file.
+func openFile(p string) (*os.File, int64, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -18,8 +18,10 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -58,9 +60,12 @@ const (
 	maxSessions = 64
 )
 
-// CookieName is the cookie of a page on this port. A browser sends the cookies of 127.0.0.1 to every port on this
-// machine, whatever the port, so the name is only a label: what keeps the cookie from being worth anything to another
-// local service is that it holds a session value, not the token.
+// CookieName is the cookie of a page on this port. Nothing scopes a cookie by port over http: a browser sends the
+// cookies of 127.0.0.1 to every port on this machine, so a server that another local user runs on any port can receive
+// the cookie and replay it, and the port in the name is only a label. The value is a session value, not the token, so
+// that a stolen cookie ends after SessionFor (and with the hub) and does not give the token away; but while it lasts it
+// is a bearer credential. The token raises the bar for casual local access only. It does not stop a local user who can
+// run a server and gets the owner's browser to visit it.
 func CookieName(port int) string { return fmt.Sprintf("idem-hub-%d", port) }
 
 // Policy is the Content-Security-Policy of every answer. The page has inline style and nothing else: no script, no
@@ -108,23 +113,72 @@ func New(o Options) http.Handler {
 
 // authorize checks the token. It returns true when the request may go on. The token in the address is exchanged for a
 // cookie and the browser is sent to the same path without it, so it does not stay in the history or in a referrer.
+//
+// The cookie is SameSite=Strict, so a browser leaves it off a navigation that starts on another site (a click on the
+// link in a GitHub status), and the first load of such a click has no cookie. A load without a session and without the
+// marker parameter is therefore answered with a meta refresh to the same address plus the marker: the reload starts on
+// this page, so it is same-site and carries the cookie (or, for a link with the token, is where the login happens: a
+// Strict cookie set by a cross-site response is dropped). The marker is what keeps a load that still has no session
+// from bouncing again.
 func (p *page) authorize(w http.ResponseWriter, r *http.Request) bool {
+	q := r.URL.Query()
+	target := cleanTarget(r.URL.Path)
 	if c, err := r.Cookie(CookieName(p.o.Port)); err == nil && p.validSession(c.Value) {
-		return true
-	}
-	if same(r.URL.Query().Get("t"), p.o.Token) {
-		v, err := p.newSession()
-		if err != nil {
-			http.Error(w, "the page could not make a session", http.StatusInternalServerError)
+		if q.Has("t") || q.Has(marker) { // the token never stays in the address; a redirect keeps only a route of this page
+			http.Redirect(w, r, target, http.StatusSeeOther)
 			return false
 		}
-		http.SetCookie(w, &http.Cookie{Name: CookieName(p.o.Port), Value: v, Path: "/", HttpOnly: true,
-			SameSite: http.SameSiteStrictMode, MaxAge: int(SessionFor / time.Second)})
-		http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
+		return true
+	}
+	t := q.Get("t")
+	if t != "" && !same(t, p.o.Token) {
+		return p.refuse(w)
+	}
+	if !q.Has(marker) {
+		p.bounce(w, target, t != "")
 		return false
 	}
+	if t == "" {
+		return p.refuse(w)
+	}
+	v, err := p.newSession()
+	if err != nil {
+		http.Error(w, "the page could not make a session", http.StatusInternalServerError)
+		return false
+	}
+	http.SetCookie(w, &http.Cookie{Name: CookieName(p.o.Port), Value: v, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(SessionFor / time.Second)})
+	http.Redirect(w, r, target, http.StatusSeeOther)
+	return false
+}
+
+// marker is the query parameter of the load a bounce sends the browser to.
+const marker = "idem_r"
+
+func (p *page) refuse(w http.ResponseWriter) bool {
 	http.Error(w, "unauthorized: open the link that idem watch or idem queue --url prints", http.StatusUnauthorized)
 	return false
+}
+
+// bounce answers a load that has no session with a one-time meta refresh to the same route plus the marker, and the
+// token when the request had a right one. Only validated parts go into it: a route of this page and the token itself.
+func (p *page) bounce(w http.ResponseWriter, target string, withToken bool) {
+	v := url.Values{marker: {"1"}}
+	if withToken {
+		v.Set("t", p.o.Token)
+	}
+	next := html.EscapeString(target + "?" + v.Encode())
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=%s\"><title>idem</title>"+
+		"<p>Opening the run page. <a href=\"%s\">Continue</a></p>\n", next, next)
+}
+
+// cleanTarget is where a redirect or a bounce may go: the queue or one run's page, whatever path the request had.
+func cleanTarget(path string) string {
+	if strings.HasPrefix(path, "/r/") && runID.MatchString(path[len("/r/"):]) {
+		return path
+	}
+	return "/"
 }
 
 type session struct {

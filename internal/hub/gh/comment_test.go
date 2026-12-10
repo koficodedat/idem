@@ -1,6 +1,7 @@
 package gh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -8,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/status"
 )
@@ -27,9 +28,14 @@ func (f *fakeGitHub) serveComments(w http.ResponseWriter, r *http.Request) {
 	f.lookups++
 	switch {
 	case r.Method == http.MethodGet && pullsOf.MatchString(r.URL.Path):
+		f.pullTries++
 		if f.pullsStatus != 0 {
 			w.WriteHeader(f.pullsStatus)
 			w.Write([]byte(`{"message":"no"}`))
+			return
+		}
+		if f.pullsBody != "" {
+			w.Write([]byte(f.pullsBody))
 			return
 		}
 		json.NewEncoder(w).Encode(f.pulls)
@@ -37,6 +43,10 @@ func (f *fakeGitHub) serveComments(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(commentsOf.FindStringSubmatch(r.URL.Path)[1])
 		json.NewEncoder(w).Encode(f.comments[n])
 	case r.Method == http.MethodPost && commentsOf.MatchString(r.URL.Path):
+		f.commentTries++
+		if f.onCommentTry != nil {
+			f.onCommentTry(f.commentTries)
+		}
 		if f.commentStatus != 0 {
 			w.WriteHeader(f.commentStatus)
 			w.Write([]byte(`{"message":"no"}`))
@@ -67,8 +77,10 @@ func (f *fakeGitHub) serveComments(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// openPull is an open pull request into o/r, the repository the entries of these tests belong to.
 func openPull(n int, head string) map[string]any {
-	return map[string]any{"number": n, "state": "open", "head": map[string]string{"sha": head}}
+	return map[string]any{"number": n, "state": "open", "head": map[string]string{"sha": head},
+		"base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": "o/r"}}}
 }
 
 func comment(id int64, login, body string) map[string]any {
@@ -81,7 +93,14 @@ func failedEntry(text string) api.OutboxEntry {
 	return e
 }
 
-func withComments(o *Options) { o.PRComment = true }
+// withComments turns the comment on, with a backoff short enough for a test.
+func withComments(o *Options) { o.PRComment = true; o.CommentBackoff = time.Millisecond }
+
+// withLog sends the poster's log to the returned buffer.
+func withLog() (*bytes.Buffer, func(*Options)) {
+	var b bytes.Buffer
+	return &b, func(o *Options) { o.Log = &b }
+}
 
 func (f *fakeGitHub) madeComments() []map[string]string {
 	f.mu.Lock()
@@ -257,37 +276,119 @@ func TestTheCommentUsesTheTokenOfItsPost(t *testing.T) {
 	}
 }
 
-// A comment that cannot be made for a reason that will pass (GitHub or the network is down) is tried again with the post;
-// one that never can be (no permission) is dropped, and the status still counts as delivered.
-func TestACommentThatFailsForNowIsRetriedAndOneThatNeverWorksIsNot(t *testing.T) {
+// The comment is best effort: whatever goes wrong with it, the final status counts as delivered, so a failing comment
+// never keeps the outbox entry (and the run's last post) waiting. A failure that may pass (GitHub or the network down, a
+// rate limit) is tried a bounded number of times with the post; one that never will pass is tried once.
+func TestACommentThatFailsNeverKeepsTheFinalStatusUndelivered(t *testing.T) {
+	type tries func(f *fakeGitHub) int
+	commentTries := func(f *fakeGitHub) int { return f.commentTries }
+	pullTries := func(f *fakeGitHub) int { return f.pullTries }
+	for name, c := range map[string]struct {
+		set   func(f *fakeGitHub)
+		tries tries
+		want  int
+	}{
+		"comment 502":                {func(f *fakeGitHub) { f.commentStatus = 502 }, commentTries, commentAttempts},
+		"comment 500":                {func(f *fakeGitHub) { f.commentStatus = 500 }, commentTries, commentAttempts},
+		"comment 429":                {func(f *fakeGitHub) { f.commentStatus = 429 }, commentTries, commentAttempts},
+		"comment 408":                {func(f *fakeGitHub) { f.commentStatus = 408 }, commentTries, commentAttempts},
+		"listing 503":                {func(f *fakeGitHub) { f.pullsStatus = 503 }, pullTries, commentAttempts},
+		"comment 403 is not retried": {func(f *fakeGitHub) { f.commentStatus = 403 }, commentTries, 1},
+		"listing 404 is not retried": {func(f *fakeGitHub) { f.pullsStatus = 404 }, pullTries, 1},
+		"a body that does not decode is not retried": {func(f *fakeGitHub) { f.pullsBody = `[{"number":"seven","state":"open"}]` }, pullTries, 1},
+		"a body that is cut off is not retried":      {func(f *fakeGitHub) { f.pullsBody = `[{"number":7,` }, pullTries, 1},
+	} {
+		f := newGitHub(t)
+		f.pulls = []map[string]any{openPull(7, sha)}
+		c.set(f)
+		logged, withTheLog := withLog()
+		p, _ := newPoster(t, f, withComments, withTheLog)
+		code, err := p.Post(context.Background(), failedEntry("failed: lint"))
+		if err != nil || code/100 != 2 {
+			t.Errorf("%s: the post gave %d, %v; want it delivered", name, code, err)
+		}
+		if n := len(f.posts()); n != 1 {
+			t.Errorf("%s: the status was posted %d times", name, n)
+		}
+		if got := c.tries(f); got != c.want {
+			t.Errorf("%s: %d tries, want %d", name, got, c.want)
+		}
+		if n := len(f.madeComments()); n != 0 {
+			t.Errorf("%s: %d comments were made", name, n)
+		}
+		if !strings.Contains(logged.String(), "no pull request comment") || strings.Contains(logged.String(), "token-") {
+			t.Errorf("%s: the log does not say the comment was left out (or leaks the token):\n%s", name, logged)
+		}
+	}
+}
+
+// A comment that fails once and then works is made, and still with one post of the status.
+func TestACommentThatFailsOnceIsMadeOnTheNextTry(t *testing.T) {
 	f := newGitHub(t)
 	f.pulls = []map[string]any{openPull(7, sha)}
 	f.commentStatus = 502
 	p, _ := newPoster(t, f, withComments)
-	code, err := p.Post(context.Background(), failedEntry("failed: lint"))
-	if err == nil || code != 502 {
-		t.Errorf("a 502 on the comment gave %d, %v; want the post to be tried again", code, err)
+	f.onCommentTry = func(n int) {
+		if n == 2 {
+			f.commentStatus = 0
+		}
 	}
-	if len(f.posts()) != 1 {
-		t.Errorf("the status was posted %d times", len(f.posts()))
-	}
-	f.commentStatus = 0
-	// What the first try posted is there now: the retry finds the status unchanged, and only the comment goes.
-	f.existing = []github.Status{st(1, "failure", "idem/1 tree="+tree+" failed: lint", f.login)}
 	deliver(t, p, failedEntry("failed: lint"))
 	if n := len(f.madeComments()); n != 1 || len(f.posts()) != 1 {
-		t.Errorf("after the retry: %d comments, %d status posts", n, len(f.posts()))
+		t.Errorf("%d comments, %d status posts", n, len(f.posts()))
 	}
+}
 
-	g := newGitHub(t)
-	g.pulls = []map[string]any{openPull(7, sha)}
-	g.commentStatus = 403
-	q, _ := newPoster(t, g, withComments)
-	deliver(t, q, failedEntry("failed: lint"))
-	g.pullsStatus = 404
-	deliver(t, q, failedEntry("failed: lint"))
-	if n := len(g.madeComments()); n != 0 {
-		t.Errorf("%d comments were made although GitHub refused them", n)
+// A stop (the hub closing) ends the wait between tries.
+func TestAStopEndsTheWaitBetweenCommentTries(t *testing.T) {
+	f := newGitHub(t)
+	f.pulls = []map[string]any{openPull(7, sha)}
+	f.commentStatus = 502
+	p, _ := newPoster(t, f, withComments, func(o *Options) { o.CommentBackoff = time.Hour })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		code, err := p.Post(ctx, failedEntry("failed: lint"))
+		if err != nil || code/100 != 2 {
+			t.Errorf("the post gave %d, %v", code, err)
+		}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the post kept waiting after the stop")
+	}
+}
+
+// A pull request of another repository (a fork's) can come back from commits/<sha>/pulls. Its number belongs to that
+// repository, so the comment would land on an unrelated pull request of this one: only pull requests whose base is this
+// repository get a comment.
+func TestAPullRequestIntoAnotherRepositoryGetsNoComment(t *testing.T) {
+	f := newGitHub(t)
+	other := openPull(5, sha)
+	other["base"] = map[string]any{"ref": "main", "repo": map[string]any{"full_name": "upstream/r"}}
+	noBase := map[string]any{"number": 6, "state": "open", "head": map[string]string{"sha": sha}}
+	f.pulls = []map[string]any{other, noBase, openPull(7, sha)}
+	p, _ := newPoster(t, f, withComments)
+	deliver(t, p, failedEntry("failed: lint"))
+	if got := f.madeComments(); len(got) != 1 || got[0]["pull"] != "7" {
+		t.Errorf("comments %v, want only the one on #7", got)
+	}
+}
+
+// GitHub names are not case sensitive.
+func TestTheBaseRepositoryIsMatchedWithoutRegardToCase(t *testing.T) {
+	f := newGitHub(t)
+	pr := openPull(7, sha)
+	pr["base"] = map[string]any{"ref": "main", "repo": map[string]any{"full_name": "O/R"}}
+	f.pulls = []map[string]any{pr}
+	p, _ := newPoster(t, f, withComments)
+	deliver(t, p, failedEntry("failed: lint"))
+	if n := len(f.madeComments()); n != 1 {
+		t.Errorf("%d comments", n)
 	}
 }
 
@@ -295,9 +396,13 @@ func TestACommentErrorNeverCarriesTheToken(t *testing.T) {
 	f := newGitHub(t)
 	f.pulls = []map[string]any{openPull(7, sha)}
 	f.commentStatus = 500
-	p, _ := newPoster(t, f, withComments)
-	_, err := p.Post(context.Background(), failedEntry("failed: lint"))
-	if err == nil || strings.Contains(err.Error(), "token-") {
-		t.Errorf("err %v", err)
+	logged, withTheLog := withLog()
+	p, _ := newPoster(t, f, withComments, withTheLog)
+	code, err := p.Post(context.Background(), failedEntry("failed: lint"))
+	if err != nil || code/100 != 2 {
+		t.Errorf("the post gave %d, %v", code, err)
+	}
+	if !strings.Contains(logged.String(), "500") || strings.Contains(logged.String(), "token-") {
+		t.Errorf("log %q", logged)
 	}
 }

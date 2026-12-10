@@ -139,7 +139,8 @@ An agent with a tool call capped at 10 minutes pushes, then runs `idem wait --ti
    scheduler, not the hub, is the problem.
 
 `~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `notify: false`,
-`page: true`, `page-port: 7717`, `page-token: false`, `pr-comment: false`. The hub refuses to start on an unknown key. State lives in
+`policy: fair` (or `fifo`), `aging: 30m`, `page: true`, `page-port: 7717`, `page-token: false`, `pr-comment: false`.
+The hub refuses to start on an unknown key. State lives in
 `~/.local/state/idem/hub` (or `$IDEM_STATE_DIR`): plain JSON files you can read. The hub takes commands only on a unix
 socket that only your user can open.
 
@@ -157,16 +158,29 @@ shared machine turn it off with `page: false`, or set `page-token: true`: the hu
 `<state>/page-token` (mode 0600), and the page asks for it once (`?t=...`). The page then makes a session of its own
 (32 random bytes, kept in memory, good for 8 hours, gone when the hub restarts), sets it as an HttpOnly, SameSite=Strict
 cookie named `idem-hub-<port>`, and sends the browser on to the same address without the token, so the token is not
-left in the address bar or in a Referer. The cookie never holds the token, because browsers send the cookies of
-127.0.0.1 to every port on the machine, not just this one: another local web service would see the cookie, and a cookie
-that held the token would give it the page for good, while a session value ends in at most 8 hours and with the hub.
-`idem queue --url` and `idem watch` print the link that has the token. The link on the commit status never has it.
+left in the address bar or in a Referer. The cookie never holds the token, but the session value is a bearer credential
+for those 8 hours: nothing scopes a cookie by port over http, so a browser sends the cookies of 127.0.0.1 to every port
+on the machine, and a server that another local user runs on any port can receive the cookie and replay it. The token
+keeps out casual local access only; against a local user who can run a server, turn the page off.
+`idem queue --url` and `idem watch` print the link that has the token (they ask the running hub where its page is, so
+they print nothing when the hub has no page). A click on the commit status in GitHub also works: the page bounces it once
+through a reload so that the Strict cookie is sent. The link on the commit status never has the token.
 
 **A comment on the pull request.** With `pr-comment: true`, a run that ends in `failure` makes one comment on each open pull
-request of the commit, naming only the failed jobs and the run link, and the next failure of that pull request changes the
-same comment. It never comments on a pass and never copies a log. Off by default.
+request into this repository of the commit, naming only the failed jobs and the run link, and the next failure of that pull
+request changes the same comment. It never comments on a pass and never copies a log. It is best effort: if GitHub does
+not take it after 3 tries, the hub logs why and the status counts as delivered. Off by default.
 
-Not built yet: wait estimates, lane text in `idem queue`, and a hub-owned order for the heavy lane. Design §4.10.
+**The order of the queue.** With `policy: fair` (the default) the hub gives out the heavy lane: a push that someone waits
+on goes first, then a rerun that only needs its live jobs, then runs that have waited `aging` (30 minutes), then the
+other runs by fair share, the repo that had its turn longest ago first. `policy: fifo` is first come, first served. A
+queued status shows its place (`queued #2`) and, once every job of the repo has 5 passed runs in the metrics log, the
+expected wait (`~4m`); until then it shows no wait, not a guess. The status changes only when the place, the wait or the
+running job changes, a few times at most. `idem queue` shows the same, and `idem report` has a hub section with the time
+from accepting a run to its verdict and how close the waits were. Design §4.10.
+
+Not built yet: native runs and `idem lock` as hub clients, remote workers, and reaching the page from another device.
+Design §4.10.
 
 ### The machine scheduler
 

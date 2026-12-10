@@ -1153,7 +1153,8 @@ hub refuses to start on an unknown key and names it.
 | `keep-running` | false | a newer push does not interrupt a run that already started |
 | `keep-days` | 14 | finished runs older than this are forgotten (1 to 3650) |
 | `notify` | false | a macOS notification at the end of a run |
-| `policy` | `fifo` | the only value; held runs go first, then oldest first |
+| `policy` | `fair` | the order of the heavy lane: `fair` (held runs, then reuse runs, then normal runs by fair share across repos, with aging; below) or `fifo` (held runs first, then oldest first: the order of slice 1) |
+| `aging` | `30m` | how long a normal run waits before it goes ahead of fair share (a duration, 1 minute to 72 hours). Only `policy: fair` reads it |
 | `page` | true | the read-only run page on 127.0.0.1 (below). `false` turns it off, and then no status links to it |
 | `page-port` | 7717 | the page's port (1024 to 65535). A port that is taken turns the page off for that run of the hub, with one line in the log |
 | `page-token` | false | the page asks for a random token (below). Use it, or `page: false`, on a machine with other users |
@@ -1182,13 +1183,25 @@ writes a new random 32-byte token (64 hex characters) to `<state>/page-token`, m
 page answers 401 to anything that lacks it. The first load carries it as `?t=<token>`; the page then makes a session
 (32 random bytes, in memory, 8 hours, at most 64 at once, none after a restart), sets it in an `HttpOnly`,
 `SameSite=Strict` cookie named `idem-hub-<port>` (`Max-Age` 8 h), and sends the browser on to the same address without
-the token (every answer has `Referrer-Policy: no-referrer`). The cookie holds the session value and never the token:
-browsers send cookies for 127.0.0.1 to every local port, so any other local web service can read it, and it must be
-worth little. The `target_url` on a status
-never carries the token (it would be public on GitHub); `idem queue --url` and the first lines of `idem watch` print a
-link that does, and anyone who can read the state directory can read the file anyway. A token that cannot be written
-leaves the hub running without the page. The hub logs one line at start naming the page's address, and nothing when the
-page is off.
+the token, only ever to `/` or to one run's page (every answer has `Referrer-Policy: no-referrer`). The cookie holds the
+session value and never the token, but the session value is still a **bearer credential for 8 hours**: nothing scopes a
+cookie by port over http, so a browser sends the cookies of 127.0.0.1 to every local port, and a server that another
+local user runs on any port can receive the cookie and replay it against the page. The token raises the bar for casual
+local access (a user who only opens `http://127.0.0.1:7717/` gets 401); it does not stop a local user who can run a
+server and gets the owner's browser to visit it. For that, turn the page off.
+
+`SameSite=Strict` keeps the browser from sending the cookie on a navigation that starts on another site, so a click on
+the `target_url` in GitHub's page arrives with no cookie (and a Strict cookie that a cross-site response sets is dropped).
+The page therefore answers a load that has no session and no `idem_r` parameter with a one-time meta refresh to the same
+address plus `idem_r=1` (and the token, when the request had a right one). The reload starts on 127.0.0.1, so it is
+same-site: it carries the cookie, or it is where the login happens. A load that has `idem_r` and still no session is
+refused, so nothing loops. A wrong token is refused at once. The `target_url` on a status never carries the token (it
+would be public on GitHub); `idem queue --url` and the first lines of `idem watch` print a link that does, and anyone who
+can read the state directory can read the file anyway. The commands learn the page's address, and whether it asks for a
+token, from the running hub (`page_url` and `page_token` in its hello), not from hub.yml. A hub writes the token file
+only after it holds the port, and a token that cannot be written leaves the hub running without the page. The hub logs
+one line at start naming the page's address, and nothing when the page is off. A status that waits in the outbox across a
+restart keeps the address it was made with.
 
 The page reads only `<job>.log` files in a run's log directory. It never opens anything else there (artifacts, anything
 under a `secrets` directory) and never reads the files the job's container saw at `idem/secrets`.
@@ -1199,12 +1212,14 @@ job printed. Reaching the page from a phone (a tunnel, Tailscale) would add a pa
 is the owner's decision.
 
 **The pull request comment.** With `pr-comment: true`, when a run's final status is `failure` the hub finds the open pull
-requests whose head is that commit and posts, on each, one comment that names only the failed jobs, the commit and the
-run link. The comment starts with a marker line, so the next failure of the same pull request changes that comment instead
+requests whose head is that commit and whose base is this repository (a fork's pull request, which the commit lookup can
+list, is skipped) and posts, on each, one comment that names only the failed jobs, the commit and the run link. The comment starts with a marker line, so the next failure of the same pull request changes that comment instead
 of adding another, and an unchanged one is not written again. It never comments on a pass, a not-tested result or an
-error, and it never copies a log. It uses the token of the status post, read for that delivery only. If GitHub or the
-network fails, the delivery is tried again with the status; if GitHub refuses it for good (no permission), the hub writes a
-line to its log and goes on. The run link points at the page above, so it opens only on the hub's machine.
+error, and it never copies a log. It uses the token of the status post, read for that delivery only. It is best effort and
+never keeps the final status from being delivered: a failure that may pass (the network, a 5xx, 429 or 408) is tried 3
+times in all, after 1 s and then 2 s, inside the post; any other (no permission, the pull request is gone, an answer that
+does not decode) is tried once. Then the hub writes the reason to its log, leaves the comment out and counts the status as
+delivered. The run link points at the page above, so it opens only on the hub's machine.
 
 **The push, in hub mode.** A repo opts in with `idem hub add`, which sets the local git config `idem.hub=true` (not
 committed, so nothing changes for older idem, and `.idem.yml` needs no new key). The pre-push hook then:
@@ -1247,9 +1262,24 @@ each one names the tree (`internal/status/notice.go`). Readers look only at that
 
 The text is cut to GitHub's 140 characters. The hub posts `pending` only after GitHub has the commit and at most one
 per state change. A run whose tree already has a pass record posts no `pending`: its standing `success` stays until
-the live jobs end, and a failing live job then posts `failure`. Not built yet: the hub posts `queued`, `queued #<place>`
-and `running` only; it posts no job counts, job names or wait estimates, though the format allows them. `target_url`
-is not set.
+the live jobs end, and a failing live job then posts `failure`.
+
+With `policy: fair` the hub posts a new `pending` text when something about the run changed (its place in line, its
+expected wait, that it started, that a job began) and never on a timer. Each post of a kind replaces an older one the
+outbox has not delivered, so a busy moment sends only the latest. The limits: a run makes at most 20 `queued` posts, at
+most one in 2 minutes; at most 10 `running` posts (started, a new job); the first post of each kind always goes; the
+final status always has room. `~<wait>` and `~<left>` are the expected wait of the next paragraph, and they appear only
+when it is known. `target_url` is set on every post when the run page is on, and absent when it is off.
+
+**Expected wait, report and replay.** The expected wait comes from the metrics log alone: the median duration of each
+job of the repo, in its lane, over its passed runs, and it is shown only when every job it counts has at least 5 passed
+runs. Otherwise there is no wait in the text and none in `idem queue`: no guess is shown. It plays the next hours forward
+with the runs that work, the slots and the heavy lane's width, and is recorded on the run. `idem report` has a hub
+section per repo (runs, superseded, cancelled, not tested, the share requeued, the median and p90 time from accepting a
+run to its verdict) and how far the waits shown were from what happened (1 is right, 2 is twice as long). A replay
+(`internal/hub/policy`, run on a real log with `IDEM_REPLAY_LOG=<metrics file> go test ./internal/hub/policy -run TestReplayRealLog -v`) feeds the
+runs of a metrics log through the policy with a simulated clock and a number of heavy slots, once in FIFO and once in the
+fair order, and prints each repo's time to verdict under both, so the order can be judged before it is changed.
 
 The status is posted through the outbox, because the pre-push hook runs before git sends the commit and GitHub
 does not have it yet. Each post is a file, retried with a growing wait (5 s, 15 s, 1 minute, then every 5 minutes)
@@ -1260,9 +1290,15 @@ knows to call idem. A result never lands over a newer run's `pending` for the sa
 `GH_TOKEN`, else `gh auth token`, read for each post and never passed to a container. If the push never lands, the
 run still finishes and writes its records, and nothing is posted.
 
-**Order and supersede.** Held runs go first, then oldest submitted first. The hub works on up to `concurrency` runs at
-once, and the scheduler (§4.8) orders their heavy jobs across the machine as before; the hub adds no ordering of its own
-to the heavy lane yet. A newer push to a branch supersedes the older runs of that branch that have a different tree:
+**Order and supersede.** The hub works on up to `concurrency` runs at once, and the scheduler (§4.8) admits their jobs by
+memory as before. With `policy: fair` (the default) the hub gives out the heavy lane itself: it holds at most one heavy
+ticket in the scheduler's store, a worker asks for a turn, and the engine grants turns in this order: held runs (someone
+waits on the push), then reuse runs (live jobs only, seconds long), then normal runs that have waited `aging` or more,
+oldest first, then the other normal runs by fair share: the repo whose last heavy turn is oldest goes next, one run per
+repo in each round, first come first served inside a repo. A repo that never had a turn goes before one that did.
+`idem queue` and the status show the place in this order. Sync runs and `idem lock` keep their own first-come tickets.
+With `policy: fifo`, held runs go first and then the oldest submitted first, as in slice 1. A newer push to a branch
+supersedes the older runs of that branch that have a different tree:
 
 - a waiting run is dropped and gets `error` `cancelled: superseded by <7 hex>`;
 - a running run is interrupted with the same status, unless `keep-running: true`;
@@ -1333,10 +1369,9 @@ cancelled or superseded, and 124 when its own `--timeout` ended first (the run g
 finished run returns at once. With no `--timeout` it waits as long as it takes; an agent whose tool call is capped at
 10 minutes passes `--timeout 9m`. A held push exits 0, 1 or 3 by the same rules.
 
-**Not built yet.** The pieces below are planned and do not exist: wait estimates (ETA); lane and "waiting for" text in
-`idem queue` or in the status; a hub-owned order for the heavy lane (priority and fair share; the scheduler's lease
-store still decides that); native runs and `idem lock` as hub clients (they still use the lease store, and the hub is
-one more participant in it); remote workers; reaching the run page from another device.
+**Not built yet.** The pieces below are planned and do not exist: native runs and `idem lock` as hub clients (they still
+use the lease store, and the hub is one more participant in it); remote workers; reaching the run page from another
+device.
 
 See §2 for the push flow, §4.8 for admission, §7.3 for how verify reads `pending` and `error`.
 

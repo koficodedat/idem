@@ -2,10 +2,12 @@ package gh
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/hub/api"
@@ -26,21 +28,48 @@ func (p *Poster) wantsComment(e api.OutboxEntry) bool {
 // failed jobs, the commit and, when the run page is on, the run's link: no log, no tree, no passing job. It uses the
 // client of the post (its token and login), which was read for this delivery only.
 //
-// An error is returned only when trying again may help (GitHub or the network failed). A refusal that will not change
-// (no permission, the pull request is gone) is written to the log and dropped: it must not keep a run from being done.
-func (p *Poster) comment(ctx context.Context, gh *github.Client, login string, e api.OutboxEntry) error {
+// The comment is best effort. It runs after the status is posted and never makes the entry undelivered: the outbox
+// would retry the whole entry, and a comment that keeps failing would keep the run's final status in the outbox for
+// good. A failure that may pass (the network, a 5xx, a rate limit) is tried commentAttempts times in all, waiting
+// CommentBackoff and then twice that between tries; anything else (no permission, the pull request is gone, an answer
+// that does not decode) is tried once. Then the reason goes to the log and the comment is left out. A comment that was
+// made before a later pull request failed is found again by its marker, so a retry does not repeat it.
+func (p *Poster) comment(ctx context.Context, gh *github.Client, login string, e api.OutboxEntry) {
 	a, ok := status.Parse(status.Describe(e.Tree, e.Text))
 	if !ok || a.OK || len(a.Failed) == 0 {
-		return nil // nothing to name
+		return // nothing to name
 	}
 	body := commentBody(e, a)
-	err := p.commentOn(ctx, gh, login, e, body)
-	if err == nil || retryable(err) {
-		return err
+	wait := p.o.CommentBackoff
+	if wait <= 0 {
+		wait = time.Second
+	}
+	var err error
+	for attempt := 1; attempt <= commentAttempts; attempt++ {
+		if err = p.commentOn(ctx, gh, login, e, body); err == nil {
+			return
+		}
+		if !retryable(err) || attempt == commentAttempts {
+			break
+		}
+		stopped := false
+		select {
+		case <-ctx.Done():
+			stopped = true // the caller is going away
+		case <-p.ctx.Done():
+			stopped = true
+		case <-time.After(wait):
+			wait *= 2
+		}
+		if stopped {
+			break
+		}
 	}
 	fmt.Fprintf(p.log, "idem hub: no pull request comment for %s (%v)\n", e.Sha, err)
-	return nil
 }
+
+// commentAttempts is how many times one comment is tried when the failure may pass.
+const commentAttempts = 3
 
 func (p *Poster) commentOn(ctx context.Context, gh *github.Client, login string, e api.OutboxEntry, body string) error {
 	pulls, err := gh.PullsForCommit(ctx, e.Owner, e.Repo, e.Sha)
@@ -50,6 +79,11 @@ func (p *Poster) commentOn(ctx context.Context, gh *github.Client, login string,
 	for _, pr := range pulls {
 		if pr.State != "open" || pr.Head.Sha != e.Sha {
 			continue // a closed pull request, or one whose head moved on: this failure is not about it
+		}
+		// commits/<sha>/pulls can list a pull request of another repository (a fork's, into upstream). Its number is
+		// that repository's, and a comment made under it here would land on an unrelated pull request.
+		if !strings.EqualFold(pr.Base.Repo.FullName, e.Owner+"/"+e.Repo) {
+			continue
 		}
 		if err := upsert(ctx, gh, login, e, pr.Number, body); err != nil {
 			return err
@@ -98,11 +132,16 @@ func commentBody(e api.OutboxEntry, a status.Attestation) string {
 }
 
 // retryable says whether a failed call may work later: no answer came, GitHub failed, or it asked to slow down. Anything
-// else is an answer that will not change.
+// else is an answer that will not change, an answer that does not decode included.
 func retryable(err error) bool {
 	var se *github.StatusError
-	if !errors.As(err, &se) {
-		return true
+	if errors.As(err, &se) {
+		return se.Code >= 500 || se.Code == http.StatusTooManyRequests || se.Code == http.StatusRequestTimeout
 	}
-	return se.Code >= 500 || se.Code == http.StatusTooManyRequests || se.Code == http.StatusRequestTimeout
+	var syntax *json.SyntaxError
+	var kind *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &kind) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	return true
 }

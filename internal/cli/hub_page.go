@@ -6,25 +6,23 @@ import (
 	"os"
 	"strings"
 
-	"github.com/koficodedat/idem/internal/hub/config"
+	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/paths"
 )
 
-var errPageOff = errors.New("the run page is off (hub.yml: page: false)")
+var errPageOff = errors.New("the run page is not running (hub.yml: page: false, or its port was taken: see the hub's log)")
 
-// pageLink is the address of a page of the run page, for a person to open: path is "/" or "/r/<run-id>". With
-// hub.yml's page-token it carries the token from the state directory (?t=...), which only the owner can read. It
-// reads hub.yml and the token file, not the hub, so it answers when the hub is down.
-func pageLink(path string) (string, error) {
-	cfg, err := config.LoadDefault()
-	if err != nil {
-		return "", err
-	}
-	if !cfg.Page {
+// pageLink is the address of a page of the run page, for a person to open: path is "/" or "/r/<run-id>". The hub says
+// where its page is in hello (empty when it did not bind one), so this never reads hub.yml, which the running hub may
+// have read differently. When the hub says the page asks for a token the link carries it (?t=...), read from the state
+// directory, where only the owner can read it. A status posted before the hub last started keeps the address it was
+// posted with (the outbox stores it), so an old status can point at a port this hub no longer holds.
+func pageLink(h api.Hello, path string) (string, error) {
+	if h.PageURL == "" {
 		return "", errPageOff
 	}
-	link := fmt.Sprintf("http://127.0.0.1:%d%s", cfg.PagePort, path)
-	if !cfg.PageToken {
+	link := h.PageURL + path
+	if !h.PageToken {
 		return link, nil
 	}
 	dir, err := paths.StateDir()
@@ -33,7 +31,7 @@ func pageLink(path string) (string, error) {
 	}
 	b, err := os.ReadFile(paths.PageToken(dir))
 	if err != nil {
-		return "", fmt.Errorf("hub.yml asks for a page token, but %s cannot be read (is the hub running with it?): %w", paths.PageToken(dir), err)
+		return "", fmt.Errorf("the page asks for a token, but %s cannot be read: %w", paths.PageToken(dir), err)
 	}
 	return link + "?t=" + strings.TrimSpace(string(b)), nil
 }

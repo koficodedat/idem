@@ -53,6 +53,10 @@ type fakeGitHub struct {
 	pullsStatus   int                      // when not 0, the status of the pulls listing
 	commentStatus int                      // when not 0, the status of a comment create or patch
 	lookups       int                      // calls that looked for pull requests or comments
+	pullTries     int                      // listings of a commit's pull requests, failed ones included
+	commentTries  int                      // attempts to create a comment, failed ones included
+	onCommentTry  func(n int)              // called with the attempt's number before a comment create is answered (the lock is held)
+	pullsBody     string                   // when set, what the pulls listing answers instead of JSON of pulls
 }
 
 func newGitHub(t *testing.T) *fakeGitHub {

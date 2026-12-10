@@ -32,23 +32,37 @@ func (h *proc) listenPage() *runPage {
 	if !c.Page {
 		return nil
 	}
-	token := ""
-	if c.PageToken {
-		var err error
-		if token, err = writePageToken(h.o.StateDir); err != nil {
-			// Never fall back to a page that asks for no token: the owner asked for one.
-			h.logf("run page: not started, its token could not be written (%v). The hub runs without it and no status links to it", err)
-			return nil
-		}
-	}
 	ln, err := page.Listen(c.PagePort)
 	if err != nil {
 		h.logf("run page: not started, port %d is not available (%v). The hub runs without it and no status links to it. "+
 			"Free the port, set page-port in hub.yml, or set page: false", c.PagePort, err)
 		return nil
 	}
+	// The token is written only once the port is held: a hub that could not bind leaves no token behind, and does not
+	// replace the one a running hub's owner still holds.
+	token := ""
+	if c.PageToken {
+		var err error
+		if token, err = writePageToken(h.o.StateDir); err != nil {
+			// Never fall back to a page that asks for no token: the owner asked for one.
+			_ = ln.Close()
+			h.logf("run page: not started, its token could not be written (%v). The hub runs without it and no status links to it", err)
+			return nil
+		}
+	}
 	return &runPage{ln: ln, port: ln.Addr().(*net.TCPAddr).Port, token: token}
 }
+
+// origin is the page's address without a path, what hello says. A nil page has none.
+func (p *runPage) origin() string {
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", p.port)
+}
+
+// hasToken says whether the page asks for a token.
+func (p *runPage) hasToken() bool { return p != nil && p.token != "" }
 
 // writePageToken makes a new random token (32 bytes, hex) and writes it to <state>/page-token, readable by the owner
 // only. It is written to a temporary file and renamed, so a reader sees the old token or the new one. A new hub makes a

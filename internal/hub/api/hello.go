@@ -14,6 +14,11 @@ type Hello struct {
 	Binary  string  `json:"binary,omitempty"` // the hub's executable path
 	PID     int     `json:"pid"`
 	Checks  []Check `json:"checks,omitempty"`
+	// PageURL is the origin of the run page ("http://127.0.0.1:7717"), empty when the page is not bound: off in
+	// hub.yml, its port taken, or its token not written. PageToken says the page asks for a token, which is in the
+	// state directory's page-token file, never here.
+	PageURL   string `json:"page_url,omitempty"`
+	PageToken bool   `json:"page_token,omitempty"`
 }
 
 // Health answers GET /v1/health: counts an operator reads to see whether the hub is stuck.

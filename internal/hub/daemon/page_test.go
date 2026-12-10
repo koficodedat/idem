@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/client"
 	"github.com/koficodedat/idem/internal/hub/paths"
 )
 
@@ -93,6 +95,68 @@ func TestThePageIsOffWhenTheConfigSaysSo(t *testing.T) {
 	}
 }
 
+func (h *hub) hello() api.Hello {
+	h.t.Helper()
+	_, res, err := client.Connect(context.Background(), h.opts())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return res.Hello
+}
+
+// Hello is how a command learns where the page is: from the hub that runs, which knows if it bound.
+func TestHelloSaysWhereThePageIsAndOnlyWhenItIsBound(t *testing.T) {
+	port := freePort(t)
+	h := newHub(t)
+	h.o.Config.Page, h.o.Config.PagePort = true, port
+	h.start()
+	if got := h.hello(); got.PageURL != fmt.Sprintf("http://127.0.0.1:%d", port) || got.PageToken {
+		t.Errorf("a page without a token: %+v", got)
+	}
+
+	tok := newHub(t)
+	tok.o.Config.Page, tok.o.Config.PagePort, tok.o.Config.PageToken = true, freePort(t), true
+	tok.start()
+	if got := tok.hello(); got.PageURL == "" || !got.PageToken {
+		t.Errorf("a page with a token: %+v", got)
+	}
+
+	off := newHub(t)
+	off.o.Config.Page, off.o.Config.PagePort, off.o.Config.PageToken = false, freePort(t), true
+	off.start()
+	if got := off.hello(); got.PageURL != "" || got.PageToken {
+		t.Errorf("a page that is off: %+v", got)
+	}
+
+	other, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	taken := newHub(t)
+	taken.o.Config.Page, taken.o.Config.PagePort = true, other.Addr().(*net.TCPAddr).Port
+	taken.start()
+	if got := taken.hello(); got.PageURL != "" {
+		t.Errorf("a page whose port is taken: %+v", got)
+	}
+}
+
+// A page that did not bind has no use for a token: the file is written only after the port is held, so a hub that
+// could not bind leaves no token on disk (and does not replace one that a running hub's owner still uses).
+func TestNoTokenIsWrittenWhenThePortIsTaken(t *testing.T) {
+	other, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	h := newHub(t)
+	h.o.Config.Page, h.o.Config.PagePort, h.o.Config.PageToken = true, other.Addr().(*net.TCPAddr).Port, true
+	h.start()
+	if _, err := os.Stat(paths.PageToken(h.dir)); !os.IsNotExist(err) {
+		t.Errorf("a token file exists although the page did not start: %v", err)
+	}
+}
+
 // A port that is taken must not stop the hub: it runs, warns once, and posts no link to a page it does not have.
 func TestAPortInUseLeavesTheHubRunningWithoutALink(t *testing.T) {
 	other, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -138,9 +202,13 @@ func TestAPageTokenIsWrittenAndRequired(t *testing.T) {
 	if fi, _ := os.Stat(paths.PageToken(h.dir)); fi.Mode().Perm() != 0o600 {
 		t.Errorf("token file mode %v, want 0600", fi.Mode().Perm())
 	}
-	if code, _ := fetch(t, port, "/"); code != http.StatusUnauthorized {
-		t.Errorf("without the token: %d, want 401", code)
+	if code, body := fetch(t, port, "/"); code != 200 || !strings.Contains(body, `http-equiv="refresh"`) || strings.Contains(body, "Recently finished") {
+		t.Errorf("a load without the token: %d, want the bounce and no page:\n%s", code, body)
 	}
+	if code, _ := fetch(t, port, "/?idem_r=1"); code != http.StatusUnauthorized {
+		t.Errorf("the reload without the token: %d, want 401", code)
+	}
+	// What a browser does with the link that has the token: the bounce, then the reload that logs in and the redirect.
 	jar, _ := cookiejar.New(nil)
 	hc := &http.Client{Jar: jar}
 	resp, err := hc.Get(fmt.Sprintf("http://127.0.0.1:%d/?t=%s", port, token))
@@ -148,8 +216,14 @@ func TestAPageTokenIsWrittenAndRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Errorf("with the token: %d (the redirect and the cookie should lead to the page)", resp.StatusCode)
+	resp, err = hc.Get(fmt.Sprintf("http://127.0.0.1:%d/?idem_r=1&t=%s", port, token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "<h1>Queue</h1>") {
+		t.Errorf("with the token: %d (the cookie and the redirect should lead to the page)\n%s", resp.StatusCode, body)
 	}
 	run := h.submit(shaA, "feature-x")
 	eventually(t, "the run to end", func() bool { return h.runState(run.ID).State == api.StateDone })

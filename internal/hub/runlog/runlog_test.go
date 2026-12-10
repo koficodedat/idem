@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -282,4 +283,51 @@ func TestCleanStripsTerminalCodesAndCapsLines(t *testing.T) {
 	if !strings.Contains(out, "…") {
 		t.Error("a cut line is not marked")
 	}
+}
+
+// The checks before the open (Lstat) leave a gap: the file can be swapped for a link or a pipe after them. The open
+// itself must refuse a link and must not wait for a writer on a pipe.
+func TestOpenFileRefusesALinkAndDoesNotBlockOnAPipe(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret")
+	if err := os.WriteFile(secret, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.log")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := openFile(link); err == nil {
+		f.Close()
+		t.Error("a link was opened")
+	}
+	pipe := filepath.Join(dir, "pipe.log")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		f, _, err := openFile(pipe)
+		if err == nil {
+			f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a pipe was opened as a log")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("opening a pipe blocks until a writer comes")
+	}
+	plain := filepath.Join(dir, "plain.log")
+	if err := os.WriteFile(plain, []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, size, err := openFile(plain)
+	if err != nil || size != 6 {
+		t.Fatalf("a plain log: size %d, %v", size, err)
+	}
+	f.Close()
 }

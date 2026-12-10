@@ -15,6 +15,9 @@ const tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 const cookie = "idem-hub-7717" // the cookie's name carries the port
 
+// mark is the query parameter of the second load: the bounce adds it so that a load without the cookie cannot loop.
+const mark = "idem_r=1"
+
 func (w *world) tokenHandler() http.Handler {
 	return New(Options{Engine: w.eng, Port: 7717, Zone: time.UTC, Token: tok})
 }
@@ -27,7 +30,7 @@ func (w *world) tokenHandlerAt(now *time.Time) http.Handler {
 // login does the first load with the token and returns the session value the page put in the cookie.
 func login(t *testing.T, h http.Handler) string {
 	t.Helper()
-	rec := getWith(h, "/?t="+tok, "")
+	rec := getWith(h, "/?t="+tok+"&"+mark, "")
 	c := rec.Result().Cookies()
 	if rec.Code != http.StatusSeeOther || len(c) != 1 {
 		t.Fatalf("login: %d, cookies %+v", rec.Code, c)
@@ -50,16 +53,17 @@ func getWith(h http.Handler, path, cookie string) *httptest.ResponseRecorder {
 func TestWithATokenNothingIsServedWithoutIt(t *testing.T) {
 	w := newWorld(t)
 	for name, c := range map[string]struct{ path, cookie string }{
-		"no token":                       {"/", ""},
-		"run, no token":                  {"/r/" + id1, ""},
+		"no token":                       {"/?" + mark, ""},
+		"run, no token":                  {"/r/" + id1 + "?" + mark, ""},
 		"wrong query":                    {"/?t=nope", ""},
-		"empty query":                    {"/?t=", ""},
-		"token as another key":           {"/?token=" + tok, ""},
-		"wrong cookie":                   {"/", cookie + "=nope"},
-		"cookie of a prefix":             {"/", cookie + "=" + tok[:10]},
-		"cookie of another name":         {"/", "other=" + tok},
-		"the master token as the cookie": {"/", cookie + "=" + tok},
-		"a session that was never made":  {"/", cookie + "=" + strings.Repeat("ab", 32)},
+		"wrong query, marked":            {"/?t=nope&" + mark, ""},
+		"empty query":                    {"/?t=&" + mark, ""},
+		"token as another key":           {"/?token=" + tok + "&" + mark, ""},
+		"wrong cookie":                   {"/?" + mark, cookie + "=nope"},
+		"cookie of a prefix":             {"/?" + mark, cookie + "=" + tok[:10]},
+		"cookie of another name":         {"/?" + mark, "other=" + tok},
+		"the master token as the cookie": {"/?" + mark, cookie + "=" + tok},
+		"a session that was never made":  {"/?" + mark, cookie + "=" + strings.Repeat("ab", 32)},
 	} {
 		rec := getWith(w.tokenHandler(), c.path, c.cookie)
 		if rec.Code != http.StatusUnauthorized {
@@ -82,7 +86,7 @@ func TestWithATokenNothingIsServedWithoutIt(t *testing.T) {
 func TestTheRightTokenMakesASessionCookieThatIsNotTheToken(t *testing.T) {
 	w := newWorld(t)
 	h := w.tokenHandler()
-	rec := getWith(h, "/r/"+id1+"?t="+tok, "")
+	rec := getWith(h, "/r/"+id1+"?t="+tok+"&"+mark, "")
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/r/"+id1 {
 		t.Fatalf("first load: %d, Location %q", rec.Code, rec.Header().Get("Location"))
 	}
@@ -143,7 +147,7 @@ func TestASessionEndsAfterEightHours(t *testing.T) {
 		t.Errorf("just before the end: %d", rec.Code)
 	}
 	now = t0.Add(8*time.Hour + time.Second)
-	if rec := getWith(h, "/", cookie+"="+v); rec.Code != http.StatusUnauthorized {
+	if rec := getWith(h, "/?"+mark, cookie+"="+v); rec.Code != http.StatusUnauthorized {
 		t.Errorf("after the end: %d, want 401", rec.Code)
 	}
 }
@@ -152,7 +156,7 @@ func TestASessionEndsAfterEightHours(t *testing.T) {
 func TestASessionOfAnotherHubIsRefused(t *testing.T) {
 	w := newWorld(t)
 	v := login(t, w.tokenHandler())
-	if rec := getWith(w.tokenHandler(), "/", cookie+"="+v); rec.Code != http.StatusUnauthorized {
+	if rec := getWith(w.tokenHandler(), "/?"+mark, cookie+"="+v); rec.Code != http.StatusUnauthorized {
 		t.Errorf("a session the page did not make: %d, want 401", rec.Code)
 	}
 }
@@ -160,7 +164,7 @@ func TestASessionOfAnotherHubIsRefused(t *testing.T) {
 func TestThePortIsInTheCookieName(t *testing.T) {
 	w := newWorld(t)
 	h := New(Options{Engine: w.eng, Port: 7800, Zone: time.UTC, Token: tok})
-	req := httptest.NewRequest("GET", "/?t="+tok, nil)
+	req := httptest.NewRequest("GET", "/?t="+tok+"&"+mark, nil)
 	req.Host = "127.0.0.1:7800"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -177,7 +181,7 @@ func TestSessionsAreBounded(t *testing.T) {
 	for i := 0; i < maxSessions+10; i++ {
 		login(t, h)
 	}
-	if rec := getWith(h, "/", cookie+"="+first); rec.Code != http.StatusUnauthorized {
+	if rec := getWith(h, "/?"+mark, cookie+"="+first); rec.Code != http.StatusUnauthorized {
 		t.Errorf("the oldest session outlived %d newer ones: %d", maxSessions, rec.Code)
 	}
 }
@@ -191,6 +195,73 @@ func TestTheHostIsStillCheckedFirstWithAToken(t *testing.T) {
 	w.tokenHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || rec.Header().Get("Set-Cookie") != "" {
 		t.Errorf("status %d, cookie %q", rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+}
+
+// SameSite=Strict keeps the cookie off a navigation that starts on another site (a click on a link in a GitHub status),
+// so that first load has no cookie. The page answers it with a one-time meta refresh to the same address plus a marker:
+// the reload is started by this page, so it is same-site and carries the cookie. The marker keeps it from looping.
+func TestALoadWithoutTheCookieIsBouncedOnceToTheSameAddress(t *testing.T) {
+	w := newWorld(t)
+	h := w.tokenHandler()
+	for name, c := range map[string]struct{ path, want string }{
+		"the queue":                        {"/", "/?idem_r=1"},
+		"a run":                            {"/r/" + id1, "/r/" + id1 + "?idem_r=1"},
+		"with the token":                   {"/r/" + id1 + "?t=" + tok, "/r/" + id1 + "?idem_r=1&t=" + tok},
+		"a path that is not a route":       {"//evil.example/x", "/?idem_r=1"},
+		"extra parameters are not carried": {"/?a=b&next=//evil.example", "/?idem_r=1"},
+	} {
+		rec := getWith(h, c.path, "")
+		body := rec.Body.String()
+		// The address sits in an attribute, so its & is written &amp; (the browser reads it back as &).
+		if rec.Code != 200 || !strings.Contains(body, `<meta http-equiv="refresh" content="0;url=`+strings.ReplaceAll(c.want, "&", "&amp;")+`">`) {
+			t.Errorf("%s: %d\n%s", name, rec.Code, body)
+		}
+		if strings.Contains(body, "alpha") || rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: the bounce has page content, a cookie or is cacheable: %v\n%s", name, rec.Header(), body)
+		}
+		if c.want != "/?idem_r=1" && !strings.Contains(c.path, tok) && strings.Contains(body, tok) {
+			t.Errorf("%s: the token is in the bounce though the request had none", name)
+		}
+	}
+	// A wrong token is refused at once, with no bounce that would carry it on.
+	if rec := getWith(h, "/?t=nope", ""); rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "refresh") {
+		t.Errorf("a wrong token: %d %s", rec.Code, rec.Body)
+	}
+	// The reload still has no cookie and no token (a link without it): refused, not bounced again.
+	if rec := getWith(h, "/?"+mark, ""); rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "refresh") {
+		t.Errorf("a marked load without cookie or token: %d %s", rec.Code, rec.Body)
+	}
+	// The reload of a link that has the token logs in.
+	rec := getWith(h, "/r/"+id1+"?idem_r=1&t="+tok, "")
+	if rec.Code != http.StatusSeeOther || len(rec.Result().Cookies()) != 1 || rec.Header().Get("Location") != "/r/"+id1 {
+		t.Errorf("the reload: %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// With a session, a load that still carries the token or the marker is sent to the clean address, and only to one of
+// the page's own routes: never to the path the request named.
+func TestTheRedirectIsACleanRouteOfThePage(t *testing.T) {
+	w := newWorld(t)
+	h := w.tokenHandler()
+	v := login(t, h)
+	for name, c := range map[string]struct{ path, cookie, want string }{
+		"token with a cookie":            {"/?t=" + tok, cookie + "=" + v, "/"},
+		"token on a run with a cookie":   {"/r/" + id1 + "?t=" + tok, cookie + "=" + v, "/r/" + id1},
+		"marker with a cookie":           {"/r/" + id1 + "?" + mark, cookie + "=" + v, "/r/" + id1},
+		"a host as the path":             {"//evil.example/x?t=" + tok + "&" + mark, "", "/"},
+		"a host as the path with cookie": {"//evil.example/x?t=" + tok, cookie + "=" + v, "/"},
+		"a route that does not exist":    {"/nope?t=" + tok + "&" + mark, "", "/"},
+		"a run id that is not one":       {"/r/../../x?t=" + tok + "&" + mark, "", "/"},
+	} {
+		rec := getWith(h, c.path, c.cookie)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != c.want {
+			t.Errorf("%s: %d, Location %q, want %q", name, rec.Code, rec.Header().Get("Location"), c.want)
+		}
+	}
+	// The same load with a cookie sets no second one.
+	if rec := getWith(h, "/?t="+tok, cookie+"="+v); rec.Header().Get("Set-Cookie") != "" {
+		t.Error("a request that had a session got another")
 	}
 }
 

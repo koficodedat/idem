@@ -139,7 +139,9 @@ func (e *Engine) postFinal(run api.Run) error {
 	return e.completeIfDelivered(run.ID)
 }
 
-// linked puts the run page's link on the entries, when the page is on.
+// linked puts the run page's link on the entries, when the page is on. The link is stored with the entry: one that waits
+// in the outbox across a restart of the hub is delivered with the address it was made with, which may be a port this
+// hub no longer holds (page-port changed, or the page is off now). That is accepted: a status is a record of its time.
 func (e *Engine) linked(run api.Run, es []api.OutboxEntry) []api.OutboxEntry {
 	if e.o.PageURL == nil {
 		return es

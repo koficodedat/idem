@@ -21,17 +21,17 @@ func newQueue() *cobra.Command {
 		Short: "Show the hub's running and waiting runs",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, hello, err := connectHubHello(cmd.Context())
+			if err != nil {
+				return err
+			}
 			if asURL {
-				link, err := pageLink("/")
+				link, err := pageLink(hello, "/")
 				if err != nil {
 					return &ExitError{Code: ExitUsage, Err: err}
 				}
 				fmt.Fprintln(cmd.OutOrStdout(), link)
 				return nil
-			}
-			c, err := connectHub(cmd.Context())
-			if err != nil {
-				return err
 			}
 			q, err := c.Queue(cmd.Context())
 			if err != nil {

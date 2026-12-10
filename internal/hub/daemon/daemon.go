@@ -223,6 +223,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	h.srv = server.New(server.Options{
 		Engine: h.eng, Resolver: o.Resolver, Validator: o.Validator, Accepter: o.Pins,
 		Version: o.Version, Binary: o.Binary, PID: os.Getpid(), Checks: h.checks(engCtx),
+		PageURL: pg.origin(), PageToken: pg.hasToken(),
 	})
 	h.logf("idem hub %s started (pid %d, state %s)", o.Version, os.Getpid(), o.StateDir)
 	h.servePage(pg)

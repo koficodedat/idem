@@ -26,6 +26,10 @@ type Options struct {
 	Validator server.Validator   // default none
 	Worker    core.Worker        // default a scripted hubtest.Worker that passes
 	Checks    func() []api.Check // the hello self-checks; default none
+	// PageURL and PageToken are what hello says about the run page (no page is served): the origin, and whether it
+	// asks for a token. Default: no page.
+	PageURL   string
+	PageToken bool
 }
 
 // Hub is a running test hub.
@@ -72,6 +76,7 @@ func Start(t testing.TB, o Options) *Hub {
 	h.srv = server.New(server.Options{
 		Engine: h.Engine, Resolver: o.Resolver, Validator: o.Validator, Accepter: accept.New(), Version: o.Version,
 		Binary: "/opt/homebrew/bin/idem", PID: 77, Checks: o.Checks, Poll: 2 * time.Millisecond,
+		PageURL: o.PageURL, PageToken: o.PageToken,
 	})
 	if h.ln, err = net.Listen("unix", h.Sock); err != nil {
 		t.Fatal(err)

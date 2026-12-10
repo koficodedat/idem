@@ -59,6 +59,9 @@ type Options struct {
 	// PRComment makes the poster comment on the open pull requests of a commit after it posts the commit's final failure
 	// (hub.yml: pr-comment). Default off. See comment.go.
 	PRComment bool
+	// CommentBackoff is the wait before the second try of a comment, doubled before the third; default 1 s. See
+	// comment.go.
+	CommentBackoff time.Duration
 }
 
 // Poster implements core.Poster.
@@ -139,9 +142,7 @@ func (p *Poster) Post(ctx context.Context, e api.OutboxEntry) (int, error) {
 	}
 	p.repairAfter(e, gh)
 	if p.wantsComment(e) {
-		if err := p.comment(ctx, gh, login, e); err != nil {
-			return answer(err) // the status is posted; the retry finds it unchanged and only repeats the comment
-		}
+		p.comment(ctx, gh, login, e) // best effort: it never keeps the status from counting as delivered
 	}
 	if res.Posted {
 		return http.StatusCreated, nil
