@@ -10,6 +10,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/core"
+	"github.com/koficodedat/idem/internal/hub/hubtest"
 )
 
 func TestHello(t *testing.T) {
@@ -67,6 +68,24 @@ func TestSubmitReportsThePlaceInTheQueue(t *testing.T) {
 	second := r.submit(shaB, "two")
 	if first.Position != 1 || second.Position != 2 {
 		t.Errorf("positions %d and %d, want 1 and 2", first.Position, second.Position)
+	}
+}
+
+// A run that is accepted while the hub is paused is told why it waits, so the hook of a held push can say so instead of
+// saying nothing for as long as the outage lasts.
+func TestSubmitSaysWhyAWaitingRunWaits(t *testing.T) {
+	h := hubtest.NewHealth()
+	r := newRigWithHealth(t, h)
+	r.eng.CheckHealth(context.Background()) // the first reading ends the hold
+	if got := r.submit(shaA, "one"); got.Pause != nil {
+		t.Errorf("a hub that is well says it is paused: %+v", got.Pause)
+	}
+	h.DockerDown()
+	r.eng.CheckHealth(context.Background())
+	r.eng.CheckHealth(context.Background())
+	got := r.submit(shaB, "two")
+	if got.Pause == nil || got.Pause.Cause != api.PauseDocker || got.Pause.Text != "Docker is not answering" {
+		t.Errorf("submit while paused: pause %+v", got.Pause)
 	}
 }
 

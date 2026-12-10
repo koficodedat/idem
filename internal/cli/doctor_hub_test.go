@@ -204,12 +204,14 @@ func TestAPausedHubIsAProblemThatResumesByItself(t *testing.T) {
 		return []api.Check{
 			{Name: "dispatch-docker", Detail: "paused since 14:00:00: Docker is not answering. Queued runs wait on disk"},
 			{Name: "dispatch-disk", Detail: "paused since 14:00:00: low disk (1.4 GiB free). Queued runs wait on disk"},
+			{Name: "dispatch-unknown", Detail: "health unknown: a volume does not answer"},
 			{Name: "dispatch", OK: true, Detail: "starting runs"},
 		}
 	}})
 	r := newDoctorRig(t, h.Sock)
 	r.install(r.release())
 	checks := r.checks()
+	mustBeProblem(t, find(t, checks, "hub check dispatch-unknown"), "volume that hangs")
 	dock := find(t, checks, "hub check dispatch-docker")
 	mustBeProblem(t, dock, "Docker Desktop")
 	disk := find(t, checks, "hub check dispatch-disk")

@@ -96,6 +96,30 @@ func TestTheConfiguredLimitIsTheEnginesLimit(t *testing.T) {
 	}
 }
 
+// A volume that does not answer leaves the health unknown: hello says so, under its own name, until it answers again.
+func TestHelloSaysWhenTheHealthIsUnknown(t *testing.T) {
+	h, src := healthyHub(t)
+	h.start()
+	eventually(t, "the dispatch check to be ok", func() bool {
+		ck, ok := helloCheck(t, h, "dispatch")
+		return ok && ck.OK
+	})
+	src.DiskHung(true)
+	eventually(t, "the unknown health", func() bool { _, ok := helloCheck(t, h, "dispatch-unknown"); return ok })
+	ck, _ := helloCheck(t, h, "dispatch-unknown")
+	if ck.OK || !strings.Contains(ck.Detail, "health unknown") {
+		t.Errorf("the check: %+v", ck)
+	}
+	if _, ok := helloCheck(t, h, "dispatch"); ok {
+		t.Error("hello says both that the hub dispatches and that its health is unknown")
+	}
+	src.DiskHung(false)
+	eventually(t, "the health to be known again", func() bool {
+		ck, ok := helloCheck(t, h, "dispatch")
+		return ok && ck.OK
+	})
+}
+
 // A hub without a health source never pauses and says nothing about it.
 func TestAHubWithoutAHealthSourceHasNoDispatchCheck(t *testing.T) {
 	h := newHub(t)

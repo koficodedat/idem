@@ -47,6 +47,9 @@ type Options struct {
 	Health      HealthSource
 	MinFree     uint64
 	HealthEvery time.Duration
+	// HealthTimeout is how long one reading may take before the engine calls the health unknown (default
+	// DefaultHealthTimeout).
+	HealthTimeout time.Duration
 	// OnPause is called when the pause begins, changes its cause or ends (nil then), with the lock held: it must be quick
 	// and must not call the engine. The daemon writes the log line from it.
 	OnPause func(*api.Pause)
@@ -295,6 +298,7 @@ func (e *Engine) Health() api.Health {
 		}
 	}
 	h.Pause = e.pause.info()
+	h.HealthUnknown = e.healthUnknown()
 	e.mu.Unlock()
 	h.Outbox, _ = e.outbox.Backlog()
 	return h

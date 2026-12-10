@@ -80,6 +80,22 @@ func TestBlockForADuplicateAndAWarning(t *testing.T) {
 func TestHoldLine(t *testing.T) {
 	got := HoldLine(api.SubmitResponse{Run: run(api.StateQueued, ""), Position: 1})
 	mustHave(t, got, "holding the push of 3f1c2ab (feature-x)", "#1 in the queue", "run r-1")
+	if strings.Contains(got, "paused") {
+		t.Errorf("a hub that is well says it is paused: %q", got)
+	}
+}
+
+// A push held while the hub is paused says why nothing happens, and that it goes on by itself.
+func TestHoldLineSaysWhenTheHubIsPaused(t *testing.T) {
+	got := HoldLine(api.SubmitResponse{Run: run(api.StateQueued, ""), Position: 1,
+		Pause: &api.Pause{Cause: api.PauseDocker, Text: "Docker is not answering"}})
+	mustHave(t, got, "holding the push of 3f1c2ab (feature-x)", "paused: Docker is not answering", "starts by itself")
+	if strings.Count(got, "\n") != 1 {
+		t.Errorf("want two lines, got %q", got)
+	}
+	// The same words in the block of a push that goes ahead.
+	block := Block(api.SubmitResponse{Run: run(api.StateQueued, ""), Position: 1, Pause: &api.Pause{Cause: api.PauseDisk, Text: "low disk (1.4 GiB free)"}}, true)
+	mustHave(t, block, "paused: low disk (1.4 GiB free)")
 }
 
 func TestVerdictLines(t *testing.T) {

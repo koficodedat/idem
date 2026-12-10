@@ -59,10 +59,20 @@ func notTested(r api.Run, v api.Verdict) []Decision {
 		return []Decision{{Op: OpFinish, RunID: r.ID, Outcome: api.OutcomeNotTested, Reason: "gave-up",
 			Detail: fmt.Sprintf("not tested: gave up after %d attempts", MaxAttempts)}}
 	}
-	if !slices.Contains(r.Requeued, reason) {
+	if !slices.ContainsFunc(r.Requeued, func(was string) bool { return sameReason(was, reason) }) {
 		return []Decision{{Op: OpRequeue, RunID: r.ID, Reason: reason}}
 	}
 	return []Decision{{Op: OpFinish, RunID: r.ID, Outcome: api.OutcomeNotTested, Reason: reason, Detail: notTestedText(api.Verdict{Reason: reason, Detail: v.Detail})}}
+}
+
+// sameReason says whether two not-tested reasons count as one for the retry: "docker" and "docker-down" are both Docker
+// failing the run, so a run Docker failed twice ends, whichever way each time was named.
+func sameReason(a, b string) bool {
+	if a == b {
+		return true
+	}
+	isDocker := func(s string) bool { return s == api.ReasonDocker || s == api.ReasonDockerDown }
+	return isDocker(a) && isDocker(b)
 }
 
 func notTestedText(v api.Verdict) string {

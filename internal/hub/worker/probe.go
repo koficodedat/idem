@@ -23,7 +23,16 @@ type ProbeOptions struct {
 	Docker func(ctx context.Context) error
 	// DockerTimeout bounds the check; default DefaultDockerTimeout.
 	DockerTimeout time.Duration
+	// FreeSpace is the room on a directory's volume; default freeSpace (statfs). A hung mount makes statfs hang, so it is
+	// called in a goroutine of its own.
+	FreeSpace func(dir string) (uint64, error)
+	// DiskTimeout bounds all the volume reads together; default DefaultDiskTimeout. A volume that has not answered by
+	// then is left behind and the reading says so (Vitals.DiskHung).
+	DiskTimeout time.Duration
 }
+
+// DefaultDiskTimeout bounds the volume reads of one reading.
+const DefaultDiskTimeout = 5 * time.Second
 
 // Probe is the engine's health source (hub plan section 8, "Docker down" and "Disk full"): one cheap Docker call with a
 // bound, and the least free space over the state volume and the volumes of the git dirs. It reads nothing else and
@@ -42,6 +51,15 @@ func Probe(o ProbeOptions) core.HealthSource {
 	if o.DockerTimeout <= 0 {
 		o.DockerTimeout = DefaultDockerTimeout
 	}
+	if o.DiskTimeout <= 0 {
+		o.DiskTimeout = DefaultDiskTimeout
+	}
+	if o.FreeSpace == nil {
+		o.FreeSpace = func(dir string) (uint64, error) {
+			free, _, err := freeSpace(dir)
+			return free, err
+		}
+	}
 	return core.HealthFunc(func(ctx context.Context) core.Vitals {
 		var v core.Vitals
 		dctx, cancel := context.WithTimeout(ctx, o.DockerTimeout)
@@ -55,13 +73,33 @@ func Probe(o ProbeOptions) core.HealthSource {
 		if o.GitDirs != nil {
 			dirs = append(dirs, o.GitDirs()...)
 		}
+		type answer struct {
+			free uint64
+			err  error
+		}
+		got := make(chan answer, len(dirs)) // buffered: a volume that answers late must not block its goroutine
 		for _, dir := range dirs {
-			free, _, err := freeSpace(dir)
-			if err != nil {
-				continue // an unreadable volume is not a reason to stop; the self-check names it
+			go func() {
+				free, err := o.FreeSpace(dir)
+				got <- answer{free, err}
+			}()
+		}
+		limit := time.NewTimer(o.DiskTimeout)
+		defer limit.Stop()
+		for range dirs {
+			select {
+			case a := <-got:
+				if a.err != nil {
+					continue // an unreadable volume is not a reason to stop; the self-check names it
+				}
+				if !v.FreeKnown || a.free < v.FreeBytes {
+					v.FreeBytes, v.FreeKnown = a.free, true
+				}
+			case <-limit.C:
+				v.DiskHung = true
 			}
-			if !v.FreeKnown || free < v.FreeBytes {
-				v.FreeBytes, v.FreeKnown = free, true
+			if v.DiskHung {
+				break
 			}
 		}
 		return v

@@ -55,6 +55,13 @@ func (h *Health) SetFree(gib float64) {
 	h.v.FreeKnown, h.v.FreeBytes = true, uint64(gib*(1<<30))
 }
 
+// DiskHung makes one volume stop answering (true) or answer again (false). The room of the others stays as SetFree says.
+func (h *Health) DiskHung(hung bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.v.DiskHung = hung
+}
+
 // FreeUnknown makes the free space unreadable.
 func (h *Health) FreeUnknown() {
 	h.mu.Lock()

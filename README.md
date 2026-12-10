@@ -152,11 +152,12 @@ the design, §4.10.
 **When Docker or the disk is in trouble.** The hub stops starting runs when Docker does not answer twice in a row, or
 when the state or a git volume has under 2 GiB free (`min-free-gib` in hub.yml). Your pushes still go through and wait in
 the queue; their status reads `queued · Docker is not answering` or `queued · low disk (1.4 GiB free)`, and so do
-`idem queue` and the run page. Runs that already work are not stopped for a low disk. The hub starts again by itself after
+`idem queue` and the run page. A push to the default branch is held until its run has a verdict, so it waits out the
+outage and says why (`idem: paused: ...`); other pushes go ahead. Runs that already work are not stopped for a low disk. The hub starts again by itself after
 two good checks in a row (the disk, once it is 25% over the limit), so the fix is only to start Docker or free space:
 `idem doctor` and `idem hub status` name the cause. A run whose Docker dies mid-run is not tested and retried once.
 
-`~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `min-free-gib: 2`,
+`~/.config/idem/hub.yml` (all optional): `concurrency: 6`, `keep-running: false`, `keep-days: 14`, `min-free-gib: 2` (0.5 to 4096),
 `notify: false`, `policy: fair` (or `fifo`), `aging: 30m`, `page: true`, `page-port: 7717`, `page-token: false`,
 `pr-comment: false`. The hub refuses to start on an unknown key. State lives in
 `~/.local/state/idem/hub` (or `$IDEM_STATE_DIR`): plain JSON files you can read. The hub takes commands only on a unix

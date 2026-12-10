@@ -1125,8 +1125,10 @@ limits (`--cpus`, weights, `--memory`, `IDEM_CPUS`), which exist only in `enforc
 under `off` therefore behaves as in `observe`: it takes tickets and leases, waits for memory and the heavy lane with no
 limit, sets no container limits, writes the metrics log and follows the verdict rules of `observe` (a clock stop is not
 tested, hang detection runs). A sync push under `off` is unchanged: no leases, no limits. The hub shows places and waits
-for the lane in all three modes, and `idem hub status` prints the mode and what it means for the hub. The only way to run
-the hub without its queue is `policy: fifo`, which has no heavy lane to order.
+for the lane in all three modes, and `idem hub status` prints the mode and what it means for the hub. There is no setting
+that runs the hub without a queue. `policy: fifo` has no lane that the hub orders, so it shows no places and no waits; but a
+hub run is always admitted by its own monitor (`AdmitAlways`), which takes the ticket and the lease and waits for memory
+and the heavy lane in the scheduler's files, as a sync run does.
 
 **One daemon per machine.** `idem hub run` is the daemon. `idem hub install` writes the file that starts it at login:
 a launchd agent (`~/Library/LaunchAgents/dev.idem.hub.plist`) on macOS, a systemd user unit on Linux. The file runs
@@ -1161,7 +1163,7 @@ hub refuses to start on an unknown key and names it.
 | `concurrency` | 6 | runs the hub works on at once (1 to 64). The scheduler (§4.8) still decides when a job fits. |
 | `keep-running` | false | a newer push does not interrupt a run that already started |
 | `keep-days` | 14 | finished runs older than this are forgotten (1 to 3650) |
-| `min-free-gib` | 2 | the hub starts no runs while the state or a git volume has less free space than this (a number above 0, at most 4096; may be a fraction such as `1.5`). See "Pause on trouble" below |
+| `min-free-gib` | 2 | the hub starts no runs while the state or a git volume has less free space than this (a number from 0.5 to 4096; may be a fraction such as `1.5`; `.nan`, `.inf` and anything below 0.5 are refused). See "Pause on trouble" below |
 | `notify` | false | a macOS notification at the end of a run |
 | `policy` | `fair` | the order of the heavy lane: `fair` (held runs, then reuse runs, then normal runs by fair share across repos, with aging; below) or `fifo` (held runs first, then oldest first: the order of slice 1) |
 | `aging` | `30m` | how long a normal run waits before it goes ahead of fair share (a duration, 1 minute to 72 hours). Only `policy: fair` reads it |
@@ -1352,16 +1354,26 @@ of the state volume and of each volume that holds a repo it serves (`internal/hu
 
 | Cause | The hub pauses when | It resumes when |
 |---|---|---|
-| Docker | two readings in a row got no answer (one is a blip), or a run ended not tested because Docker could not start its container or lost it (that counts as both readings) | two good readings in a row (about 20 s) |
-| Disk | the least free space is under `min-free-gib` (default 2 GiB), at once | two readings in a row at 25% over the limit (2.5 GiB by default), so a volume near the limit does not flap |
+| Docker | two readings in a row got no answer (one is a blip), or a run ended not tested with the reason `docker-down` (Docker did not answer when the run began; that counts as both readings). A `docker` verdict (one job's container could not start, or was lost) counts as one failed reading only, so while the probe answers, one job's trouble does not pause the hub | two good readings in a row (about 20 s) |
+| Disk | the least free space is under `min-free-gib` (default 2 GiB), at once | two readings in a row at 25% over the limit (2.5 GiB by default), so a volume near the limit does not flap. The resume level holds for the whole pause: if the disk fell under the limit meanwhile, a Docker pause that ends with 2.1 GiB free turns into a disk pause and waits for 2.5 |
 
 If both hold, Docker is named. A hub that has just started has not read yet and holds its queue until the first healthy
 reading, so a restart in the middle of an outage does not run the queue into a dead Docker. A free space that cannot be
-read is not a reason to stop. The pause is in memory: a new hub starts by reading, which is the same thing.
+read at all (no volume answers with an error) is not a reason to stop. A volume that does not answer in time (a hung
+network mount; statfs is bounded to 5 s) and a whole reading that takes over 30 s are "unknown", not healthy and not
+sick: the state stays as it was (a disk pause is kept, none is started), the engine does not ask a source that is still
+stuck a second time, and hello carries a failed check `dispatch-unknown` ("health unknown") until a full reading comes
+in. The pause is in memory: a new hub starts by reading, which is the same thing.
 
 While paused:
 
-- **Submissions are accepted and kept on disk** as always; the hook is not told anything is wrong and the push goes ahead.
+- **Submissions are accepted and kept on disk** as always, and the push is not refused. Nothing else is promised for a
+  push to the default branch: it is held until its run has a verdict (§5), so while the hub is paused it is held for as
+  long as the outage lasts. The hook says so: the hold line is followed by `idem: paused: Docker is not answering. The run
+  starts by itself when it clears; idem doctor has the fix` (the submit response carries the pause), and the event log of
+  each queued run gets a note when a pause begins or changes its cause and when it ends (`dispatch paused: ...`,
+  `dispatch resumed`), which the hook prints as it follows the run. Ctrl-C ends the wait and cancels the push, as for any
+  held push; the run stays in the hub. A push to another branch is not held and goes ahead.
 - **Queued runs say why.** `idem queue`, the run page and the pending status read `queued · Docker is not answering` or
   `queued · low disk (1.4 GiB free)` in place of the place and the wait (the free space is the figure from when the pause
   began, so the text does not change with each reading). They are told only when the state changes, through the limits of
@@ -1371,17 +1383,19 @@ While paused:
 - **Working runs are not stopped.** A low disk is a warning for the runs that already work, not a reason to kill them. A
   run whose Docker dies ends `not tested` with a reason that names Docker (`docker`, or `docker-down` when Docker was
   already gone at its start), is requeued once for that reason by the rule below, and counts as an ordinary requeue, not a
-  restart. The verdict also pauses the hub at once, so the requeued run does not start again into the same outage and use
-  up its one retry. A second Docker death of the same run ends it `not tested`.
+  restart. A `docker-down` verdict also pauses the hub at once, so the requeued run does not start again into the same
+  outage and use up its one retry. For the retry rule the two reasons are one: a second Docker death of the same run ends
+  it `not tested`, whichever of the two names each death had.
 - **Nothing else changes.** The drain before an exit still stops dispatch for good, whatever the health says.
 
 `idem hub status` prints `dispatch: paused for <time>: <reason>`, hello carries a check named `dispatch` (a pass) or
-`dispatch-docker` or `dispatch-disk` (a failure, with the reason), and `idem doctor` shows that check with its fix: start
-Docker, or free disk space. The fix never asks for a restart: the hub resumes by itself. The hub writes one log line for
+`dispatch-docker`, `dispatch-disk` or `dispatch-unknown` (a failure, with the reason), and `idem doctor` shows that check with its fix: start
+Docker, free disk space, or find the volume that hangs. The fix never asks for a restart: the hub resumes by itself. The hub writes one log line for
 each change.
 
 **Requeue.** A run that is not tested is put back in the queue once for each reason, keeping its place (its first submit
-time). If the same reason comes back, the run ends as `error` `not tested: <reason>`. A hub restart puts its working
+time). If the same reason comes back, the run ends as `error` `not tested: <reason>` (`docker` and `docker-down` count as
+one reason). A hub restart puts its working
 runs back as well; a run survives up to 3 restarts, then ends as `error`. "Not tested" writes no run record (§6.4),
 so it never blocks `attest`.
 

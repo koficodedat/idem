@@ -34,6 +34,9 @@ type Health struct {
 	FDs        int `json:"fds,omitempty"` // open file descriptors, when the platform can say
 	// Pause is set while the hub starts no runs because Docker does not answer or the disk is low.
 	Pause *Pause `json:"pause,omitempty"`
+	// HealthUnknown is set while the hub cannot tell whether Docker and the disk are well: the last reading did not come
+	// in time, or a volume did not answer. The pause stays as it was meanwhile.
+	HealthUnknown bool `json:"health_unknown,omitempty"`
 }
 
 // PauseCause is why the hub stopped starting runs.

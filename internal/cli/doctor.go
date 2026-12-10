@@ -149,12 +149,11 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 		add(false, "user config (~/.config/idem/config.yml)", uerr.Error(), "fix or remove the file; the defaults apply meanwhile")
 		uc = userconfig.Defaults()
 	}
-	var merr error
-	if uc.Scheduler != userconfig.Off {
-		merr = writable(a.MetricsDir())
-	}
+	// Checked in every mode: `scheduler: off` only drops the container limits, and runs that go through the hub are
+	// measured and queued on those measurements all the same.
+	merr := writable(a.MetricsDir())
 	add(merr == nil, fmt.Sprintf("machine scheduler: %s, ceiling %.0f%% (measurements in %s)", uc.Scheduler, uc.Ceiling, a.MetricsDir()),
-		fmt.Sprint(merr), "make "+a.MetricsDir()+" writable, or set `scheduler: off` in ~/.config/idem/config.yml")
+		fmt.Sprint(merr), "make "+a.MetricsDir()+" writable")
 
 	for _, note := range stuckHolderNotes(time.Now(), a.Docker) {
 		out = append(out, check{ok: true, note: true, what: note})

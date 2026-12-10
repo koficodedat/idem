@@ -80,6 +80,9 @@ func TestMinFreeGiB(t *testing.T) {
 	for name, in := range map[string]string{
 		"zero": "min-free-gib: 0", "negative": "min-free-gib: -1", "too big": "min-free-gib: 5000",
 		"text": "min-free-gib: lots", "bool": "min-free-gib: true",
+		// Not a number, endless, or a figure so small that the hub could never see the disk run out before a write fails.
+		"nan": "min-free-gib: .nan", "inf": "min-free-gib: .inf", "minus inf": "min-free-gib: -.inf",
+		"tiny": "min-free-gib: 1e-12", "under the floor": "min-free-gib: 0.49", "a hundredth": "min-free-gib: 0.01",
 	} {
 		_, err := Parse([]byte(in))
 		if err == nil || !strings.Contains(err.Error(), "min-free-gib") {

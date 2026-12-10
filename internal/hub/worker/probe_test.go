@@ -46,6 +46,35 @@ func TestProbeBoundsADockerThatHangs(t *testing.T) {
 	}
 }
 
+// A volume that hangs (a dead network mount under a git dir) must cost the bound too, and must not make the reading
+// say that the disk is fine: the room of the volumes that answered is reported, and the reading says a volume did not.
+func TestProbeBoundsAVolumeThatHangs(t *testing.T) {
+	hung, block := t.TempDir(), make(chan struct{})
+	defer close(block)
+	p := Probe(ProbeOptions{
+		StateDir: t.TempDir(), DiskTimeout: 50 * time.Millisecond,
+		Docker:  func(context.Context) error { return nil },
+		GitDirs: func() []string { return []string{hung} },
+		FreeSpace: func(dir string) (uint64, error) {
+			if dir == hung {
+				<-block
+			}
+			return 7 << 30, nil
+		},
+	})
+	start := time.Now()
+	v := p.Read(context.Background())
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the reading took %v", d)
+	}
+	if !v.DiskHung {
+		t.Errorf("a volume that hangs is not reported: %+v", v)
+	}
+	if !v.DockerOK || !v.FreeKnown || v.FreeBytes != 7<<30 {
+		t.Errorf("the rest of the reading: %+v, want Docker well and 7 GiB from the volume that answered", v)
+	}
+}
+
 // The state volume and every git volume count; the git dirs are asked for at each reading, because the hub learns of
 // repositories as runs arrive.
 func TestProbeAsksForTheGitDirsEachTime(t *testing.T) {

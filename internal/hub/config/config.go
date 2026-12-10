@@ -36,6 +36,7 @@ const (
 	MinPagePort        = 1024 // below it a port needs privileges
 	MaxPagePort        = 65535
 	DefaultMinFreeGiB  = 2
+	MinMinFreeGiB      = 0.5 // below it a git fetch or an image layer can fill the disk between two readings
 	MaxMinFreeGiB      = 4096
 )
 
@@ -187,7 +188,8 @@ func setPagePort(dst *int, v any) error {
 	return nil
 }
 
-// setMinFree takes a whole number or a fraction of GiB, above 0 and at most MaxMinFreeGiB.
+// setMinFree takes a whole number or a fraction of GiB, from MinMinFreeGiB to MaxMinFreeGiB. A NaN fails every
+// comparison, so the test is written as "not within the range", never as "outside it".
 func setMinFree(dst *float64, v any) error {
 	var g float64
 	switch n := v.(type) {
@@ -198,8 +200,8 @@ func setMinFree(dst *float64, v any) error {
 	default:
 		return fmt.Errorf("%v is not a number of GiB such as 2", v)
 	}
-	if g <= 0 || g > MaxMinFreeGiB {
-		return fmt.Errorf("%v is not above 0 and at most %d GiB", v, MaxMinFreeGiB)
+	if !(g >= MinMinFreeGiB && g <= MaxMinFreeGiB) {
+		return fmt.Errorf("%v is not between %v and %d GiB", v, MinMinFreeGiB, MaxMinFreeGiB)
 	}
 	*dst = g
 	return nil

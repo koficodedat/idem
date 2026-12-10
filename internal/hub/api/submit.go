@@ -23,6 +23,10 @@ type SubmitResponse struct {
 	// Warning is set when the run is on disk and pinned but a later step failed (for example writing its queued
 	// status). The push is gated; the hub repairs the rest on its next pass.
 	Warning string `json:"warning,omitempty"`
+
+	// Pause is set while the hub starts no runs (Docker down, disk low) and the run waits for it. A held push says so,
+	// because nothing else would happen on screen for as long as the outage lasts.
+	Pause *Pause `json:"pause,omitempty"`
 }
 
 // LandedRequest is the body of POST /v1/landed: the push of Sha reached GitHub, so waiting posts may go.

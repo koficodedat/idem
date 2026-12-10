@@ -393,6 +393,9 @@ func TestVerdicts(t *testing.T) {
 		{"first not-tested requeues", running(), api.Verdict{Kind: api.VerdictNotTested, Reason: "timeout", Detail: "e2e too slow"}, api.StatePreparing /* requeued, then dispatched again */, api.OutcomeNone, "", 1},
 		{"same reason twice ends", running(requeued("timeout")), api.Verdict{Kind: api.VerdictNotTested, Reason: "timeout", Detail: "e2e too slow twice"}, api.StatePosting, api.OutcomeNotTested, "not tested: e2e too slow twice", 1},
 		{"a new reason requeues once more", running(requeued("timeout")), api.Verdict{Kind: api.VerdictNotTested, Reason: "docker-down"}, api.StatePreparing, api.OutcomeNone, "", 2},
+		// Both reasons are one thing to a run: Docker failed it. A second Docker death ends it, whichever way it was named.
+		{"docker after docker-down ends", running(requeued("docker-down")), api.Verdict{Kind: api.VerdictNotTested, Reason: "docker"}, api.StatePosting, api.OutcomeNotTested, "", 1},
+		{"docker-down after docker ends", running(requeued("docker")), api.Verdict{Kind: api.VerdictNotTested, Reason: "docker-down"}, api.StatePosting, api.OutcomeNotTested, "", 1},
 		{"error ends at once", running(), api.Verdict{Kind: api.VerdictError, Reason: "image", Detail: "bump the image"}, api.StatePosting, api.OutcomeError, "not tested: bump the image", 0},
 		{"a reasonless not-tested still requeues only once", running(requeued("unknown")), api.Verdict{Kind: api.VerdictNotTested}, api.StatePosting, api.OutcomeNotTested, "not tested: unknown", 1},
 	}

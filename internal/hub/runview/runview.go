@@ -92,6 +92,9 @@ func Block(resp api.SubmitResponse, push bool) string {
 		next = "idem: the push goes ahead; the result arrives as the `idem` status. Follow it: idem wait " + Short(r.Sha)
 	}
 	out := head + "\n" + next + "\n"
+	if line := pauseLine(resp); line != "" {
+		out += line + "\n"
+	}
 	if resp.Warning != "" {
 		out += "idem: note: " + resp.Warning + "\n"
 	}
@@ -101,7 +104,19 @@ func Block(resp api.SubmitResponse, push bool) string {
 // HoldLine is what a held push (the default branch) prints before it waits.
 func HoldLine(resp api.SubmitResponse) string {
 	r := resp.Run
-	return fmt.Sprintf("idem: holding the push of %s until it is tested · %s · run %s", subject(r), where(r, resp.Position), r.ID)
+	line := fmt.Sprintf("idem: holding the push of %s until it is tested · %s · run %s", subject(r), where(r, resp.Position), r.ID)
+	if p := pauseLine(resp); p != "" {
+		line += "\n" + p
+	}
+	return line
+}
+
+// pauseLine says why a waiting run does not start, or is empty when the hub is not paused.
+func pauseLine(resp api.SubmitResponse) string {
+	if resp.Pause == nil || resp.Run.State != api.StateQueued {
+		return ""
+	}
+	return "idem: paused: " + resp.Pause.Text + ". The run starts by itself when it clears; `idem doctor` has the fix"
 }
 
 // Verdict is the closing line of a run.

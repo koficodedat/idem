@@ -88,6 +88,9 @@ func (h *proc) logPause(p *api.Pause) {
 // the cause, and `idem doctor` turns that into the fix. It reads the engine's state and starts nothing.
 func (h *proc) dispatchCheck() api.Check {
 	p := h.eng.Paused()
+	if p == nil && h.eng.HealthUnknown() {
+		return api.Check{Name: "dispatch-unknown", Detail: "health unknown: the last check of Docker and the disk did not finish in time, or a volume does not answer (a hung mount?). Runs are neither stopped nor started on a guess"}
+	}
 	if p == nil {
 		return api.Check{Name: "dispatch", OK: true, Detail: "starting runs"}
 	}

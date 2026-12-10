@@ -411,11 +411,11 @@ func (f workerFunc) Run(ctx context.Context, run api.Run, view core.View) api.Ve
 // is down, so the requeued run does not start again into the same outage and use up its one retry.
 func TestDockerDyingMidRunRequeuesOnceWithoutARestart(t *testing.T) {
 	r, h := healthRig(t, policy.Settings{Cap: 2, Fair: true})
-	r.worker.On(hex40("a"), hubtest.NotTested(api.ReasonDocker), hubtest.Pass("ok"))
+	r.worker.On(hex40("a"), hubtest.NotTested(api.ReasonDockerDown), hubtest.Pass("ok"))
 	r.submit(branchSub("a"))
 	r.sp.RunAll() // the first attempt: Docker dies; the health source has not noticed yet
 	run := r.get("a")
-	if run.State != api.StateQueued || run.Restarts != 0 || run.Attempt != 1 || len(run.Requeued) != 1 || run.Requeued[0] != api.ReasonDocker {
+	if run.State != api.StateQueued || run.Restarts != 0 || run.Attempt != 1 || len(run.Requeued) != 1 || run.Requeued[0] != api.ReasonDockerDown {
 		t.Fatalf("after the verdict: %s restarts %d attempt %d requeued %v", run.State, run.Restarts, run.Attempt, run.Requeued)
 	}
 	r.wantPaused("a docker verdict", api.PauseDocker, dockerText)
@@ -452,6 +452,217 @@ func TestDockerDyingTwiceEndsTheRunNotTested(t *testing.T) {
 	}
 	if n := r.worker.CallsFor(hex40("a")); n != 2 {
 		t.Errorf("the worker ran %d times, want 2", n)
+	}
+}
+
+// "docker" and "docker-down" are one thing to a run: Docker failed it. A run that Docker fails a second time ends, even
+// when the two verdicts name it differently.
+func TestDockerFailingARunTwiceUnderTwoNamesEndsIt(t *testing.T) {
+	r, _ := healthRig(t, policy.Settings{Cap: 2, Fair: true})
+	r.worker.On(hex40("a"), hubtest.NotTested(api.ReasonDocker), hubtest.NotTested(api.ReasonDockerDown), hubtest.Pass("ok"))
+	r.submit(branchSub("a"))
+	for i := 0; i < 5; i++ {
+		r.sp.RunAll()
+		r.probe(2)
+	}
+	r.settle()
+	run := r.get("a")
+	if run.State != api.StateDone || run.Outcome != api.OutcomeNotTested {
+		t.Fatalf("run a: %s/%s, want done/not-tested", run.State, run.Outcome)
+	}
+	if n := r.worker.CallsFor(hex40("a")); n != 2 {
+		t.Errorf("the worker ran %d times, want 2", n)
+	}
+}
+
+// A job that could not start a container ("docker") says little about Docker as a whole: the probe answers, so the hub
+// is not paused and the other runs are not told that Docker is down. Only a verdict that Docker did not answer at all
+// ("docker-down") is taken as proof.
+func TestAJobStartFailureDoesNotPauseWhileTheProbeAnswers(t *testing.T) {
+	r, _ := healthRig(t, policy.Settings{Cap: 1, Fair: true})
+	r.worker.On(hex40("a"), hubtest.NotTested(api.ReasonDocker), hubtest.Pass("ok"))
+	r.submit(branchSub("a"))
+	r.submit(sub("o", "br-o", "o"))
+	r.clock.Advance(core.MinQueuedGap)
+	r.sp.RunAll()
+	r.wantRunning("a docker verdict while every reading says Docker answers")
+	r.probe(1)
+	r.wantRunning("a healthy reading after it")
+	for _, text := range r.texts("o") {
+		if strings.Contains(text, dockerText) {
+			t.Errorf("run o was told %q although Docker answers", text)
+		}
+	}
+	r.settle()
+	if run := r.get("a"); run.State != api.StateDone || run.Outcome != api.OutcomePass || run.Attempt != 1 {
+		t.Errorf("run a: %s/%s attempt %d, want done/pass after one retry", run.State, run.Outcome, run.Attempt)
+	}
+}
+
+// The same verdict counts as one failed reading: with the next reading failing too, the hub pauses.
+func TestAJobStartFailureAndOneFailedReadingPause(t *testing.T) {
+	r, h := healthRig(t, policy.Settings{Cap: 1, Fair: true})
+	r.worker.On(hex40("a"), hubtest.NotTested(api.ReasonDocker), hubtest.Pass("ok"))
+	r.submit(branchSub("a"))
+	r.sp.RunAll()
+	r.wantRunning("the verdict alone")
+	h.DockerDown()
+	r.probe(1)
+	r.wantPaused("the verdict and one failed reading", api.PauseDocker, dockerText)
+}
+
+// The pause is not forgotten when its cause moves from the disk to Docker and back: the disk still resumes only at 25%
+// over the limit, so a volume at 2.1 GiB does not end a pause that began at 1.9.
+func TestTheDiskResumeLevelHoldsAcrossADockerPause(t *testing.T) {
+	r, h := healthRig(t, policy.Settings{Cap: 2, Fair: true})
+	h.SetFree(1.9)
+	r.probe(1)
+	r.wantPaused("the disk is low", api.PauseDisk, "low disk (1.9 GiB free)")
+	h.DockerDown()
+	r.probe(2)
+	r.wantPaused("Docker is down too", api.PauseDocker, dockerText)
+	h.DockerUp()
+	h.SetFree(2.1) // over the limit of 2, under the resume level of 2.5
+	r.probe(3)
+	r.wantPaused("Docker is back, the disk is still under the resume level", api.PauseDisk, "low disk (2.1 GiB free)")
+	h.SetFree(2.6)
+	r.probe(1)
+	r.wantPaused("one good reading", api.PauseDisk, "low disk (2.1 GiB free)")
+	r.probe(1)
+	r.wantRunning("two good readings over the resume level")
+}
+
+// The pause is not forgotten the other way round either: a disk that fell under the limit while Docker was the cause
+// is held to the resume level when Docker comes back.
+func TestTheDiskResumeLevelAppliesToADiskThatFellDuringADockerPause(t *testing.T) {
+	r, h := healthRig(t, policy.Settings{Cap: 2, Fair: true})
+	h.DockerDown()
+	r.probe(2)
+	h.SetFree(1.9)
+	r.probe(1)
+	h.DockerUp()
+	h.SetFree(2.1)
+	r.probe(3)
+	r.wantPaused("Docker is back, the disk is under the resume level", api.PauseDisk, "low disk (2.1 GiB free)")
+}
+
+// A reading that never returns must not stop the pause from working. The engine gives up on it after the read limit,
+// says the health is unknown, and goes on with the next reading; it asks a source that is still stuck only once.
+func TestAHungReadingIsUnknownAndDoesNotFreezeThePause(t *testing.T) {
+	r := newRig(t, policy.Settings{Cap: 2, Fair: true})
+	block := make(chan struct{})
+	var entered atomic.Int32
+	var answer atomic.Pointer[core.Vitals]
+	r.health = core.HealthFunc(func(ctx context.Context) core.Vitals {
+		entered.Add(1)
+		if v := answer.Load(); v != nil {
+			return *v
+		}
+		<-block
+		return core.Vitals{}
+	})
+	r.restart()
+	r.submit(branchSub("a"))
+
+	done := make(chan struct{})
+	go func() { r.eng.CheckHealth(context.Background()); close(done) }()
+	waitFor(t, func() bool { return r.clock.Waiting() > 0 })
+	r.clock.Advance(core.DefaultHealthTimeout)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CheckHealth did not return after the read limit")
+	}
+	if !r.eng.Health().HealthUnknown {
+		t.Errorf("the health is not shown as unknown")
+	}
+	r.settle()
+	if n := r.worker.CallsFor(hex40("a")); n != 0 {
+		t.Errorf("the worker ran %d times with the health unknown at start", n)
+	}
+	r.eng.CheckHealth(context.Background()) // the source is still stuck: not asked again
+	if n := entered.Load(); n != 1 {
+		t.Errorf("the stuck source was entered %d times, want 1", n)
+	}
+
+	good := core.Vitals{DockerOK: true, FreeKnown: true, FreeBytes: 100 << 30}
+	answer.Store(&good)
+	close(block) // the stuck read ends; its answer is old and is dropped
+	waitFor(t, func() bool { r.eng.CheckHealth(context.Background()); return !r.eng.Health().HealthUnknown })
+	r.settle()
+	if got := r.get("a").State; got != api.StateDone {
+		t.Errorf("state %s once the source answers, want done", got)
+	}
+}
+
+// One volume that does not answer (a hung mount) leaves the disk part of the reading unknown: a pause for the disk is
+// kept, and the other volumes' room does not end it. Docker's part is read as usual.
+func TestAnUnreadableVolumeKeepsADiskPause(t *testing.T) {
+	r, h := healthRig(t, policy.Settings{Cap: 2, Fair: true})
+	h.SetFree(1.9)
+	r.probe(1)
+	r.wantPaused("low disk", api.PauseDisk, "low disk (1.9 GiB free)")
+	h.SetFree(50)
+	h.DiskHung(true)
+	r.probe(4)
+	r.wantPaused("another volume has room, one does not answer", api.PauseDisk, "low disk (1.9 GiB free)")
+	if !r.eng.Health().HealthUnknown {
+		t.Errorf("an unreadable volume is not shown as unknown health")
+	}
+	h.DiskHung(false)
+	r.probe(2)
+	r.wantRunning("the volume answers again")
+	if r.eng.Health().HealthUnknown {
+		t.Errorf("the health is still shown as unknown")
+	}
+}
+
+// And a healthy hub is not paused by a volume that does not answer: nothing says the disk is low.
+func TestAnUnreadableVolumeDoesNotPauseAHealthyHub(t *testing.T) {
+	r, h := healthRig(t, policy.Settings{Cap: 2, Fair: true})
+	h.DiskHung(true)
+	r.probe(4)
+	r.wantRunning("one volume does not answer")
+	h.DockerDown()
+	r.probe(2)
+	r.wantPaused("Docker's part is still read", api.PauseDocker, dockerText)
+}
+
+// A pause and its end are told to the runs that wait, in their event logs: the hook of a held push follows that log,
+// and would otherwise print nothing for as long as the outage lasts.
+func TestQueuedRunsAreToldWhenAPauseBeginsAndEnds(t *testing.T) {
+	r, h := healthRig(t, policy.Settings{Cap: 1, Fair: true})
+	r.submit(branchSub("a")) // takes the only slot; its worker has not run yet
+	q := r.submit(branchSub("q"))
+	notes := func() []string {
+		evs, err := r.eng.Events(q.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, ev := range evs {
+			if ev.Kind == api.EventNote {
+				out = append(out, ev.Text)
+			}
+		}
+		return out
+	}
+	h.DockerDown()
+	r.probe(1)
+	if got := notes(); len(got) != 0 {
+		t.Fatalf("notes after one failed reading: %q, want none", got)
+	}
+	r.probe(1)
+	got := notes()
+	if len(got) != 1 || !strings.Contains(got[0], dockerText) {
+		t.Fatalf("notes after the pause began: %q, want one that says %q", got, dockerText)
+	}
+	r.probe(3) // still paused for the same cause: nothing new to say
+	h.DockerUp()
+	r.probe(2)
+	got = notes()
+	if len(got) != 2 || !strings.Contains(got[1], "dispatch resumed") {
+		t.Fatalf("notes after the pause ended: %q, want a second one that says dispatch resumed", got)
 	}
 }
 
