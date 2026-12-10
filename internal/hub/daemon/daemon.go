@@ -77,6 +77,7 @@ type Options struct {
 	TermDrain       time.Duration // how long a SIGTERM waits for working runs; default 15 s (launchd gives 20)
 	UpdateDrain     time.Duration // how long a replaced binary waits for working runs; default 30 min
 	DrainPoll       time.Duration // default 250 ms
+	UnwindWait      time.Duration // how long a stop waits for the runs it cut off to remove their containers; default 4 s
 	Pulse           time.Duration // the loop that stamps progress; default 5 s
 	Watchdog        time.Duration // no progress for this long trips the watchdog; default 60 s
 	WatchdogEvery   time.Duration // default 5 s
@@ -115,6 +116,7 @@ func (o Options) withDefaults() Options {
 	o.TermDrain = def(o.TermDrain, 15*time.Second)
 	o.UpdateDrain = def(o.UpdateDrain, 30*time.Minute)
 	o.DrainPoll = def(o.DrainPoll, 250*time.Millisecond)
+	o.UnwindWait = def(o.UnwindWait, 4*time.Second)
 	o.Pulse = def(o.Pulse, 5*time.Second)
 	o.Watchdog = def(o.Watchdog, watchdog.DefaultTimeout)
 	o.WatchdogEvery = def(o.WatchdogEvery, watchdog.DefaultEvery)
@@ -229,6 +231,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 		h.drain(ctx, "binary changed", o.UpdateDrain)
 	}
 	stopAll()
+	h.unwind()
 	if err := h.srv.Shutdown(2 * time.Second); err != nil {
 		h.logf("shutdown: %v", err)
 	}

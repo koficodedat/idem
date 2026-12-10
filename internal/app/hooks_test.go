@@ -187,6 +187,34 @@ func TestReferenceTransactionPostsOnceForARecordedPush(t *testing.T) {
 	}
 }
 
+// The hub posts a held run's status when the push lands, as the hook does. The hook may find the sha unposted, then
+// wait for the posting lock while the hub posts and marks it. It must look again once it holds the lock, or GitHub gets
+// the same success twice.
+func TestReferenceTransactionLeavesAShaPostedWhileItWaitedForTheLock(t *testing.T) {
+	gh := newFakeGitHub(t)
+	e := setupEnv(t, gh, true)
+	sha := e.commit("raced")
+	e.recordPass(sha)
+	st := e.store()
+	locked, release := make(chan struct{}), make(chan struct{})
+	go st.WithPostLock(sha, func() error { close(locked); <-release; return nil })
+	<-locked
+	pushed := make(chan struct{})
+	go func() {
+		defer close(pushed)
+		e.git("push", "-q", "--no-verify", "origin", "main")
+	}()
+	time.Sleep(700 * time.Millisecond) // the hook is now waiting for the lock
+	if err := st.MarkPosted("o", "r", sha, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	<-pushed
+	if gh.count() != 0 {
+		t.Errorf("the hook posted again after another poster had posted and marked the sha: %v", gh.posts)
+	}
+}
+
 func TestReferenceTransactionQuietWithoutARecord(t *testing.T) {
 	gh := newFakeGitHub(t)
 	e := setupEnv(t, gh, true)

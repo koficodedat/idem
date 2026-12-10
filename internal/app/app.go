@@ -531,11 +531,13 @@ func (a *App) github(ctx context.Context) (*github.Client, error) {
 // post happen under the sha's posting lock, so a failure posted meanwhile can't be overtaken by this success. After
 // the post it waits for the verify run to finish, so it can rerun it.
 func (a *App) Attest(ctx context.Context, sha, remote string) (posted bool, why string, err error) {
-	return a.attest(ctx, sha, remote, true)
+	return a.attest(ctx, sha, remote, true, false)
 }
 
-// attest is Attest; waiting says whether the repair afterwards waits for the verify run (the git hook does not).
-func (a *App) attest(ctx context.Context, sha, remote string, waiting bool) (posted bool, why string, err error) {
+// attest is Attest. waiting says whether the repair afterwards waits for the verify run (the git hook does not).
+// leavePosted is the hook's: once it holds the posting lock it looks at the posted mark again and posts nothing for a
+// sha that is marked, because the hub, or another hook, posted it while this one waited for the lock.
+func (a *App) attest(ctx context.Context, sha, remote string, waiting, leavePosted bool) (posted bool, why string, err error) {
 	owner, name, ok := a.Repo.RemoteRepo(remote)
 	if !ok {
 		return false, "", fmt.Errorf("remote %s is not a github.com repository", remote)
@@ -553,6 +555,9 @@ func (a *App) attest(ctx context.Context, sha, remote string, waiting bool) (pos
 		return false, "", err
 	}
 	err = a.Store.WithPostLock(sha, func() error {
+		if leavePosted && a.Store.Posted(owner, name, sha) {
+			return nil
+		}
 		latest, lerr := a.Store.LatestFull(sha)
 		if lerr != nil {
 			why = lerr.Error()

@@ -20,6 +20,13 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
      `"idem":"0.0.0-dev"`. A line with another version came from another idem (a shell or hook that found the
      released one), and the window did not test the candidate alone.
 
+   - `scripts/hub-e2e.sh` (about three minutes; Docker, busybox, git and gh, no token): a real hub process, real
+     pushes through the hooks and a fake GitHub. It covers a branch push, a newer push replacing an older run, a
+     push to the default branch that waits, a failing job, `idem hub cancel`, a push with the hub stopped,
+     `IDEM_SYNC=1`, a hub killed mid-run and restarted, a hub stopped mid-run, a push that lands after its run
+     ended, and two repos at once, and ends by checking that no container, lease or process is left. It uses a
+     scratch directory and never touches your own hub. `IDEM_BIN=bin/idem scripts/hub-e2e.sh` tests a build.
+
    `idem version` and `idem doctor` never start a job container, and only Docker checks the values idem passes to
    `docker run`: 0.3.0 passed a learned ask as `--cpus 1.5087000000000002`, which Docker refuses as too precise,
    while every unit and fake test passed.

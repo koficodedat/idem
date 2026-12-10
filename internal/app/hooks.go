@@ -193,7 +193,7 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 		if !gh || a.Store.Posted(owner, name, m.sha) {
 			continue
 		}
-		posted, why, err := a.attest(ctx, m.sha, m.remote, false) // git waits for this hook: no waiting for ci
+		posted, why, err := a.attest(ctx, m.sha, m.remote, false, true) // git waits for this hook: no waiting for ci
 		switch {
 		case err != nil:
 			fmt.Fprintf(a.Out, "idem: could not post the status for %s (%v); run `idem attest %s`\n", short(m.sha), err, short(m.sha))

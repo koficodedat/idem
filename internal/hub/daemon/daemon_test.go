@@ -11,6 +11,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/client"
+	"github.com/koficodedat/idem/internal/hub/core"
 	"github.com/koficodedat/idem/internal/hub/hubtest"
 	"github.com/koficodedat/idem/internal/hub/server"
 	"github.com/koficodedat/idem/internal/hub/store"
@@ -189,6 +190,63 @@ func TestTheDrainEndsAtItsLimit(t *testing.T) {
 	}
 	if got := loadRuns(t, h.dir)[a.ID].State; got != api.StateRunning {
 		t.Errorf("an interrupted run stays running on disk so the next hub requeues it; is %s", got)
+	}
+}
+
+// slowCleanup is a worker that stops when told to, but needs a moment to remove what it made, as a run does with its
+// containers. The hub must not exit before that is done, or the containers outlive it.
+type slowCleanup struct {
+	cleanup time.Duration
+	started chan struct{}
+	cleaned chan struct{}
+}
+
+func (w *slowCleanup) Run(ctx context.Context, _ api.Run, view core.View) api.Verdict {
+	view.Started()
+	close(w.started)
+	<-ctx.Done()
+	time.Sleep(w.cleanup)
+	close(w.cleaned)
+	return api.Verdict{Kind: api.VerdictError, Reason: "interrupted"}
+}
+
+func TestStopWaitsForAnInterruptedRunToCleanUp(t *testing.T) {
+	h := newHub(t)
+	h.o.TermDrain = 100 * time.Millisecond
+	w := &slowCleanup{cleanup: 300 * time.Millisecond, started: make(chan struct{}), cleaned: make(chan struct{})}
+	h.o.Worker = w
+	h.start()
+	h.submit(shaA, "one")
+	<-w.started
+	h.cancel()
+	r := h.wait(5 * time.Second)
+	if r.code != 0 || r.err != nil {
+		t.Fatalf("result %+v\n%s", r, h.log)
+	}
+	select {
+	case <-w.cleaned:
+	default:
+		t.Errorf("the hub exited before the interrupted run had cleaned up\n%s", h.log)
+	}
+}
+
+func TestStopDoesNotWaitForeverForARunThatWillNotUnwind(t *testing.T) {
+	h := newHub(t)
+	h.o.TermDrain = 50 * time.Millisecond
+	h.o.UnwindWait = 200 * time.Millisecond
+	w := &slowCleanup{cleanup: time.Hour, started: make(chan struct{}), cleaned: make(chan struct{})}
+	h.o.Worker = w
+	h.start()
+	h.submit(shaA, "one")
+	<-w.started
+	start := time.Now()
+	h.cancel()
+	r := h.wait(5 * time.Second)
+	if r.code != 0 {
+		t.Fatalf("result %+v", r)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("the stop took %v, want about 250ms", d)
 	}
 }
 

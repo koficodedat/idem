@@ -240,6 +240,14 @@ func (e *Engine) Pause() {
 	e.o.Settings.Paused = true
 }
 
+// Workers is the number of workers that have not returned yet. A run whose worker was told to stop still counts until
+// the worker has cleaned up and returned.
+func (e *Engine) Workers() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.live)
+}
+
 // Health counts runs by state and the posts still to deliver.
 func (e *Engine) Health() api.Health {
 	e.mu.Lock()
