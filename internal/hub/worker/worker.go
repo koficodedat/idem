@@ -23,6 +23,7 @@ import (
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/core"
+	"github.com/koficodedat/idem/internal/load"
 )
 
 // DefaultPullTimeout bounds one image pull.
@@ -40,6 +41,9 @@ type Options struct {
 	PullTimeout time.Duration
 	// Now is the clock for progress lines; default time.Now.
 	Now func() time.Time
+	// Shared is the one machine poll all the worker's runs attach to, so six runs ask Docker as often as one; default
+	// app.NewSharedSampler for the state directory. Tests give a counting one.
+	Shared *load.Shared
 }
 
 // Worker implements core.Worker. It holds no state of a run: it is safe to call Run from many goroutines.
@@ -54,6 +58,9 @@ func New(o Options) *Worker {
 	}
 	if o.Docker == nil {
 		o.Docker = &docker.CLI{Host: docker.HostID(o.StateDir)}
+	}
+	if o.Shared == nil {
+		o.Shared = app.NewSharedSampler(o.StateDir, o.Docker.Bin)
 	}
 	if o.PullTimeout <= 0 {
 		o.PullTimeout = DefaultPullTimeout
@@ -83,7 +90,9 @@ func (w *Worker) Run(ctx context.Context, run api.Run, view core.View) api.Verdi
 	if err != nil {
 		return fromError(err, false)
 	}
-	out, err := a.Run(ctx, runOptions(run, p.planned(c)))
+	ro := runOptions(run, p.planned(c))
+	ro.Shared = w.o.Shared // one machine poll for every run, not one per run
+	out, err := a.Run(ctx, ro)
 	return verdictOf(ctx, a.Store, run.Sha, out, err)
 }
 

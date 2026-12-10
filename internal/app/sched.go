@@ -61,6 +61,29 @@ func RecoverState(ctx context.Context, d *docker.CLI, stateDir string) (int, err
 	return n, err
 }
 
+// sampleOptions is how the machine is read for a state directory; dockerBin overrides the docker program.
+func sampleOptions(stateDir, dockerBin string) sample.Options {
+	opts := sample.Options{StateFile: filepath.Join(stateDir, "sched", "samples.json")}
+	if bin := dockerBin; bin != "" {
+		opts.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "docker" {
+				name = bin
+			}
+			return sample.ExecRun(ctx, name, args...)
+		}
+	}
+	return opts
+}
+
+// NewSharedSampler is the one machine poll of a process that runs several runs at once (the hub): every run's monitor
+// attaches to it (RunOptions.Shared), and Docker is asked once per interval whatever the number of runs.
+func NewSharedSampler(stateDir, dockerBin string) *load.Shared {
+	opts := sampleOptions(stateDir, dockerBin)
+	return load.NewShared(
+		func(ctx context.Context) (sched.Sample, error) { return sample.TakeWith(ctx, opts) },
+		func(ctx context.Context) ([]sample.RunStat, error) { return opts.ContainerStats(ctx) })
+}
+
 // NewMonitor builds a monitor over the state directory's scheduler files and the user config.
 func NewMonitor(sp MonitorSpec) *load.Monitor {
 	uc, err := userconfig.LoadDefault()
@@ -70,15 +93,7 @@ func NewMonitor(sp MonitorSpec) *load.Monitor {
 		}
 		uc = userconfig.Defaults()
 	}
-	opts := sample.Options{StateFile: filepath.Join(sp.StateDir, "sched", "samples.json")}
-	if bin := sp.DockerBin; bin != "" {
-		opts.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			if name == "docker" {
-				name = bin
-			}
-			return sample.ExecRun(ctx, name, args...)
-		}
-	}
+	opts := sampleOptions(sp.StateDir, sp.DockerBin)
 	take := func(ctx context.Context) (sched.Sample, error) { return sample.TakeWith(ctx, opts) }
 	if sp.Sample != nil {
 		take = sp.Sample

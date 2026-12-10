@@ -1,7 +1,6 @@
 package lock
 
 import (
-	"bytes"
 	"os"
 	"strconv"
 	"strings"
@@ -11,38 +10,46 @@ import (
 // startKnown: procStart reads a live process's start time here, so an unknown one means the process is gone.
 const startKnown = true
 
-// clockTicks is USER_HZ, the unit of /proc/<pid>/stat's start time: 100 on every Linux idem runs on.
-const clockTicks = 100
+// leaderMargin allows for the clocks a start time and a record's time are read from. A Linux start time is derived
+// (the boot time plus ticks since boot), and the boot time is only as steady as the wall clock it was read against: the
+// first read is kept (bootClock), and this margin covers the wall clock's drift before it and the 1-second grain of
+// btime, though not a step of minutes.
+const leaderMargin = 5 * time.Second
 
-// procStart is when process pid started: /proc/<pid>/stat field 22 (clock ticks after boot) plus the boot time
-// (btime in /proc/stat).
-func procStart(pid int) (time.Time, bool) {
+var boot = &bootClock{read: bootTime}
+
+func readStat(pid int) (state byte, ticks uint64, ok bool) {
 	if pid <= 0 {
-		return time.Time{}, false
+		return 0, 0, false
 	}
 	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
-		return time.Time{}, false
+		return 0, 0, false
 	}
-	// The command name (field 2) may hold spaces and parentheses: the fields that follow start after the last ')'.
-	i := bytes.LastIndexByte(raw, ')')
-	if i < 0 {
-		return time.Time{}, false
-	}
-	f := strings.Fields(string(raw[i+1:])) // f[0] is field 3
-	if len(f) < 20 {
-		return time.Time{}, false
-	}
-	ticks, err := strconv.ParseUint(f[19], 10, 64)
-	if err != nil {
-		return time.Time{}, false
-	}
-	boot, ok := bootTime()
+	return parseProcStat(raw)
+}
+
+// procStart is when process pid started: /proc/<pid>/stat field 22 (clock ticks after boot) plus the boot time.
+func procStart(pid int) (time.Time, bool) {
+	_, ticks, ok := readStat(pid)
 	if !ok {
 		return time.Time{}, false
 	}
-	return boot.Add(time.Duration(ticks) * time.Second / clockTicks), true
+	b, ok := boot.get()
+	if !ok {
+		return time.Time{}, false
+	}
+	return startFromTicks(b, ticks), true
 }
+
+// isZombie reports whether process pid has exited and only waits for its parent: state Z in /proc/<pid>/stat.
+func isZombie(pid int) bool {
+	state, _, ok := readStat(pid)
+	return ok && state == 'Z'
+}
+
+// zombieKnown: isZombie can tell here.
+const zombieKnown = true
 
 func bootTime() (time.Time, bool) {
 	raw, err := os.ReadFile("/proc/stat")

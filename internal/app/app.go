@@ -179,6 +179,9 @@ type RunOptions struct {
 	// Planned, when set, is called once the run knows whether it reuses a pass, before the first job: the jobs that
 	// will run are the live ones only when reuse is true.
 	Planned func(reuse bool)
+	// Shared, when set, is the process's one machine poll (NewSharedSampler): the run's monitor attaches to it instead of
+	// polling Docker for itself. The hub sets it for every run; a sync run has one monitor and leaves it nil.
+	Shared *load.Shared
 }
 
 // RunOutcome is a run plus the records written for it.
@@ -362,6 +365,11 @@ func (a *App) runMonitor(runID, sha string, c *config.Config, o RunOptions) *loa
 		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
 	}
 	mon.AdmitAlways, mon.NoQueueLimit = o.AdmitAlways, o.NoQueueLimit
+	if s := o.Shared; s != nil {
+		// The poller, the run's other readers and its waiters all read through the one poll and keep one set of readings.
+		mon.Shared, mon.Take, mon.Stats = s, s.Sample, s.Containers
+		mon.Store.Sample, mon.Store.Readings = s.Sample, s.Readings
+	}
 	return mon
 }
 

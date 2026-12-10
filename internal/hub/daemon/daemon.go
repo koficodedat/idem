@@ -49,6 +49,20 @@ type Options struct {
 	Validator server.Validator // nil: no deep checks yet
 	Pins      PinKeeper
 
+	// Recover clears what a hub that died left behind (containers, volumes, leases of its dead pid). It runs once, at
+	// start, before the engine dispatches anything, and returns how many objects it removed. A failure is logged, never
+	// fatal. Nil: nothing to recover. RecoverLimit bounds it (default 30 s): a Docker that does not answer must not
+	// trip the watchdog.
+	Recover      func(ctx context.Context) (int, error)
+	RecoverLimit time.Duration
+	// SelfCheck is the worker's check of the environment the hub runs in (hello's checks). It gets the git common dirs of
+	// the repositories the hub serves. Its answer is kept for SelfCheckEvery (default 30 s): every client command says
+	// hello, and the checks run Docker and gh. Checks, below, are added to it.
+	SelfCheck      func(ctx context.Context, gitDirs []string) []api.Check
+	SelfCheckEvery time.Duration
+	// Close releases the parts when the hub has stopped (the poster's reruns). Nil: nothing.
+	Close func()
+
 	Version string
 	Binary  string // the path hello reports
 	Checks  func() []api.Check
@@ -179,6 +193,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 		OnError: func(err error) { h.logChange("engine", err.Error()) },
 	})
 	h.startWatchdog(engCtx) // before the slow start work, which stamps as it goes
+	h.recover(engCtx)
 	if err := h.eng.Start(engCtx); err != nil {
 		return 1, fmt.Errorf("start engine: %w", err)
 	}
@@ -195,7 +210,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	}
 	h.srv = server.New(server.Options{
 		Engine: h.eng, Resolver: o.Resolver, Validator: o.Validator, Accepter: o.Pins,
-		Version: o.Version, Binary: o.Binary, PID: os.Getpid(), Checks: o.Checks,
+		Version: o.Version, Binary: o.Binary, PID: os.Getpid(), Checks: h.checks(),
 	})
 	h.logf("idem hub %s started (pid %d, state %s)", o.Version, os.Getpid(), o.StateDir)
 
@@ -218,6 +233,9 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 		h.logf("shutdown: %v", err)
 	}
 	serving.Wait()
+	if o.Close != nil {
+		o.Close()
+	}
 	h.logf("idem hub stopped")
 	return 0, nil
 }

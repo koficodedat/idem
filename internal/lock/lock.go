@@ -353,8 +353,7 @@ func heavyGone(h *Holder) bool {
 	if h == nil || !h.Heavy || h.PGID <= 0 || h.PID <= 0 {
 		return false
 	}
-	err := syscall.Kill(h.PID, 0)
-	return err != nil && !errors.Is(err, syscall.EPERM)
+	return !PIDAlive(h.PID)
 }
 
 // killFn sends signals to processes and groups; tests replace it to see what would be sent. startOf reads a process's
@@ -363,9 +362,6 @@ var (
 	killFn  = syscall.Kill
 	startOf = procStart
 )
-
-// leaderMargin allows for the clocks a leader's start time and a record's time are read from.
-const leaderMargin = time.Second
 
 // StartedAfter reports whether live process pid started after at (beyond leaderMargin), and whether its start time
 // could be read at all. A record a process wrote at at names a reused pid when the pid's process started after it.

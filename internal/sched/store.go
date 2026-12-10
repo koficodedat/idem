@@ -81,13 +81,8 @@ func (s Store) alive(h lock.Holder) bool {
 	return pidAlive(h.PID)
 }
 
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
+// pidAlive: the process exists and is not a zombie (lock.PIDAlive).
+func pidAlive(pid int) bool { return lock.PIDAlive(pid) }
 
 // groupAlive reports whether process group pgid still has a member.
 func groupAlive(pgid int) bool {
