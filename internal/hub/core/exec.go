@@ -12,7 +12,7 @@ import (
 // execute runs the worker for one dispatched run and hands its verdict to policy. A worker that was stopped
 // (superseded, cancelled, hub shutting down) is not listened to: the run's state already says how it ended, or
 // Start will requeue it.
-func (e *Engine) execute(ctx context.Context, run api.Run) {
+func (e *Engine) execute(ctx context.Context, run api.Run, gen uint64) {
 	v := e.runWorker(ctx, run)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -21,7 +21,10 @@ func (e *Engine) execute(ctx context.Context, run api.Run) {
 	if e.root.Err() != nil {
 		return
 	}
-	e.deliver(run.ID, &heldVerdict{v: v})
+	if e.gen[run.ID] != gen {
+		return // a newer worker was started for this run; this verdict is from an attempt that is over
+	}
+	e.deliver(run.ID, &heldVerdict{v: v, gen: gen})
 }
 
 // runWorker calls the worker. A panic becomes an error verdict: the hub outlives any one run.
@@ -36,8 +39,14 @@ func (e *Engine) runWorker(ctx context.Context, run api.Run) (v api.Verdict) {
 
 // heldVerdict is a verdict that could not be written yet. The run stays active, and so keeps its slot, and the
 // write is retried from Flush with a growing wait, until it works or the run ends another way.
+//
+// A verdict belongs to one worker (gen). It is dropped as soon as another worker is started for the run: the run was
+// requeued and dispatched again, and the old verdict says nothing about the new attempt. A verdict that was already
+// applied (the requeue is saved) is marked consumed: only the rules that follow it are retried, never the verdict.
 type heldVerdict struct {
 	v        api.Verdict
+	gen      uint64
+	consumed bool
 	attempts int
 	due      time.Time
 }
@@ -54,7 +63,16 @@ func verdictWait(attempts int) time.Duration {
 
 // deliver gives the verdict to policy. If the write fails the verdict is kept for a retry. The caller holds the lock.
 func (e *Engine) deliver(id string, h *heldVerdict) {
-	err := e.handle(policy.Finished{RunID: id, Verdict: h.v})
+	if h.gen != e.gen[id] {
+		delete(e.held, id)
+		return
+	}
+	before := e.runs[id]
+	var ev policy.Event = policy.Finished{RunID: id, Verdict: h.v}
+	if h.consumed {
+		ev = policy.Tick{}
+	}
+	err := e.handle(ev)
 	if err == nil {
 		err = e.repairRun(id)
 	}
@@ -63,9 +81,17 @@ func (e *Engine) deliver(id string, h *heldVerdict) {
 		return
 	}
 	e.report(err)
+	if after, ok := e.runs[id]; ok && (after.State != before.State || after.Attempt != before.Attempt ||
+		len(after.Requeued) != len(before.Requeued)) {
+		h.consumed = true
+	}
 	h.attempts++
 	h.due = e.now().Add(verdictWait(h.attempts))
 	e.held[id] = h
+	select { // Serve may be asleep until the outbox's next retry; this is due sooner
+	case e.wake <- struct{}{}:
+	default:
+	}
 }
 
 // repairRun redoes the post of a run that is posting. Its first try may have failed after the run file was written.

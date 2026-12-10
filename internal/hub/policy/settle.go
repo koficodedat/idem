@@ -122,6 +122,10 @@ func resolveAttached(runs []api.Run) []Decision {
 		switch {
 		case !ok || replaced(h):
 			out = append(out, Decision{Op: OpRelease, RunID: c.ID})
+		case h.Outcome == api.OutcomeNone && isHeld(c) && !isHeld(h):
+			// The run became held after it attached (a default-branch push merged into it). Someone waits on it, so
+			// it must not wait on a normal run's turn.
+			out = append(out, Decision{Op: OpRelease, RunID: c.ID})
 		case h.Outcome != api.OutcomeNone:
 			out = append(out, Decision{Op: OpFinish, RunID: c.ID, Outcome: h.Outcome, Reason: h.Reason, Detail: h.Detail})
 		}
@@ -133,6 +137,10 @@ func resolveAttached(runs []api.Run) []Decision {
 // so every remote the sha was pushed to gets its status. A push of the sha to the default branch, or one that asks
 // for the held class, makes the run held: it goes to the front and is never superseded. Nothing else changes: not
 // the id, the state or the submit time.
+//
+// A reuse run keeps its class. A pass record already covers its tree, so it posts no pending status; held would
+// make it post one over that pass. On the default branch it still is never superseded and goes to the front
+// (isHeld looks at the default-branch flag too).
 func Merge(existing, in api.Run) api.Run {
 	out := existing
 	out.Remotes = slices.Clone(existing.Remotes)
@@ -141,10 +149,16 @@ func Merge(existing, in api.Run) api.Run {
 			out.Remotes = append(out.Remotes, name)
 		}
 	}
+	out.Repo.GitHub = slices.Clone(existing.Repo.GitHub)
+	for _, g := range in.Repo.GitHub {
+		if !slices.ContainsFunc(out.Repo.GitHub, func(x api.GitHubRemote) bool { return x.Remote == g.Remote }) {
+			out.Repo.GitHub = append(out.Repo.GitHub, g)
+		}
+	}
 	if in.DefaultBranch && !existing.DefaultBranch {
 		out.DefaultBranch, out.Ref = true, in.Ref
 	}
-	if isHeld(in) {
+	if isHeld(in) && existing.Class != api.ClassReuse {
 		out.Class = api.ClassHeld
 	}
 	return out

@@ -26,6 +26,11 @@ type scenario struct {
 	sp     *hubtest.Spawner
 	eng    *core.Engine
 	ks     *hubtest.KillStore
+
+	settings policy.Settings
+	plan     func() []func() error // the steps of the afternoon
+	prepare  func()                // runs once the steps are done, before the final convergence (GitHub gets the sha)
+	verify   func(label string)    // what must hold at the end
 }
 
 var scenarioSettings = policy.Settings{Cap: 3}
@@ -36,7 +41,9 @@ func newScenario(t *testing.T, base core.Store) *scenario {
 		On(hex40("B"), hubtest.NotTested("timeout"), hubtest.Pass("b-ok")).
 		On(hex40("C"), hubtest.Fail("failed: e2e")).
 		On(hex40("H"), hubtest.Error("bump the image"))
-	return &scenario{t: t, base: base, clock: clk, gh: &hubtest.GitHub{Clock: clk}, worker: w}
+	s := &scenario{t: t, base: base, clock: clk, gh: &hubtest.GitHub{Clock: clk}, worker: w, settings: scenarioSettings}
+	s.plan, s.verify = s.steps, s.check
+	return s
 }
 
 // boot starts a new engine on the shared disk. A kill store wraps it when killAt is set.
@@ -49,7 +56,7 @@ func (s *scenario) boot(killAt int, after bool) error {
 		st = s.ks
 	}
 	s.eng = core.New(core.Options{
-		Store: st, Worker: s.worker, Poster: s.gh, Clock: s.clock, Settings: scenarioSettings, Spawn: s.sp.Spawn,
+		Store: st, Worker: s.worker, Poster: s.gh, Clock: s.clock, Settings: s.settings, Spawn: s.sp.Spawn,
 		OnError: func(err error) {
 			if !errors.Is(err, hubtest.ErrKilled) {
 				s.t.Errorf("engine reported: %v", err)
@@ -136,7 +143,7 @@ func (s *scenario) undelivered() int {
 // made and whether it died.
 func (s *scenario) play(killAt int, after bool) (writes int, died bool) {
 	s.t.Helper()
-	steps := s.steps()
+	steps := s.plan()
 	next := 0
 	if err := s.boot(killAt, after); err != nil {
 		if !errors.Is(err, hubtest.ErrKilled) {
@@ -161,6 +168,9 @@ func (s *scenario) play(killAt int, after bool) (writes int, died bool) {
 		if err := steps[next](); err != nil {
 			s.t.Fatalf("step %d after the restart: %v", next, err)
 		}
+	}
+	if s.prepare != nil {
+		s.prepare()
 	}
 	s.converge()
 	return writes, died
@@ -262,10 +272,10 @@ func TestNoKillEndsEveryRunOnce(t *testing.T) {
 }
 
 // total counts the writes of a whole first life, so the kill loop knows where to stop.
-func totalWrites(t *testing.T) int {
-	s := newScenario(t, hubtest.NewMemStore())
-	s.boot(1<<30, false)
-	for _, step := range s.steps() {
+func totalWrites(t *testing.T, mk func(*testing.T, core.Store) *scenario) int {
+	s := mk(t, hubtest.NewMemStore())
+	_ = s.boot(1<<30, false)
+	for _, step := range s.plan() {
 		if err := step(); err != nil {
 			t.Fatal(err)
 		}
@@ -273,17 +283,19 @@ func totalWrites(t *testing.T) int {
 	return s.ks.Writes()
 }
 
-func TestKillAtEveryWriteEachRunEndsOnceWithOneFinalPost(t *testing.T) {
-	total := totalWrites(t)
-	if total < 40 {
+// killAtEveryWrite plays the scenario once for each write of its first life, in both modes (the write is lost, the
+// write lands and the engine dies), and verifies the end state each time.
+func killAtEveryWrite(t *testing.T, mk func(*testing.T, core.Store) *scenario, minWrites int) {
+	total := totalWrites(t, mk)
+	if total < minWrites {
 		t.Fatalf("only %d writes: the scenario is too small to mean anything", total)
 	}
 	for _, after := range []bool{false, true} {
 		for n := 1; n <= total+2; n++ {
 			label := fmt.Sprintf("kill at write %d (write lands: %v)", n, after)
-			s := newScenario(t, hubtest.NewMemStore())
+			s := mk(t, hubtest.NewMemStore())
 			_, died := s.play(n, after)
-			s.check(label)
+			s.verify(label)
 			if n <= total && !died {
 				// A later life can make fewer writes than the first one planned; that is fine, but a kill inside
 				// the first life's range must normally land.
@@ -293,17 +305,119 @@ func TestKillAtEveryWriteEachRunEndsOnceWithOneFinalPost(t *testing.T) {
 	}
 }
 
+func TestKillAtEveryWriteEachRunEndsOnceWithOneFinalPost(t *testing.T) {
+	killAtEveryWrite(t, newScenario, 40)
+}
+
+// The second afternoon: a run is cancelled while GitHub does not know the sha yet, the sha is pushed again (a new
+// run retires the old error), merged onto a second remote, and a sha is merged onto the default branch.
+func TestKillAtEveryWriteWithCancelRepushAndMerge(t *testing.T) {
+	killAtEveryWrite(t, newMergeScenario, 25)
+}
+
 // The same on a real disk, at a few points: the files, fsync and rename are the real ones.
 func TestKillOnRealDiskAtSomeWrites(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real fsyncs are slow")
 	}
-	total := totalWrites(t)
+	total := totalWrites(t, newScenario)
 	for _, n := range []int{3, total / 3, 2 * total / 3, total - 1} {
 		for _, after := range []bool{false, true} {
 			s := newScenario(t, diskStore(t))
 			s.play(n, after)
 			s.check(fmt.Sprintf("disk, kill at write %d (lands: %v)", n, after))
 		}
+	}
+}
+
+func newMergeScenario(t *testing.T, base core.Store) *scenario {
+	clk := hubtest.NewClock(epoch)
+	gh := &hubtest.GitHub{Clock: clk, Unknown: map[string]bool{hex40("A"): true}}
+	s := &scenario{t: t, base: base, clock: clk, gh: gh, worker: hubtest.NewWorker(), settings: policy.Settings{Cap: 2}}
+	s.plan, s.verify = s.mergeSteps, s.checkMerge
+	s.prepare = func() { gh.Land(hex40("A")) }
+	return s
+}
+
+func (s *scenario) submitRun(r api.Run) func() error {
+	return func() error {
+		_, err := s.eng.Submit(r)
+		s.clock.Advance(time.Second)
+		return err
+	}
+}
+
+// cancelA cancels A's run if it has no outcome yet.
+func (s *scenario) cancelA() error {
+	for _, run := range s.eng.Runs() {
+		if run.Sha == hex40("A") && run.Outcome == api.OutcomeNone {
+			return s.eng.Cancel(run.ID)
+		}
+	}
+	return nil
+}
+
+// flushRounds flushes three times, 20 seconds apart: enough for the backoff to reach its slow rate.
+func (s *scenario) flushRounds() error {
+	for i := 0; i < 3; i++ {
+		if _, err := s.eng.Flush(context.Background()); err != nil {
+			return err
+		}
+		s.clock.Advance(20 * time.Second)
+	}
+	return s.dead()
+}
+
+func (s *scenario) runAll() error {
+	s.sp.RunAll()
+	return s.dead()
+}
+
+func (s *scenario) mergeSteps() []func() error {
+	first := twoRemotes(sub("A", "f1", "T1"), "origin")
+	return []func() error{
+		s.submitRun(first), s.cancelA, s.flushRounds, // A's error waits: GitHub does not have the sha
+		s.submitRun(first), // a new run of A: its result retires the old error
+		s.submitRun(twoRemotes(sub("A", "f1", "T1"), "mirror")),                // merged: the mirror gets a status too
+		s.submitRun(sub("X", "f2", "T9")), s.submitRun(sub("X", "main", "T9")), // merged onto the default branch
+		s.runAll, s.flushRounds,
+	}
+}
+
+// checkMerge: every run is done, and on every remote the last status of A and X is exactly one final success.
+func (s *scenario) checkMerge(label string) {
+	s.t.Helper()
+	runs, _, err := s.base.LoadRuns()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for _, r := range runs {
+		if r.State != api.StateDone {
+			s.t.Errorf("%s: run %s is %s/%s, want done", label, r.ID, r.State, r.Outcome)
+		}
+	}
+	if es, _ := s.base.ListOutbox(); len(es) != 0 {
+		s.t.Errorf("%s: %d outbox files left", label, len(es))
+	}
+	for _, tag := range []string{"A", "X"} {
+		last := map[string]api.OutboxEntry{}
+		finals := map[string]int{}
+		for _, p := range s.gh.Accepted(hex40(tag)) {
+			last[p.Repo] = p
+			if p.Final() {
+				finals[p.Repo]++
+			}
+		}
+		for repo, p := range last {
+			if !p.Final() || p.State != api.PostSuccess || finals[repo] != 1 {
+				s.t.Errorf("%s: %s on %s: last post %s %s, %d finals", label, tag, repo, p.Kind, p.State, finals[repo])
+			}
+		}
+		if want := map[string]int{"A": 2, "X": 1}[tag]; len(last) != want {
+			s.t.Errorf("%s: %s reached %d remotes, want %d", label, tag, len(last), want)
+		}
+	}
+	if s.gh.Repeats > 1 {
+		s.t.Errorf("%s: %d repeated posts", label, s.gh.Repeats)
 	}
 }

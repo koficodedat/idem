@@ -83,9 +83,42 @@ func runNewer(a, b api.OutboxEntry) bool {
 	return a.RunID > b.RunID
 }
 
-func newerRunHasAPost(e api.OutboxEntry, all []api.OutboxEntry) bool {
+// retires says whether the post of a newer run makes the older run's undelivered post pointless. The rules:
+//   - Only runs of one clone retire each other. Two clones of one GitHub repo have separate runs of the same sha, and
+//     one clone's result says nothing about the other's.
+//   - An older final success is never retired by a newer pending or error post. The sha passed; whatever the newer
+//     run says, the pass must still reach GitHub.
+//   - Otherwise the newest run wins, so an old error cannot land after a new result.
+func retires(newer, old api.OutboxEntry) bool {
+	if !runNewer(newer, old) || newer.Clone != old.Clone {
+		return false
+	}
+	isPass := old.Final() && old.State == api.PostSuccess
+	return !(isPass && (newer.State == api.PostPending || newer.State == api.PostError))
+}
+
+// shadowed says whether e is a pending or error post that a final success of the same sha and remote (from any run or
+// clone) makes wrong: an error or pending over a pass would turn a passing commit red (plan 17.3). The real poster
+// applies the same rule against statuses on GitHub; this one covers the passes the hub itself still holds.
+func shadowed(e api.OutboxEntry, all []api.OutboxEntry) bool {
+	if e.State != api.PostPending && e.State != api.PostError {
+		return false
+	}
 	for _, x := range all {
-		if runNewer(x, e) {
+		if x.RunID != e.RunID && x.Key() == e.Key() && x.Final() && x.State == api.PostSuccess {
+			return true
+		}
+	}
+	return false
+}
+
+// stale says whether e must not be sent: a newer run retires it, or a pass shadows it.
+func stale(e api.OutboxEntry, all []api.OutboxEntry) bool {
+	if shadowed(e, all) {
+		return true
+	}
+	for _, x := range all {
+		if retires(x, e) {
 			return true
 		}
 	}
@@ -111,7 +144,7 @@ func (o *Outbox) Enqueue(e api.OutboxEntry) error {
 	if !e.Final() {
 		e.Expires = now.Add(PendingTTL)
 	}
-	if newerRunHasAPost(e, existing) {
+	if stale(e, existing) {
 		if !e.Final() {
 			return nil
 		}
@@ -128,7 +161,7 @@ func (o *Outbox) Enqueue(e api.OutboxEntry) error {
 		switch {
 		case sameLine(x, e) && x.Kind.Rank() < e.Kind.Rank():
 			err = o.store.DeleteOutbox(x.ID)
-		case runNewer(e, x):
+		case retires(e, x):
 			err = o.retire(x)
 		}
 		if err != nil {
@@ -262,7 +295,7 @@ func (o *Outbox) undelivered() ([]api.OutboxEntry, error) {
 		switch {
 		case replacedBy(e, all):
 			err = o.store.DeleteOutbox(e.ID)
-		case newerRunHasAPost(e, all):
+		case stale(e, all):
 			err = o.retire(e)
 		default:
 			out = append(out, e)

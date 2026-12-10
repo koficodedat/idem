@@ -46,7 +46,7 @@ func entriesFor(run api.Run, kind api.PostKind, state api.PostState, text string
 	var out []api.OutboxEntry
 	for _, t := range to {
 		out = append(out, api.OutboxEntry{
-			ID: postID(run, kind, t), RunID: run.ID, Kind: kind, Sha: run.Sha, Tree: run.Tree, RunAt: run.Submitted,
+			ID: postID(run, kind, t), RunID: run.ID, Kind: kind, Sha: run.Sha, Tree: run.Tree, RunAt: run.Submitted, Clone: run.Repo.CommonDir,
 			Owner: t.owner, Repo: t.repo, State: state, Text: text,
 		})
 	}

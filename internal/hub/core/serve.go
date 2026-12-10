@@ -99,6 +99,7 @@ func (e *Engine) Serve(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-e.outbox.Wake():
+		case <-e.wake:
 		case <-e.o.Clock.After(waitFor(next, e.now())):
 		}
 	}

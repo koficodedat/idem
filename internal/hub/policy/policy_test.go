@@ -637,6 +637,68 @@ func TestMergeAddsRemotesAndUpgradesTheClass(t *testing.T) {
 	}
 }
 
+// A reuse run has a pass record behind it and posts no pending. A push to the default branch keeps it out of the
+// supersede rule and at the front, but must not change its class: held would queue a pending over the standing pass.
+func TestMergeKeepsTheReuseClass(t *testing.T) {
+	old := mk("a", 1, ref("f1"), class(api.ClassReuse))
+	in := mk("a2", 2, defaultBranch(), class(api.ClassReuse))
+	in.Sha = old.Sha
+	got := Merge(old, in)
+	if got.Class != api.ClassReuse || !got.DefaultBranch || got.Ref != "refs/heads/main" {
+		t.Fatalf("%+v", got)
+	}
+	held := mk("a3", 3, class(api.ClassHeld))
+	if got := Merge(old, held); got.Class != api.ClassReuse {
+		t.Fatalf("even an explicit held submit does not make a reuse run held: %+v", got)
+	}
+}
+
+func TestAReuseRunOnTheDefaultBranchGoesToTheFront(t *testing.T) {
+	runs := []api.Run{mk("n", 1, ref("a")), mk("r", 2, class(api.ClassReuse), defaultBranch())}
+	_, ds := replay(runs, Tick{}, Settings{Cap: 1})
+	if ids(ds, OpDispatch) != "r" {
+		t.Fatalf("%+v", ds)
+	}
+}
+
+func TestMergeJoinsTheGitHubRemotesWithoutRepeats(t *testing.T) {
+	old := mk("a", 1)
+	old.Repo.GitHub = []api.GitHubRemote{{Remote: "origin", Owner: "acme", Name: "alpha"}}
+	in := mk("a", 2)
+	in.Repo.GitHub = []api.GitHubRemote{
+		{Remote: "origin", Owner: "acme", Name: "alpha"},
+		{Remote: "mirror", Owner: "acme", Name: "mirror"},
+	}
+	got := Merge(old, in)
+	if len(got.Repo.GitHub) != 2 || got.Repo.GitHub[0].Remote != "origin" || got.Repo.GitHub[1].Remote != "mirror" {
+		t.Fatalf("%+v", got.Repo.GitHub)
+	}
+	if len(old.Repo.GitHub) != 1 {
+		t.Fatal("Merge changed its input")
+	}
+}
+
+// A run that became held (a default-branch push merged into it) must not keep waiting on a normal host.
+func TestAnAttachedRunThatBecameHeldIsReleased(t *testing.T) {
+	runs := []api.Run{
+		mk("host", 1, tree("T")),
+		mk("kid", 2, tree("T"), ref("f2"), attached("host"), defaultBranch()),
+	}
+	got, ds := replay(runs, Tick{}, DefaultSettings())
+	if ids(ds, OpRelease) != "kid" || get(got, "kid").AttachedTo != "" {
+		t.Fatalf("%+v", ds)
+	}
+	// And it does not attach again to the normal host.
+	if ids(ds, OpAttach) != "" {
+		t.Fatalf("%+v", ds)
+	}
+	// A held host is fine.
+	runs[0] = mk("host", 1, tree("T"), defaultBranch())
+	if _, ds := replay(runs, Tick{}, Settings{Paused: true}); ids(ds, OpRelease) != "" {
+		t.Fatalf("%+v", ds)
+	}
+}
+
 func TestMergeDoesNotAliasTheInput(t *testing.T) {
 	old := mk("a", 1)
 	old.Remotes = []string{"origin"}

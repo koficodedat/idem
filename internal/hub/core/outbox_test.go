@@ -264,10 +264,86 @@ func TestANewerRunsPostRetiresAnOlderRunsUndeliveredPosts(t *testing.T) {
 	}
 }
 
+// The rule for retiring posts, in one place:
+//   - A newer run of the same sha, in the same clone, retires the older run's undelivered posts.
+//   - But an older final success is never retired by a newer pending or error: the sha passed.
+//   - And a pending or error post of any run is dropped while a final success of the same sha and remote exists.
+func TestAnOlderSuccessIsNotRetiredByANewerPendingOrError(t *testing.T) {
+	o := newOutboxRig(t)
+	o.gh.Unknown = map[string]bool{hex40("a"): true}
+	_ = o.box.Enqueue(entry("p-old", api.PostFinal)) // success
+	_ = o.box.Enqueue(newerRun(entry("p-pending", api.PostQueued)))
+	if o.get("p-old").Delivered {
+		t.Fatal("a newer pending must not retire a pass")
+	}
+	if _, ok, _ := o.store.GetOutbox("p-pending"); ok {
+		t.Fatal("a pending over a pass of the same sha is not worth sending")
+	}
+	newErr := newerRun(entry("p-error", api.PostFinal))
+	newErr.State = api.PostError
+	_ = o.box.Enqueue(newErr)
+	if got := o.get("p-error"); !got.Delivered || got.LastError != "replaced by a newer run" {
+		t.Fatalf("an error over a pass is dropped: %+v", got)
+	}
+	if o.get("p-old").Delivered {
+		t.Fatal("a newer error must not retire a pass")
+	}
+	o.gh.Land(hex40("a"))
+	o.flush()
+	o.flush()
+	got := o.gh.Accepted(hex40("a"))
+	if len(got) != 1 || got[0].ID != "p-old" {
+		t.Fatalf("only the pass goes out: %+v", got)
+	}
+	if ids := o.box.TakeRetired(); len(ids) != 1 || ids[0] != "r-2" {
+		t.Fatalf("the run whose error was dropped must be able to end: %v", ids)
+	}
+}
+
+func TestANewerSuccessRetiresAnOlderRunsError(t *testing.T) {
+	o := newOutboxRig(t)
+	o.gh.Unknown = map[string]bool{hex40("a"): true}
+	old := entry("p-old", api.PostFinal)
+	old.State = api.PostError
+	_ = o.box.Enqueue(old)
+	_ = o.box.Enqueue(newerRun(entry("p-new", api.PostFinal))) // success
+	if !o.get("p-old").Delivered {
+		t.Fatal("the old error must not land after the new success")
+	}
+}
+
+// Two clones of one GitHub repo have runs of the same sha. A post of one clone never retires a post of the other,
+// but an error of either never goes over a pass of the same sha.
+func TestRunsOfTwoClonesDoNotRetireEachOther(t *testing.T) {
+	o := newOutboxRig(t)
+	o.gh.Unknown = map[string]bool{hex40("a"): true}
+	first := entry("p-first", api.PostFinal) // a success in clone one
+	first.Clone = "/w/alpha/.git"
+	_ = o.box.Enqueue(first)
+
+	other := newerRun(entry("p-other-final", api.PostFinal)) // a success in clone two
+	other.Clone = "/w/alpha2/.git"
+	_ = o.box.Enqueue(other)
+	if o.get("p-first").Delivered {
+		t.Fatal("clone two's result must not retire clone one's pass")
+	}
+
+	pending := newerRun(entry("p-other-pending", api.PostQueued))
+	pending.Clone = "/w/alpha2/.git"
+	_ = o.box.Enqueue(pending)
+	if _, ok, _ := o.store.GetOutbox("p-other-pending"); ok {
+		t.Fatal("a pending over a pass of the same sha is dropped")
+	}
+	if o.get("p-first").Delivered {
+		t.Fatal("still undelivered")
+	}
+}
+
 func TestAnOlderRunsPostWrittenLateIsNeverSent(t *testing.T) {
 	o := newOutboxRig(t)
 	_ = o.box.Enqueue(newerRun(entry("p-new", api.PostRunning)))
 	late := entry("p-old-final", api.PostFinal)
+	late.State = api.PostError // a pass would still land: see the test above
 	_ = o.box.Enqueue(late)
 	o.flush()
 	for _, p := range o.gh.Accepted(hex40("a")) {
