@@ -113,8 +113,9 @@ func judge(statuses []github.Status, tree string, r Rules) Verdict {
 	switch s.State {
 	case status.StatePending:
 		if n, ok := status.ParseNotice(desc); ok && n.Tree == tree && trusted {
-			return Verdict{kindPending, fmt.Sprintf("idem has not finished this commit yet (%s). "+
-				"This check fails now; idem reruns it when it posts a pass (a push run is named, not rerun: rerun it yourself then)", n.Detail)}
+			return Verdict{kindPending, fmt.Sprintf("Waiting for the local idem run (%s). This is not a failure: "+
+				"the check is red until idem has finished, and idem reruns it by itself when it posts a pass "+
+				"(a push run is named, not rerun: rerun it yourself then)", n.Detail)}
 		}
 		return Verdict{kindNone, "no idem status yet"}
 	case status.StateFailure:

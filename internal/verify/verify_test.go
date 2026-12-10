@@ -123,7 +123,7 @@ func TestRunOnMainWaitsOutAPendingWithNoMergedPR(t *testing.T) {
 	}}
 	p := params(c)
 	p.IsMain = true
-	if v := Run(context.Background(), api, p); v.Kind != Fail || !strings.Contains(v.Message, "has not finished") || c.t.Sub(t0) < 4*time.Minute {
+	if v := Run(context.Background(), api, p); v.Kind != Fail || !strings.Contains(v.Message, "Waiting for the local idem run") || c.t.Sub(t0) < 4*time.Minute {
 		t.Fatalf("%+v at +%s", v, c.t.Sub(t0))
 	}
 }

@@ -97,7 +97,7 @@ func TestDecideStatesByPosterAndTime(t *testing.T) {
 		{"trusted pending for another tree", "pending", status.FormatQueued(other, 1, ""), "koficodedat", Wait, "waiting"},
 		{"trusted pending, not an idem line", "pending", "queued", "koficodedat", Wait, "waiting"},
 		{"trusted pending, no text", "pending", "", "koficodedat", Wait, "waiting"},
-		{"trusted pending, a success line", "pending", ok(tree), "koficodedat", Fail, "has not finished"},
+		{"trusted pending, a success line", "pending", ok(tree), "koficodedat", Fail, "Waiting for the local idem run"},
 		// error fails with its description from the trusted login; it always failed, whoever posted it.
 		{"trusted not tested", "error", status.FormatNotTested(tree, "disk full"), "koficodedat", Fail, "not tested: disk full"},
 		{"trusted superseded", "error", status.FormatSuperseded(tree, "9a8b7c6"), "koficodedat", Fail, "superseded by 9a8b7c6"},
@@ -119,7 +119,7 @@ func TestDecideStatesByPosterAndTime(t *testing.T) {
 
 func TestPendingMessageSaysWhatHappensNext(t *testing.T) {
 	v := decide([]github.Status{st(1, "pending", status.FormatQueued(tree, 2, "6m"), "koficodedat", t0)})
-	for _, want := range []string{"idem has not finished this commit yet", "queued #2 · ~6m", "fails now", "reruns it when it posts a pass"} {
+	for _, want := range []string{"Waiting for the local idem run", "queued #2 · ~6m", "not a failure", "reruns it by itself when it posts a pass"} {
 		if !strings.Contains(v.Message, want) {
 			t.Errorf("message %q lacks %q", v.Message, want)
 		}
@@ -131,7 +131,7 @@ func TestPendingOrderAgainstOtherStatuses(t *testing.T) {
 	good := st(1, "success", ok(tree), "koficodedat", t0)
 	pend := st(2, "pending", status.FormatRunning(tree, 1, 2, "", "", ""), "koficodedat", t0.Add(time.Minute))
 	repaired := st(3, "success", ok(tree), "koficodedat", t0.Add(2*time.Minute))
-	expect(t, decide([]github.Status{good, pend}), Fail, "has not finished")
+	expect(t, decide([]github.Status{good, pend}), Fail, "Waiting for the local idem run")
 	expect(t, decide([]github.Status{good, pend, repaired}), Pass, "attested")
 	failed := st(4, "failure", status.Format(status.Attestation{Tree: tree, Failed: []string{"audit"}}), "koficodedat", t0.Add(3*time.Minute))
 	expect(t, decide([]github.Status{pend, failed}), Fail, "failed: audit")
@@ -144,7 +144,7 @@ func TestPendingOrderAgainstOtherStatuses(t *testing.T) {
 // GitHub logins are case-insensitive: IDEM_TRUSTED may be typed in another case than the API returns.
 func TestTrustedLoginIgnoresCase(t *testing.T) {
 	expect(t, decide([]github.Status{st(1, "success", ok(tree), "KofiCodeDat", t0)}), Pass, "attested")
-	expect(t, decide([]github.Status{st(1, "pending", status.FormatQueued(tree, 1, ""), "KOFICODEDAT", t0)}), Fail, "has not finished")
+	expect(t, decide([]github.Status{st(1, "pending", status.FormatQueued(tree, 1, ""), "KOFICODEDAT", t0)}), Fail, "Waiting for the local idem run")
 	expect(t, decide([]github.Status{st(1, "error", status.FormatCancelled(tree), "KOFICODEDAT", t0)}), Fail, "idem did not test this commit")
 }
 
@@ -183,7 +183,7 @@ func TestMainRoute(t *testing.T) {
 	expect(t, decide([]github.Status{pend}, onMain([]github.Status{st(1, "success", ok(tree), "koficodedat", t0)})), Pass, "via merged PR head ddddddd")
 	// MergedPR is nil while unknown: wait for the link, then fail with the pending.
 	expect(t, decide([]github.Status{pend}, onMain(nil)), Wait, "waiting")
-	expect(t, decide([]github.Status{pend}, onMain(nil), func(in *Input) { in.TimedOut = true }), Fail, "has not finished")
+	expect(t, decide([]github.Status{pend}, onMain(nil), func(in *Input) { in.TimedOut = true }), Fail, "Waiting for the local idem run")
 	expect(t, decide([]github.Status{pend}, onMain([]github.Status{st(1, "success", ok(other), "koficodedat", t0)})), Fail, "wasn't up to date with main")
 	// A pull_request run never uses the merged-PR route.
 	notMain := func(in *Input) {
