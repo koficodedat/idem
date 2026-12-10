@@ -58,8 +58,8 @@ func (e *Engine) line(runs []api.Run) []api.Run {
 // waits is the expected time to a verdict of every run for which the line and the metrics log say. The caller holds
 // the lock.
 func (e *Engine) waits(runs, line []api.Run) map[string]time.Duration {
-	if !e.laneOn() {
-		return nil
+	if !e.laneOn() || e.leaseOnLane() {
+		return nil // a lease that holds or waits for the lane takes a time nobody knows: no guess is shown
 	}
 	return policy.ETAs(runs, line, e.holderTurns(), e.o.Settings, e.history(), e.now())
 }
@@ -68,7 +68,7 @@ func (e *Engine) waits(runs, line []api.Run) map[string]time.Duration {
 func (e *Engine) Place(id string) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	runs := e.laneRuns()
+	runs := e.turnRuns()
 	switch {
 	case !e.o.Settings.Fair:
 		return policy.Info(runs, id).Position
@@ -83,7 +83,7 @@ func (e *Engine) Place(id string) int {
 func (e *Engine) Queue() (queued []api.Run, place map[string]int, wait map[string]time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	runs := e.laneRuns()
+	runs := e.turnRuns()
 	queued = policy.OrderAt(runs, e.o.Settings, e.now())
 	switch {
 	case !e.o.Settings.Fair:
@@ -120,12 +120,13 @@ func (e *Engine) refreshLine(own string) error {
 		return nil
 	}
 	e.forgetEnded()
-	runs := e.laneRuns()
+	runs := e.laneRuns() // the runs only: a lease's stand-in has no status to post
 	var places map[string]int
 	var waits map[string]time.Duration
 	if e.laneOn() {
-		line := e.line(runs)
-		places, waits = policy.Places(runs, line), e.waits(runs, line)
+		all := e.turnRuns() // the order the turns are given in, leases included
+		line := e.line(all)
+		places, waits = policy.Places(all, line), e.waits(all, line)
 	}
 	var ownErr error
 	fail := func(r api.Run, err error) {

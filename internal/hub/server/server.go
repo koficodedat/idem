@@ -28,6 +28,11 @@ type Engine interface {
 	Place(id string) int
 	// Queue is the waiting runs in the order they start, their places and the known expected waits.
 	Queue() (queued []api.Run, place map[string]int, wait map[string]time.Duration)
+	// AcquireLease registers a host command's lease (core.Engine.AcquireLease), or fails with core.ErrTooManyLeases; the
+	// caller closes it.
+	AcquireLease(req api.LeaseRequest, repo api.RepoRef) (*core.Lease, error)
+	// Leases lists the open leases and who asked since the hub started.
+	Leases() api.LeaseList
 }
 
 // Resolver reads the repo for a submission (internal/hub/accept.Git). Errors that a person can fix are *api.Refusal.
@@ -65,6 +70,9 @@ type Options struct {
 	// it asks for a token.
 	PageURL   string
 	PageToken bool
+	// Logf, when set, gets one line for each lease asked, granted and ended, with the holder's idem version: the log is
+	// where "which idem still asks for leases" is read from. Nil: nothing is logged.
+	Logf func(format string, args ...any)
 }
 
 // Server serves the API. Build it with New.
@@ -112,6 +120,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runs/{id}/cancel", s.cancel)
 	mux.HandleFunc("POST /v1/landed", s.landed)
 	mux.HandleFunc("POST /v1/branch-deleted", s.branchDeleted)
+	mux.HandleFunc("POST /v1/leases", s.openLease)
+	mux.HandleFunc("GET /v1/leases", s.listLeases)
 	mux.HandleFunc("GET /v1/queue", s.queue)
 	mux.HandleFunc("GET /v1/health", s.health)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

@@ -491,6 +491,25 @@ func (s Store) LiveLeases() []Lease {
 	return out
 }
 
+// HolderRecords lists the holders of the live leases and of the tickets whose waiter is alive, as their files record
+// them. It only reads: nothing is removed, however stale a file is. `idem doctor` uses it to see which idem versions
+// still write to the store.
+func (s Store) HolderRecords() []lock.Holder {
+	var out []lock.Holder
+	now := time.Now()
+	for _, f := range s.leaseFiles() {
+		if f.holder != nil && s.judge(f, now) != leaseStale {
+			out = append(out, *f.holder)
+		}
+	}
+	for _, t := range s.tickets() {
+		if t.ok && t.stale(now) == "" {
+			out = append(out, t.who)
+		}
+	}
+	return out
+}
+
 // cleanup is what a waiter clears before it waits again (design §4.8.3, "A holder that is gone"): the orphans' runs to
 // reap and the gone heavy lock holders' process groups to stop. It is done without the admit lock: a reap or a stop
 // can take seconds, and every other waiter would wait for it. The leases count until they are gone, so admission

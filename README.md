@@ -118,10 +118,19 @@ idem watch [commit|run-id]                 # one run's progress and the live log
 idem submit [commit]                       # queue a commit you did not push, or after the hub lost its state
 idem hub status                            # is it running, what is it doing, its self-checks
 idem hub logs                              # the end of its log
+idem hub leases                            # what `idem lock` and `idem run --native` hold at the hub, by idem version
 idem hub cancel <run-id|commit>            # cancel a run; the commit gets `error: cancelled: by the owner`
 ```
 
 An agent with a tool call capped at 10 minutes pushes, then runs `idem wait --timeout 9m` and runs it again on 124.
+
+**Host commands join the queue.** When a hub is running, `idem lock` and `idem run --native` ask it for a lease and
+keep it while they run, so a heavy command takes its turn in the same order as the hub's runs. The repo need not be in
+hub mode. The lease ends the moment the command's process does, however it ends. With no hub (or one that does not
+answer within 300 ms) they work as before and say nothing. If the hub restarts while a command holds a lease, the
+command keeps running and idem asks for the lease again. `idem doctor` also reads the scheduler's files and the metrics
+log and says whether the old scheduler store is `safe to remove` yet (no idem older than 0.7.0 in the last 14 days). See
+the design, §4.10.
 
 **Stop or remove it.**
 

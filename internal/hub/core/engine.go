@@ -57,6 +57,7 @@ type Engine struct {
 	root    context.Context
 
 	gate   gateState         // who holds the heavy lane and who waits for it (Settings.Fair)
+	leases leaseBook         // host commands that hold a lease (lease.go)
 	hist   policy.History    // the metrics log as the expected wait reads it
 	histAt time.Time         // when hist was read; zero before the first read
 	told   map[toldKey]*told // what each run's status lines have been told (progress.go); nil until first used
@@ -79,6 +80,7 @@ func New(o Options) *Engine {
 		wake: make(chan struct{}, 1), outbox: NewOutbox(o.Store, o.Poster, o.Clock),
 	}
 	e.outbox.OnDelivered = e.delivered
+	e.leases = leaseBook{seen: map[string]*api.LeaseSeen{}, last: map[string]time.Time{}, since: o.Clock.Now()}
 	return e
 }
 

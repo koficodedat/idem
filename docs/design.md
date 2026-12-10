@@ -1296,7 +1296,8 @@ ticket in the scheduler's store, a worker asks for a turn, and the engine grants
 waits on the push), then reuse runs (live jobs only, seconds long), then normal runs that have waited `aging` or more,
 oldest first, then the other normal runs by fair share: the repo whose last heavy turn is oldest goes next, one run per
 repo in each round, first come first served inside a repo. A repo that never had a turn goes before one that did.
-`idem queue` and the status show the place in this order. Sync runs and `idem lock` keep their own first-come tickets.
+`idem queue` and the status show the place in this order. Sync runs keep their own first-come tickets; `idem lock` and
+`idem run --native` join this order through a lease (next paragraph) when a hub answers.
 With `policy: fifo`, held runs go first and then the oldest submitted first, as in slice 1. A newer push to a branch
 supersedes the older runs of that branch that have a different tree:
 
@@ -1306,6 +1307,32 @@ supersedes the older runs of that branch that have a different tree:
 - never when the new commit has the same tree: it attaches to the existing run and takes its result (§6.3).
 
 A deleted branch drops its waiting runs the same way. `idem hub cancel` ends a run and posts `cancelled: by the owner`.
+
+**Leases.** `idem lock` and `idem run --native` (host commands, not hub runs) first ask the hub for a lease:
+`POST /v1/leases` on the socket, answered as an event stream (`queued` while a heavy lease waits, then `granted`). The
+lease lives while the connection does. A client that exits, is killed or hangs up gives the lease back at once, so no
+pid has to be checked and none can go stale. `GET /v1/leases` lists them (`idem hub leases`, and under the runs in
+`idem queue`). A heavy lease takes a turn on the same heavy lane as the hub's runs, in the same order: it counts as a
+`normal` run of its repo (the repo of its working directory, or the directory itself outside any repo), asked when it
+asked, so fair share and aging apply to it and its turn counts as its repo's last. A light lease waits for nothing. On a
+hub with no heavy lane (`policy: fifo`, or `scheduler: off`) every lease is granted at once. The request carries the
+lock name, the working directory, the lane, the memory ask, the pid and the idem version, never the command's arguments.
+The hub writes one log line for each lease asked, granted and ended, with the version, and counts the leases of each
+version since it started (`idem hub leases`; `idem doctor` notes any from an idem older than the hub).
+
+The lease adds an order and a record; it replaces nothing yet. The command still takes the exclusive `exclusive:` file
+lock, so sync runs and older binaries stay excluded, and its job still takes its ticket and lease in the scheduler's
+files (§4.8), so memory is admitted against every idem on the machine and `idem load` shows the job. A heavy lease at the
+hub is therefore one turn in front of the file ticket, the way a hub run's turn is. Because the hub orders the lane, a
+heavy `idem lock` waits for its turn even when the user's scheduler is `observe`. The hub is never required: the client
+looks for it with no `kickstart` and a 300 ms budget, the repo need not be in hub mode, and when the socket is missing or
+stale, the hub does not answer, speaks another protocol or does not know leases, the command runs on the files alone,
+unchanged and silent. If the hub drops the connection while the command runs (a restart, a self-update), the command is
+never stopped: the client asks for the lease again in the background, once a second and then slower, says so once on
+stderr, and keeps asking until it is released. A heavy lease asked again after a restart queues behind whatever the new
+hub granted in the meantime, so the command and another may overlap for a while; the files still count both. A wait that
+loses its hub before the grant falls back to the file queue, with one line on stderr. Leases are not stored: a restarted
+hub has none until the holders ask again.
 
 **Requeue.** A run that is not tested is put back in the queue once for each reason, keeping its place (its first submit
 time). If the same reason comes back, the run ends as `error` `not tested: <reason>`. A hub restart puts its working
@@ -1356,6 +1383,7 @@ Docker socket. State files are 0600.
 | `idem hub install [--binary path]` | Writes the service file and prints the command that loads it. Does not run it. |
 | `idem hub start` · `stop` · `restart [--now]` | Start the hub and wait until it answers · SIGTERM, wait up to 15 s for working runs, and the service manager starts it again · the same, or with `--now` kill it at once (working runs requeue). |
 | `idem hub status` · `logs` | Whether it runs, its version, its counts and self-checks · the end of its log. |
+| `idem hub leases [--json]` | The leases host commands hold or wait for, with the idem version of each, and how many leases each version asked for since the hub started. |
 | `idem hub uninstall [--remove-file]` | Prints the command that unloads the hub; with the flag, also deletes the service file. |
 | `idem hub add [--repo dir]` · `remove` | Put a repo in hub mode (`git config idem.hub true`) · take it out. |
 | `idem hub cancel <run-id\|commit>` | Cancel the newest live run of a commit. |
@@ -1369,9 +1397,22 @@ cancelled or superseded, and 124 when its own `--timeout` ended first (the run g
 finished run returns at once. With no `--timeout` it waits as long as it takes; an agent whose tool call is capped at
 10 minutes passes `--timeout 9m`. A held push exits 0, 1 or 3 by the same rules.
 
-**Not built yet.** The pieces below are planned and do not exist: native runs and `idem lock` as hub clients (they still
-use the lease store, and the hub is one more participant in it); remote workers; reaching the run page from another
-device.
+**Not built yet.** The pieces below are planned and do not exist: removing the scheduler's tickets, `admit.lock`,
+`last-admit*`, presample sharing and the 0.3 lease reading, which waits until no idem older than 0.7.0 has used the
+files for 14 days. The hub cannot see that: idem 0.4 to 0.6 never ask it for a lease, so the lease counts above (which
+also begin again when the hub restarts) miss exactly the binaries that matter. `idem doctor` reads it from the files
+instead, read-only: the idem version on each job line of the metrics log for the last 14 days, and the version on the
+lease, ticket and lock records that are alive now (a record with no version comes from an idem older than the field).
+It prints the oldest idem seen with its count and a line `safe to remove the old store: yes` or `no`; that line is the
+gate for removing the store. Nothing to read counts as no. Remote workers; reaching the run page from another device.
+
+The hub keeps its lease memory bounded. At most 128 leases are open; a request past that gets 429 and the command uses
+the files, as with no hub. The last-turn time of each repo and the count of each idem version are kept for 14 days, at
+most 256 of each. A directory the hub has not seen counts as having had its turn when it first asked, so asking from a
+new directory each time buys no better place in line. The wait for a lease is bounded like any queue wait: under
+`scheduler: enforce` by `limits.queue` (exit 3 when it runs out), in `observe` by `limits.queue` or 15 minutes and then
+the file path. Places and expected waits shown for runs count the waiting leases, in the order the turns are given, and
+no wait is guessed while a lease holds or waits for the lane.
 
 See §2 for the push flow, §4.8 for admission, §7.3 for how verify reads `pending` and `error`.
 

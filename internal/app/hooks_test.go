@@ -119,6 +119,8 @@ func setupEnv(t *testing.T, gh *fakeGitHub, withIdem bool) *env {
 		path = filepath.Dir(idemBin) + ":" + path
 	}
 	e.vars = []string{"PATH=" + path, "GH_TOKEN=test-token", "XDG_STATE_HOME=" + filepath.Join(tmp, "state"),
+		// No hub here, and never the real one: `idem run --native` and `idem lock` look for a hub socket in this directory.
+		"IDEM_STATE_DIR=" + filepath.Join(tmp, "hub"),
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}
 	if gh != nil {
 		e.vars = append(e.vars, "IDEM_GITHUB_API="+gh.srv.URL)

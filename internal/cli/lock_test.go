@@ -306,7 +306,15 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(Execute(args, os.Stdout, os.Stderr))
 	}
-	os.Exit(m.Run())
+	// `idem lock` and `idem run --native` look for the hub's socket in the state directory. No test may reach the real hub.
+	dir, err := os.MkdirTemp("", "idem-cli-state-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("IDEM_STATE_DIR", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // Design §4.8.3, §4.8.7: an `idem lock --heavy` killed outright (SIGKILL: no cleanup) leaves its command's process

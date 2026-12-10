@@ -70,7 +70,7 @@ func newHubWith(env hubEnv) *cobra.Command {
 	cmd.AddCommand(
 		hubRunCmd(env), hubInstallCmd(env), hubUninstallCmd(env),
 		hubStartCmd(env), hubStopCmd(env), hubRestartCmd(env),
-		hubStatusCmd(), hubLogsCmd(),
+		hubStatusCmd(), hubLogsCmd(), hubLeasesCmd(),
 		hubAddCmd(), hubRemoveCmd(), hubCancelCmd(),
 	)
 	return cmd

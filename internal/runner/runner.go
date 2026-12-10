@@ -30,6 +30,7 @@ import (
 	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/ui"
 	"github.com/koficodedat/idem/internal/userconfig"
+	"github.com/koficodedat/idem/internal/version"
 )
 
 // LabelInputs is the image label naming the inputs hash it was built from (design §8).
@@ -528,7 +529,7 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 	defer logf.Close()
 	waitStart := time.Now() // a job the run's end keeps from starting waited from here
 	if job.Exclusive != "" {
-		me := lock.Holder{PID: os.Getpid(), RunID: o.RunID, Repo: filepath.Base(o.Repo.Dir), Sha: o.Sha, Job: job.Name}
+		me := lock.Holder{PID: os.Getpid(), RunID: o.RunID, Repo: filepath.Base(o.Repo.Dir), Sha: o.Sha, Job: job.Name, Version: version.Version}
 		lstart := time.Now()
 		var lwhy string
 		// No run clock (a target's session): its own clock leaves the wait out, so limits.queue bounds it in observe

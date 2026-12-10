@@ -19,14 +19,17 @@ import (
 
 // Holder is what a lock file records.
 type Holder struct {
-	PID   int       `json:"pid"`
-	PGID  int       `json:"pgid,omitempty"` // a host command's process group (idem lock), alive while it is
-	RunID string    `json:"run"`
-	Nonce string    `json:"nonce"` // unique per acquisition: release removes only its own lock
-	Repo  string    `json:"repo"`
-	Sha   string    `json:"sha"`
-	Job   string    `json:"job,omitempty"` // the scheduler's lease and ticket holders name their job (design §4.8)
-	Since time.Time `json:"since"`
+	PID   int    `json:"pid"`
+	PGID  int    `json:"pgid,omitempty"` // a host command's process group (idem lock), alive while it is
+	RunID string `json:"run"`
+	Nonce string `json:"nonce"` // unique per acquisition: release removes only its own lock
+	Repo  string `json:"repo"`
+	Sha   string `json:"sha"`
+	Job   string `json:"job,omitempty"` // the scheduler's lease and ticket holders name their job (design §4.8)
+	// Version is the idem release that wrote the record. A record without one comes from an idem older than this field:
+	// `idem doctor` reads that to say whether the old scheduler store can go (hub plan 12.1). Nothing else reads it.
+	Version string    `json:"version,omitempty"`
+	Since   time.Time `json:"since"`
 	// Heavy marks an `idem lock --heavy` holder: its lock lives only while its idem does, since the command's
 	// timeout dies with idem, and a waiter stops the group it leaves (design §4.8.7). Set on lock files only.
 	Heavy bool `json:"heavy,omitempty"`

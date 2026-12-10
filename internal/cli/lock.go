@@ -151,7 +151,7 @@ func newLock() *cobra.Command {
 			child.Stdin, child.Stdout, child.Stderr = os.Stdin, cmd.OutOrStdout(), cmd.ErrOrStderr()
 			child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			// A plain lock takes the light lane, --heavy the heavy one (design §4.8.7); neither learns it from history.
-			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd), Heavy: opts.Heavy}
+			me := lock.Holder{PID: os.Getpid(), RunID: NewRunID(), Repo: filepath.Base(wd), Heavy: opts.Heavy, Version: version.Version}
 			job := &config.Job{Name: name, Heavy: &opts.Heavy}
 			if cmd.Flags().Changed("cpu") || cmd.Flags().Changed("mem") {
 				w := &config.Weight{Mem: load.DefaultWeight.Mem}
@@ -184,6 +184,11 @@ func newLock() *cobra.Command {
 			mon := app.NewMonitor(app.MonitorSpec{StateDir: stateDir, Repo: me.Repo, RunID: me.RunID, Version: version.Version,
 				Alive: HolderAlive(&docker.CLI{}), Now: time.Now, ReapRun: reap})
 			mon.Sha = ""
+			// With a hub answering, the command takes its turn from the hub's order; the scheduler's files still count it
+			// and the exclusive lock above still excludes sync runs and older idem binaries. No hub: nothing changes.
+			if mon.Enabled() {
+				mon.Leaser = hubLeaser(ctx, "lock", wd, cmd.ErrOrStderr())
+			}
 			mon.Start()
 			defer mon.Stop()
 			slot, err := mon.Enter(ctx, job, true, func(why string) { fmt.Fprintln(cmd.ErrOrStderr(), "idem: waiting for the machine: "+why) })
