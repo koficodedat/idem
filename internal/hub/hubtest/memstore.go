@@ -124,6 +124,22 @@ func (m *MemStore) ListOutbox() ([]api.OutboxEntry, error) {
 	return out, nil
 }
 
+// DeleteRun removes a run, like store.Store.DeleteRun.
+func (m *MemStore) DeleteRun(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.runs, id)
+	return nil
+}
+
+// DeleteEvents removes a run's event log, like store.Store.DeleteEvents.
+func (m *MemStore) DeleteEvents(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.events, id)
+	return nil
+}
+
 func (m *MemStore) DeleteOutbox(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

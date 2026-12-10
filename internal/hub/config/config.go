@@ -1,0 +1,196 @@
+// Package config reads the hub's settings, ~/.config/idem/hub.yml (plan 9). They live apart from config.yml because
+// 0.4 reads that file strictly and, on a key it does not know, silently runs on the defaults. This loader reports
+// every unknown key and the hub refuses to start on it.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/koficodedat/idem/internal/hub/paths"
+	"github.com/koficodedat/idem/internal/hub/policy"
+)
+
+// Limits and names.
+const (
+	DefaultConcurrency = policy.DefaultCap
+	MaxConcurrency     = 64
+	DefaultKeepDays    = 14
+	MaxKeepDays        = 3650
+	PolicyFIFO         = "fifo"
+)
+
+// Config is the parsed hub.yml.
+type Config struct {
+	KeepRunning bool   // a newer push does not interrupt a run that already started
+	Notify      bool   // a macOS notification at the end of a run
+	Concurrency int    // runs the hub works on at once
+	Policy      string // "fifo" in slice 1
+	KeepDays    int    // finished runs older than this are forgotten (run files and event logs)
+}
+
+// Defaults is the config of a machine with no file.
+func Defaults() Config {
+	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFIFO, KeepDays: DefaultKeepDays}
+}
+
+// Settings turns the config into the knobs the engine takes.
+func (c Config) Settings() policy.Settings {
+	return policy.Settings{Cap: c.Concurrency, KeepRunning: c.KeepRunning}
+}
+
+var knownKeys = []string{"concurrency", "keep-days", "keep-running", "notify", "policy"}
+
+// Parse decodes strictly. A key left out takes its default; a key that is not known, or a value of the wrong kind,
+// is an error that names it.
+func Parse(data []byte) (Config, error) {
+	c := Defaults()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		if errors.Is(err, io.EOF) { // empty, or only comments
+			return c, nil
+		}
+		return Config{}, err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return Config{}, err
+		}
+		return Config{}, fmt.Errorf("line %d: only one YAML document is allowed", extra.Line)
+	}
+	if err := checkKeys(m); err != nil {
+		return Config{}, err
+	}
+	return apply(c, m)
+}
+
+func checkKeys(m map[string]any) error {
+	var unknown []string
+	for k := range m {
+		if !isKnown(k) {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	return fmt.Errorf("unknown key %s (known keys: %s)", strings.Join(unknown, ", "), strings.Join(knownKeys, ", "))
+}
+
+func isKnown(k string) bool {
+	for _, n := range knownKeys {
+		if n == k {
+			return true
+		}
+	}
+	return false
+}
+
+func apply(c Config, m map[string]any) (Config, error) {
+	for _, f := range []struct {
+		key string
+		set func(any) error
+	}{
+		{"keep-running", func(v any) error { return setBool(&c.KeepRunning, v) }},
+		{"notify", func(v any) error { return setBool(&c.Notify, v) }},
+		{"concurrency", func(v any) error { return setConcurrency(&c.Concurrency, v) }},
+		{"policy", func(v any) error { return setPolicy(&c.Policy, v) }},
+		{"keep-days", func(v any) error { return setKeepDays(&c.KeepDays, v) }},
+	} {
+		v, ok := m[f.key]
+		if !ok {
+			continue
+		}
+		if err := f.set(v); err != nil {
+			return Config{}, fmt.Errorf("%s: %w", f.key, err)
+		}
+	}
+	return c, nil
+}
+
+func setBool(dst *bool, v any) error {
+	b, ok := v.(bool)
+	if !ok {
+		return fmt.Errorf("%v is not true or false", v)
+	}
+	*dst = b
+	return nil
+}
+
+func setConcurrency(dst *int, v any) error {
+	n, ok := v.(int)
+	if !ok {
+		return fmt.Errorf("%v is not a whole number between 1 and %d", v, MaxConcurrency)
+	}
+	if n < 1 || n > MaxConcurrency {
+		return fmt.Errorf("%d is not between 1 and %d", n, MaxConcurrency)
+	}
+	*dst = n
+	return nil
+}
+
+func setKeepDays(dst *int, v any) error {
+	n, ok := v.(int)
+	if !ok || n < 1 || n > MaxKeepDays {
+		return fmt.Errorf("%v is not a whole number of days between 1 and %d", v, MaxKeepDays)
+	}
+	*dst = n
+	return nil
+}
+
+func setPolicy(dst *string, v any) error {
+	s, ok := v.(string)
+	if !ok || s != PolicyFIFO {
+		return fmt.Errorf("%v is not supported; only %q exists", v, PolicyFIFO)
+	}
+	*dst = s
+	return nil
+}
+
+// Load reads the file at path. A file that does not exist is the defaults; any other error is an error, and it names
+// the file.
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Defaults(), nil
+		}
+		return Config{}, err
+	}
+	c, err := Parse(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Path is hub.yml: $IDEM_CONFIG_DIR/hub.yml, else ~/.config/idem/hub.yml. It does not follow XDG_CONFIG_HOME, which
+// launchd does not set.
+func Path() (string, error) {
+	dir, err := paths.ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "hub.yml"), nil
+}
+
+// LoadDefault loads the config at Path().
+func LoadDefault() (Config, error) {
+	p, err := Path()
+	if err != nil {
+		return Config{}, err
+	}
+	return Load(p)
+}

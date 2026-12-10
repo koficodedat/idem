@@ -231,6 +231,15 @@ func (e *Engine) BranchDeleted(commonDir, ref string) error {
 	return e.handle(policy.BranchDeleted{CommonDir: commonDir, Ref: ref})
 }
 
+// Pause stops the engine from starting any more runs. Runs that already hold a worker finish, and submissions are
+// still accepted and kept on disk. The hub calls it when it drains before an exit; there is no way back, because the
+// next hub starts fresh.
+func (e *Engine) Pause() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.o.Settings.Paused = true
+}
+
 // Health counts runs by state and the posts still to deliver.
 func (e *Engine) Health() api.Health {
 	e.mu.Lock()

@@ -343,6 +343,25 @@ func TestDeleteRun(t *testing.T) {
 	}
 }
 
+func TestDeleteEvents(t *testing.T) {
+	s, _ := open(t)
+	if err := s.AppendEvent(api.Event{RunID: "r-1", Kind: api.EventNote, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteEvents("r-1"); err != nil {
+		t.Fatal(err)
+	}
+	if evs, err := s.Events("r-1"); err != nil || len(evs) != 0 {
+		t.Errorf("events after delete: %v, %v", evs, err)
+	}
+	if err := s.DeleteEvents("r-1"); err != nil {
+		t.Errorf("deleting a log that is not there is not an error: %v", err)
+	}
+	if err := s.DeleteEvents("../x"); err == nil {
+		t.Error("an unsafe id must be refused")
+	}
+}
+
 func TestNewRunIDFormat(t *testing.T) {
 	at := time.Date(2026, 12, 8, 14, 15, 2, 0, time.FixedZone("x", 3600))
 	id, err := NewRunID(at, "3F1C2AB9999999999999999999999999999999999")
