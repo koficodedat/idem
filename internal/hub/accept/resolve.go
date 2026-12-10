@@ -39,10 +39,7 @@ func (Git) CommonDir(_ context.Context, path string) (string, error) {
 
 // registered reports whether the repo's own config sets idem.hub=true. Global and system config do not count: one
 // stray setting there must not register every repo on the machine.
-func registered(r *idemgit.Repo) bool {
-	v, err := r.Run("config", "--file", filepath.Join(r.CommonDir, "config"), "--get", "idem.hub")
-	return err == nil && strings.EqualFold(v, "true")
-}
+func registered(r *idemgit.Repo) bool { return r.CommonConfigTrue("idem.hub") }
 
 // Resolve turns a request into a run with the repo facts filled in. It refuses, with an *api.Refusal, a repo that is
 // not a checkout, is not registered, or does not have the commit.

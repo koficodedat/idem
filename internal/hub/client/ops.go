@@ -62,7 +62,12 @@ func (c *Client) Health(ctx context.Context) (api.Health, error) {
 
 // Landed tells the hub the push of sha reached GitHub, so its waiting statuses may go.
 func (c *Client) Landed(ctx context.Context, sha string) error {
-	return c.call(ctx, "POST", "/v1/landed", api.LandedRequest{Sha: sha}, nil)
+	return c.LandedOn(ctx, "", sha)
+}
+
+// LandedOn is Landed that also names the remote whose tracking ref moved.
+func (c *Client) LandedOn(ctx context.Context, remote, sha string) error {
+	return c.call(ctx, "POST", "/v1/landed", api.LandedRequest{Sha: sha, Remote: remote}, nil)
 }
 
 // BranchDeleted tells the hub a branch was deleted from the repo at repoPath.

@@ -45,6 +45,9 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 		fmt.Fprintf(a.Out, "idem: reading the pushed refs: %v\n", err)
 		return HookRefused
 	}
+	if a.HubMode() {
+		return a.prePushHub(ctx, remote, git.ParsePrePush(string(data)))
+	}
 	head, err := a.Repo.Head()
 	if err != nil {
 		fmt.Fprintf(a.Out, "idem: %v\n", err)
@@ -59,10 +62,7 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 		return HookOK // tags and deletions are not gated
 	}
 	_, _, onGitHub := a.Repo.RemoteRepo(remote)
-	named := false
-	for _, r := range a.Remotes() {
-		named = named || r == remote
-	}
+	named := a.namedRemote(remote)
 	scanRemote := remote
 	if !named {
 		scanRemote = "" // a bare URL has no remote-tracking refs: scan against the remote sha or the whole history
@@ -100,7 +100,7 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	case out == nil || runner.IsPrecondition(err):
 		// Nothing ran (unpinned image, no image for this platform, idem too old, Docker failing at setup…):
 		// nothing is recorded or posted, so another machine's valid status is never overwritten.
-		a.View.Footer("idem: " + err.Error() + "; the push is cancelled (nothing ran)")
+		a.View.Footer(refusedFooter(err))
 		return HookRefused
 	}
 	res := out.Result
@@ -133,6 +133,12 @@ func (a *App) PrePush(ctx context.Context, remote string, stdin io.Reader) int {
 	}
 	a.View.Footer(foot)
 	return HookOK
+}
+
+// refusedFooter is the line for a push that cannot be gated at all (a broken or too-new config, a submodule): the
+// sync gate and the hub's validator both say it this way.
+func refusedFooter(err error) string {
+	return "idem: " + err.Error() + "; the push is cancelled (nothing ran)"
 }
 
 func appendUnique(list []string, s string) []string {
@@ -179,6 +185,7 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 			continue
 		}
 		seen[m.remote+" "+m.sha] = true
+		a.nudgeLanded(ctx, m.remote, m.sha)
 		// Cheapest checks first: this hook also runs on fetches.
 		if latest, err := a.Store.LatestFull(m.sha); err != nil || latest == nil || !latest.OK {
 			continue // nothing this machine can vouch for: quiet

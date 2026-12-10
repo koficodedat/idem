@@ -1,0 +1,92 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/runview"
+)
+
+func newQueue() *cobra.Command {
+	var asJSON bool
+	c := &cobra.Command{
+		Use:   "queue",
+		Short: "Show the hub's running and waiting runs",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, err := connectHub(cmd.Context())
+			if err != nil {
+				return err
+			}
+			q, err := c.Queue(cmd.Context())
+			if err != nil {
+				return hubError(err)
+			}
+			if asJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(q)
+			}
+			return printQueue(cmd.OutOrStdout(), q, time.Now())
+		},
+	}
+	c.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	return c
+}
+
+// printQueue writes the running runs, then the waiting ones in the order they will start, then the post backlog.
+func printQueue(w io.Writer, q api.Queue, now time.Time) error {
+	if len(q.Running) == 0 && len(q.Queued) == 0 {
+		fmt.Fprintln(w, "nothing is running or waiting")
+	}
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	if len(q.Running) > 0 {
+		fmt.Fprintln(tw, "RUNNING\tREPO\tCOMMIT\tBRANCH\tSTATE\tCLASS\tFOR")
+		for _, r := range q.Running {
+			fmt.Fprintf(tw, "\t%s\t%s\t%s\t%s\t%s\t%s\n", repoName(r), runview.Short(r.Sha), r.Branch(), r.State, r.Class, age(now, started(r)))
+		}
+	}
+	if len(q.Queued) > 0 {
+		fmt.Fprintln(tw, "QUEUED\tREPO\tCOMMIT\tBRANCH\tCLASS\tWAITING\tAHEAD")
+		for i, r := range q.Queued {
+			fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%d queued, %d running\n", i+1, repoName(r), runview.Short(r.Sha), r.Branch(), r.Class, age(now, r.Submitted), i, len(q.Running))
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if q.Outbox > 0 {
+		fmt.Fprintf(w, "%d status post(s) waiting to reach GitHub\n", q.Outbox)
+	}
+	return nil
+}
+
+func repoName(r api.Run) string {
+	if r.Repo.Name != "" {
+		return r.Repo.Name
+	}
+	return "-"
+}
+
+// started is when a run began, or when it was submitted if it has not reached running yet.
+func started(r api.Run) time.Time {
+	if !r.Started.IsZero() {
+		return r.Started
+	}
+	return r.Submitted
+}
+
+// age is how long ago t was, to the second; a time in the future (the clock stepped) reads as 0s.
+func age(now, t time.Time) string {
+	d := now.Sub(t).Round(time.Second)
+	if d < 0 || t.IsZero() {
+		d = 0
+	}
+	return d.String()
+}

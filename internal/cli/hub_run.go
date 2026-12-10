@@ -68,7 +68,7 @@ func hubRunCmd(env hubEnv) *cobra.Command {
 			defer stop()
 			o := daemon.Options{
 				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster,
-				Resolver: accept.Git{}, Validator: parts.Validator, Pins: accept.New(),
+				Resolver: accept.Git{}, Validator: hubValidator(parts.Validator), Pins: accept.New(),
 				Version: version.Version, Checks: parts.Checks, Log: cmd.ErrOrStderr(),
 			}
 			if exe, err := env.Exe(); err == nil {

@@ -174,6 +174,9 @@ func doctorChecks(ctx context.Context, a *app.App, pull bool, cmd *cobra.Command
 			add(true, "remote "+r+" is not on GitHub: pushes there run the gates but post no status", "", "")
 		}
 	}
+	if a.HubEnabled() {
+		out = append(out, hubChecks(ctx, defaultHubDoctorEnv(a.Repo.Dir))...)
+	}
 	return out
 }
 

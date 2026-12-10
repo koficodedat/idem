@@ -27,7 +27,8 @@ type SubmitResponse struct {
 
 // LandedRequest is the body of POST /v1/landed: the push of Sha reached GitHub, so waiting posts may go.
 type LandedRequest struct {
-	Sha string `json:"sha"`
+	Sha    string `json:"sha"`
+	Remote string `json:"remote,omitempty"` // the remote whose tracking ref moved; informational
 }
 
 // BranchDeletedRequest is the body of POST /v1/branch-deleted.

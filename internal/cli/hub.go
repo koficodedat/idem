@@ -1,18 +1,15 @@
 package cli
 
 import (
-	"context"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/koficodedat/idem/internal/hub/client"
+	"github.com/koficodedat/idem/internal/hub/connect"
 	"github.com/koficodedat/idem/internal/hub/paths"
 	"github.com/koficodedat/idem/internal/hub/service"
 )
@@ -44,7 +41,7 @@ func defaultHubEnv() hubEnv {
 	home, _ := os.UserHomeDir()
 	return hubEnv{
 		GOOS: runtime.GOOS, Home: home, UID: os.Getuid(), TmpDir: os.TempDir(),
-		Exe: os.Executable, Eval: filepath.EvalSymlinks, Runner: execRunner{},
+		Exe: os.Executable, Eval: filepath.EvalSymlinks, Runner: connect.ExecRunner{},
 	}
 }
 
@@ -61,21 +58,6 @@ func clientOptions() (client.Options, string, error) {
 	return client.Options{Socket: paths.Socket(dir)}, dir, nil
 }
 
-// execRunner runs real commands. Only `idem hub start|stop|restart` use it, and only with the service manager's
-// own commands.
-type execRunner struct{}
-
-func (execRunner) Run(ctx context.Context, name string, args ...string) error {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	if err != nil {
-		if msg := strings.TrimSpace(string(out)); msg != "" {
-			return fmt.Errorf("%w: %s", err, msg)
-		}
-		return err
-	}
-	return nil
-}
-
 func newHub() *cobra.Command { return newHubWith(defaultHubEnv()) }
 
 func newHubWith(env hubEnv) *cobra.Command {
@@ -89,7 +71,7 @@ func newHubWith(env hubEnv) *cobra.Command {
 		hubRunCmd(env), hubInstallCmd(env), hubUninstallCmd(env),
 		hubStartCmd(env), hubStopCmd(env), hubRestartCmd(env),
 		hubStatusCmd(), hubLogsCmd(),
-		hubAddCmd(), hubRemoveCmd(),
+		hubAddCmd(), hubRemoveCmd(), hubCancelCmd(),
 	)
 	return cmd
 }
