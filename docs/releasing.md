@@ -46,6 +46,31 @@ in CI. The `setup` and `verify` actions pin each version's binary checksums, so 
 
 4. **Check.** `brew install koficodedat/tap/idem && idem version`, and on a repo: `idem doctor`.
 
+## The hub
+
+**After a release.** Check the service file: `idem doctor` in a repo that uses the hub says what the file runs and
+whether that idem is there. It must name the installed idem (the Homebrew symlink), not a build. The hub restarts
+itself after `brew upgrade`: it sees its executable replaced, finishes its working runs, and the service manager starts
+the new version. `idem hub status` shows the version it runs. If a release changes the service file, `idem hub install`
+rewrites it, and the owner runs the printed command again.
+
+**Soak list.** Before a release that changes the hub, run these on a machine with real Docker, with the hub started
+as the service (not in a terminal), and read `idem hub logs` and `idem queue` after each. Each must end with every
+commit holding a final status (never a forgotten `pending`) and no leftover containers or volumes.
+
+- `kill -9` the hub in the middle of a run. The service manager restarts it; the run requeues and finishes.
+- `pmset sleepnow` in the middle of a run, then wake. The run goes on; posts retry.
+- Quit Docker in the middle of a run. The job is not tested and requeues; start Docker and it finishes.
+- `brew upgrade` with a run in flight. The old hub finishes the run, the new one starts and keeps the queue.
+- Two pushes of one branch 10 s apart. The first run ends `cancelled: superseded by <sha>` and the second runs.
+- Delete the branch before its run starts. The queued run is dropped.
+- Turn the network off while a status posts, then on. The post waits in the outbox and goes out.
+- Three repos pushing at once. Every run gets its verdict; the heavy lane still runs one job at a time.
+- Leave the hub idle for 72 hours. Its memory and open file descriptors grow by less than 10%.
+
+Use `IDEM_STATE_DIR` when you test a build, so a development hub never shares the real hub's state, and do not point
+the service file at a build.
+
 ## The machine scheduler
 
 `scheduler: observe` is the default; `enforce` is implemented but opt-in (design §4.8.8). Before tagging a

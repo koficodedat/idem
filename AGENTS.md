@@ -34,7 +34,9 @@ make test-docker # integration tests that need a Docker-API runtime
 ## Fixed decisions
 
 - Design §12 (roadmap after v0) does not change without the owner.
-- Scheduler (design §4.8): daemonless; observe by default and measure before enforcing; memory, swap and memory
+- Hub (design §4.10): one local hub per machine (launchd agent) whose durable queue orders runs; the synchronous
+  hook stays indefinitely as a per-repo mode and an escape (owner approved 2026-12-08).
+- Scheduler (design §4.8): observe by default and measure before enforcing; memory, swap and memory
   pressure from outside idem count as "other" in admission; CPU load from outside idem is recorded and never delays
   a job; heavy jobs wait in one FIFO across the machine and run one at a time on a workstation (`heavy-lane: 1`;
   more only on a machine that runs nothing else, with the owner's say-so); 85% ceiling (each pool's memory, and a heavy
@@ -62,6 +64,10 @@ whoever sets this up:
 - **A way out that does not need a fix first.** If the released idem is broken for this repo, the escape is
   `scheduler: observe` or `off` in `~/.config/idem/config.yml`, or `--no-verify` with the owner's say-so (never on
   an agent's own judgment). Say so in the PR that adds the gate.
+- **The hub for this repo runs the Homebrew build, never the branch under test.** Its service file names the installed
+  idem, and `idem hub install` refuses a build from a temp or go-build directory. A hub started to test a branch is a
+  development hub: it sets `IDEM_STATE_DIR` (and `IDEM_CONFIG_DIR` if it reads a `hub.yml`) so it cannot touch the
+  real hub's queue, socket or lock.
 - **Needs language support first.** `idem init` only knows pnpm repos, so a Go gate image and workflow are written
   by hand until `init` has language profiles (Go, Rust, others). Design the profile mechanism before hand-writing
   a Go setup that every later language would copy.
