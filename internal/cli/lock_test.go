@@ -377,7 +377,8 @@ func TestKilledHeavyHolderFreesTheSlot(t *testing.T) {
 	// A killed group stays signalable until its new parent (init) reaps it, which is not instant on macOS.
 	gone := false
 	for deadline := time.Now().Add(30 * time.Second); !gone && time.Now().Before(deadline); {
-		if gone = syscall.Kill(-pgid, 0) != nil; !gone {
+		// The group's leader is the command (sh execs sleep). A zombie is dead but may stay signalable for long.
+		if gone = !lock.PIDAlive(pgid); !gone {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
