@@ -10,11 +10,12 @@ import (
 // startKnown: procStart reads a live process's start time here, so an unknown one means the process is gone.
 const startKnown = true
 
-// leaderMargin allows for the clocks a start time and a record's time are read from. A Linux start time is derived
-// (the boot time plus ticks since boot), and the boot time is only as steady as the wall clock it was read against: the
-// first read is kept (bootClock), and this margin covers the wall clock's drift before it and the 1-second grain of
-// btime, though not a step of minutes.
-const leaderMargin = 5 * time.Second
+// startMargin is how far after a record a process may have started and still count as the one that wrote it
+// (StartedAfter). A Linux start time is derived (the boot time plus ticks since boot), and the boot time is only as
+// steady as the wall clock it was read against: the first read is kept (bootClock), and this margin covers the wall
+// clock's drift before it and the 1-second grain of btime, though not a step of minutes. Only a stale-lock judgment
+// reads it: OwnsGroup, which decides whether to signal a group, keeps the tighter leaderMargin.
+const startMargin = 5 * time.Second
 
 var boot = &bootClock{read: bootTime}
 

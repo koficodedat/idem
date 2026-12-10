@@ -71,10 +71,10 @@ func TestAProcessStartedWithinTheMarginIsNotAfter(t *testing.T) {
 	start := time.Now()
 	startOf = func(int) (time.Time, bool) { return start, true }
 	defer func() { startOf = old }()
-	if after, known := StartedAfter(1, start.Add(-leaderMargin/2)); !known || after {
+	if after, known := StartedAfter(1, start.Add(-startMargin/2)); !known || after {
 		t.Errorf("started half a margin after the record: after %v known %v", after, known)
 	}
-	if after, _ := StartedAfter(1, start.Add(-leaderMargin-time.Second)); !after {
+	if after, _ := StartedAfter(1, start.Add(-startMargin-time.Second)); !after {
 		t.Error("started well after the record: not after")
 	}
 }
