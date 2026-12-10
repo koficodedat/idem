@@ -266,7 +266,9 @@ s_heldfail() {
 	push alpha1 main
 	check "the push was refused" test "$PUSH_RC" -ne 0
 	check "the remote's default branch did not move" eq "$(git -C "$W/o/alpha1.git" rev-parse refs/heads/main)" "$before"
-	check "GitHub got a failure" eq "$(gh_posts alpha1 "$SHA" failure)" 1
+	sleep 3
+	# The refused commit never reaches the remote, so GitHub answers 422 (no such commit): the hub tried and keeps the post.
+	check "the hub tried to post a failure" test "$(grep -cF "\"repo\":\"alpha/alpha1\",\"sha\":\"$SHA\",\"state\":\"failure\"" "$W/gh.log")" -ge 1
 	(cd "$W/w/alpha1" && git checkout -q -B main origin/main)
 }
 
