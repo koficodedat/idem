@@ -65,6 +65,29 @@ func TestBadValues(t *testing.T) {
 	}
 }
 
+// min-free-gib is the free space under which the hub stops starting runs (design 4.10). It may be a fraction.
+func TestMinFreeGiB(t *testing.T) {
+	d := Defaults()
+	if d.MinFreeGiB != 2 || d.MinFree() != 2<<30 {
+		t.Fatalf("default: %v GiB, %d bytes; want 2 GiB", d.MinFreeGiB, d.MinFree())
+	}
+	for in, want := range map[string]uint64{"min-free-gib: 5": 5 << 30, "min-free-gib: 0.5": 1 << 29, "min-free-gib: 4096": 4096 << 30} {
+		c, err := Parse([]byte(in))
+		if err != nil || c.MinFree() != want {
+			t.Errorf("%q: %d bytes, %v; want %d", in, c.MinFree(), err, want)
+		}
+	}
+	for name, in := range map[string]string{
+		"zero": "min-free-gib: 0", "negative": "min-free-gib: -1", "too big": "min-free-gib: 5000",
+		"text": "min-free-gib: lots", "bool": "min-free-gib: true",
+	} {
+		_, err := Parse([]byte(in))
+		if err == nil || !strings.Contains(err.Error(), "min-free-gib") {
+			t.Errorf("%s: err %v, want one that names the key", name, err)
+		}
+	}
+}
+
 func TestPageAndCommentKeys(t *testing.T) {
 	d := Defaults()
 	if !d.Page || d.PagePort != 7717 || d.PRComment {

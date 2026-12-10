@@ -34,13 +34,18 @@ type indexData struct {
 	Outbox                  int
 	Empty                   bool
 	Refresh                 int
+	Paused                  string // set while the hub starts no runs: how long, and why
 }
 
 func (p *page) index(w http.ResponseWriter) {
 	now := p.o.Now()
 	runs := p.o.Engine.Runs()
 	queued, place, wait := p.o.Engine.Queue()
-	d := indexData{Title: "idem queue", Outbox: p.o.Engine.Health().Outbox, Refresh: 10}
+	health := p.o.Engine.Health()
+	d := indexData{Title: "idem queue", Outbox: health.Outbox, Refresh: 10}
+	if pz := health.Pause; pz != nil {
+		d.Paused = "dispatch is paused for " + age(now, pz.Since) + ": " + pz.Text + ". Runs that wait start by themselves when it clears."
+	}
 	for _, r := range runs {
 		if r.State.Active() {
 			d.Running = append(d.Running, p.row(r, now, 0, 0, false))
@@ -52,7 +57,11 @@ func (p *page) index(w http.ResponseWriter) {
 			n = v // the hub counts the working runs that wait for the heavy lane
 		}
 		ms, known := wait[r.ID]
-		d.Queued = append(d.Queued, p.row(r, now, n, ms, known))
+		row := p.row(r, now, n, ms, known)
+		if health.Pause != nil {
+			row.Expected = status.PausedText(health.Pause.Text) // a wait the hub knew before the pause means nothing now
+		}
+		d.Queued = append(d.Queued, row)
 	}
 	d.Recent = p.recent(runs, now)
 	d.Empty = len(d.Running) == 0 && len(d.Queued) == 0
@@ -125,6 +134,7 @@ type runData struct {
 	Refresh                   int
 	NoLog                     bool // a job runs or failed but its log could not be read
 	LogKiB                    int
+	Waits                     string // a queued run's line while the hub starts no runs: "queued · Docker is not answering"
 }
 
 func (p *page) run(w http.ResponseWriter, id string) {
@@ -142,6 +152,9 @@ func (p *page) run(w http.ResponseWriter, id string) {
 		Live: r.Outcome == api.OutcomeNone, LogKiB: runlog.Limit / 1024}
 	if d.Live {
 		d.Refresh = refreshSecs
+	}
+	if pz := p.o.Engine.Health().Pause; pz != nil && r.State == api.StateQueued {
+		d.Waits = status.PausedText(pz.Text)
 	}
 	if !r.Started.IsZero() {
 		d.Waited = r.Started.Sub(r.Submitted).Round(time.Second).String()

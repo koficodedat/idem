@@ -58,8 +58,8 @@ type Monitor struct {
 	Queue time.Duration
 	// HeavyLane is how many heavy jobs may run at once on this machine (design §4.8.8); 0 means 1.
 	HeavyLane int
-	// AdmitAlways makes jobs wait for room as in enforce, whatever Mode is (but not when it is off). The hub sets it:
-	// queueing is its job (hub plan 4.6). Container limits and IDEM_CPUS still follow Mode, so in observe there are none.
+	// AdmitAlways makes jobs wait for room as in enforce, whatever Mode is (but not when it is off: the hub's app turns
+	// an off into an observe before it gets here, app.runMonitor). The hub sets it: queueing is its job (hub plan 4.6). Container limits and IDEM_CPUS still follow Mode, so in observe there are none.
 	AdmitAlways bool
 	// NoQueueLimit removes the limit on a wait for room and on a wait for an exclusive lock: a job waits as long as it
 	// takes, and only the run's own end stops it. The hub sets it: a queued run has no push to hold up.

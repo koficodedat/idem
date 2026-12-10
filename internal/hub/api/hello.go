@@ -1,5 +1,7 @@
 package api
 
+import "time"
+
 // Check is one self-check the hub reports in hello (Docker reachable, token readable, disk free).
 type Check struct {
 	Name   string `json:"name"`
@@ -30,4 +32,25 @@ type Health struct {
 	Outbox     int `json:"outbox"`  // entries not delivered
 	Goroutines int `json:"goroutines,omitempty"`
 	FDs        int `json:"fds,omitempty"` // open file descriptors, when the platform can say
+	// Pause is set while the hub starts no runs because Docker does not answer or the disk is low.
+	Pause *Pause `json:"pause,omitempty"`
+}
+
+// PauseCause is why the hub stopped starting runs.
+type PauseCause string
+
+// The causes. Docker comes first when both hold.
+const (
+	PauseDocker PauseCause = "docker" // Docker has not answered twice in a row, or a run found it gone
+	PauseDisk   PauseCause = "disk"   // the state or git volume has less free space than min-free-gib
+)
+
+// Pause says that the hub holds its queue and why. Queued runs stay on disk and start by themselves when the cause
+// clears.
+type Pause struct {
+	Cause PauseCause `json:"cause"`
+	// Text is the reason in the words a status uses: "Docker is not answering", "low disk (1.4 GiB free)". The free space
+	// is the figure from when the pause began.
+	Text  string    `json:"text"`
+	Since time.Time `json:"since"`
 }

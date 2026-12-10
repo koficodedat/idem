@@ -32,6 +32,7 @@ type fakeEngine struct {
 	place  map[string]int
 	wait   map[string]time.Duration
 	outbox int
+	pause  *api.Pause
 }
 
 func (f *fakeEngine) Runs() []api.Run { return f.runs }
@@ -53,7 +54,9 @@ func (f *fakeEngine) Queue() ([]api.Run, map[string]int, map[string]time.Duratio
 	}
 	return q, f.place, f.wait
 }
-func (f *fakeEngine) Health() api.Health { return api.Health{Proto: api.Proto, Outbox: f.outbox} }
+func (f *fakeEngine) Health() api.Health {
+	return api.Health{Proto: api.Proto, Outbox: f.outbox, Pause: f.pause}
+}
 
 func jobEv(id string, sec int, text string) api.Event {
 	return api.Event{Time: t0.Add(time.Duration(sec) * time.Second), RunID: id, Kind: api.EventJob, Text: text}
@@ -134,6 +137,36 @@ func TestTheQueuePageShowsRunningQueuedAndTheOutbox(t *testing.T) {
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Errorf("content type %q", ct)
+	}
+}
+
+// While the hub starts no runs, the queue page and the page of a waiting run say why, in the words of the status, and do
+// not show a wait the hub knew before the pause.
+func TestAPausedHubSaysWhyOnTheQueueAndTheRunPage(t *testing.T) {
+	w := newWorld(t)
+	w.eng.pause = &api.Pause{Cause: api.PauseDocker, Text: "Docker is not answering", Since: t0}
+	const line = "queued · Docker is not answering"
+	body := get(w.handler(), "GET", "/", host).Body.String()
+	for _, want := range []string{line, "dispatch is paused", "start by themselves"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the queue page lacks %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "~13m") {
+		t.Errorf("the queue page shows a wait while paused:\n%s", body)
+	}
+	run := get(w.handler(), "GET", "/r/"+id2, host).Body.String()
+	if !strings.Contains(run, line) {
+		t.Errorf("the page of the waiting run lacks %q:\n%s", line, run)
+	}
+	// A run that is not waiting does not get the line.
+	if running := get(w.handler(), "GET", "/r/"+id1, host).Body.String(); strings.Contains(running, line) {
+		t.Errorf("the page of a running run says it is queued:\n%s", running)
+	}
+	// Not paused: none of it.
+	w.eng.pause = nil
+	if body := get(w.handler(), "GET", "/", host).Body.String(); strings.Contains(body, "paused") || strings.Contains(body, "Docker") {
+		t.Errorf("the queue page of a hub that dispatches mentions a pause:\n%s", body)
 	}
 }
 

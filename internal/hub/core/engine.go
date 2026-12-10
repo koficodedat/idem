@@ -39,6 +39,17 @@ type Options struct {
 	// PageURL is the run page's link for a run, put on every status as its target_url. Nil: the page is off and no
 	// status links to it.
 	PageURL func(runID string) string
+
+	// Health is read by CheckHealth and WatchHealth; when Docker does not answer or the disk is low the engine starts no
+	// runs (health.go). Nil: the engine never pauses and starts runs as soon as policy says. MinFree is the free space
+	// under which it pauses (default DefaultMinFree). HealthEvery is how often WatchHealth reads (default
+	// DefaultHealthEvery).
+	Health      HealthSource
+	MinFree     uint64
+	HealthEvery time.Duration
+	// OnPause is called when the pause begins, changes its cause or ends (nil then), with the lock held: it must be quick
+	// and must not call the engine. The daemon writes the log line from it.
+	OnPause func(*api.Pause)
 }
 
 // Engine owns the runs. All changes go through one lock, each is written to disk before it counts, and policy
@@ -61,6 +72,7 @@ type Engine struct {
 	hist   policy.History    // the metrics log as the expected wait reads it
 	histAt time.Time         // when hist was read; zero before the first read
 	told   map[toldKey]*told // what each run's status lines have been told (progress.go); nil until first used
+	pause  *pauseMachine     // nil without Options.Health (health.go)
 }
 
 // New builds an engine. It does not touch the disk until Start.
@@ -81,6 +93,9 @@ func New(o Options) *Engine {
 	}
 	e.outbox.OnDelivered = e.delivered
 	e.leases = leaseBook{seen: map[string]*api.LeaseSeen{}, last: map[string]time.Time{}, since: o.Clock.Now()}
+	if o.Health != nil {
+		e.pause = &pauseMachine{}
+	}
 	return e
 }
 
@@ -279,6 +294,7 @@ func (e *Engine) Health() api.Health {
 			h.Posting++
 		}
 	}
+	h.Pause = e.pause.info()
 	e.mu.Unlock()
 	h.Outbox, _ = e.outbox.Backlog()
 	return h
@@ -289,6 +305,7 @@ func (e *Engine) Health() api.Health {
 func (e *Engine) handle(ev policy.Event) error {
 	set := e.o.Settings
 	set.Live = e.live // workers that have not returned still hold their slots
+	set.Paused = e.dispatchBlocked()
 	for _, d := range policy.Step(e.snapshot(), ev, set, e.now()) {
 		if err := e.apply(d); err != nil {
 			return err

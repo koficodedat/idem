@@ -149,6 +149,10 @@ func selfChecks(checks []api.Check) []check {
 // selfCheckFix is the command that clears a failed self-check of the hub.
 func selfCheckFix(name string) string {
 	switch {
+	case name == "dispatch-docker":
+		return "start Docker Desktop, OrbStack or Colima. The hub resumes by itself after two good checks (about 20 s)"
+	case name == "dispatch-disk":
+		return "free disk space (docker system prune, old worktrees). The hub resumes by itself when it is well over min-free-gib (25% more)"
 	case name == "docker":
 		return "start Docker Desktop, OrbStack or Colima, then `idem hub restart`"
 	case name == "docker-context":

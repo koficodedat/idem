@@ -811,7 +811,7 @@ mark (4.8.9).
 
 | Value | Behavior |
 |---|---|
-| `off` | As before §4.8: no leases, no limits, no hang detection, and a clock stop is a failure. `idem lock --heavy` still has its timeout and exits 3 at it. |
+| `off` | As before §4.8: no leases, no limits, no hang detection, and a clock stop is a failure. `idem lock --heavy` still has its timeout and exits 3 at it. The hub's runs are the exception: they queue in every mode, so under `off` a hub run behaves as in `observe` (§4.10). |
 | `observe` (the default) | Takes tickets and leases, samples both pools, writes the metrics log and the run-record fields, and shows `idem load`. Records each job's lane, the wait `enforce` would have made, and the `IDEM_CPUS` it would have set. **Never delays a job, and sets no container limits and no `IDEM_CPUS`.** Its verdict rules are `enforce`'s: a clock stop is not tested and hang detection runs (4.8.5, 4.8.6), since they decide what a run says about the code, not how the machine is shared. One exception to "never delays": a post-deploy target's wait for an exclusive lock ends at `limits.queue` with exit 3, as in `enforce`, because the target's clock leaves it out and nothing else would end it (§4.9). |
 | `enforce` | Lanes, memory admission, the heavy quota and weights, `IDEM_CPUS`, `limits.queue`, the memory-kill retry and the failure classes, as above. |
 
@@ -1116,8 +1116,17 @@ ones that have.
 
 The hub runs the same code a push runs (`app.App.Run`), so the verdict rules (§4.8.6), the records (§6), the trust
 model (§7.4) and `.idem.yml` do not change. Four things differ in a hub run: there is no run clock (`limits.run`
-bounds a push, and nobody waits on a hub run), the scheduler queues even when the user's config says `observe`, the
-queue wait has no limit, and a missing gate image is pulled by the hub.
+bounds a push, and nobody waits on a hub run), the scheduler queues even when the user's config says `observe` or `off`
+(next paragraph), the queue wait has no limit, and a missing gate image is pulled by the hub.
+
+**`scheduler:` and the hub.** Queueing is the hub's job, so the hub's runs queue by the heavy lane and by memory in every
+mode of `scheduler:`, `off` included. The mode decides only what a sync run's mode decides besides waiting: container
+limits (`--cpus`, weights, `--memory`, `IDEM_CPUS`), which exist only in `enforce`, and the rest of §4.8.8's list. A hub run
+under `off` therefore behaves as in `observe`: it takes tickets and leases, waits for memory and the heavy lane with no
+limit, sets no container limits, writes the metrics log and follows the verdict rules of `observe` (a clock stop is not
+tested, hang detection runs). A sync push under `off` is unchanged: no leases, no limits. The hub shows places and waits
+for the lane in all three modes, and `idem hub status` prints the mode and what it means for the hub. The only way to run
+the hub without its queue is `policy: fifo`, which has no heavy lane to order.
 
 **One daemon per machine.** `idem hub run` is the daemon. `idem hub install` writes the file that starts it at login:
 a launchd agent (`~/Library/LaunchAgents/dev.idem.hub.plist`) on macOS, a systemd user unit on Linux. The file runs
@@ -1152,6 +1161,7 @@ hub refuses to start on an unknown key and names it.
 | `concurrency` | 6 | runs the hub works on at once (1 to 64). The scheduler (§4.8) still decides when a job fits. |
 | `keep-running` | false | a newer push does not interrupt a run that already started |
 | `keep-days` | 14 | finished runs older than this are forgotten (1 to 3650) |
+| `min-free-gib` | 2 | the hub starts no runs while the state or a git volume has less free space than this (a number above 0, at most 4096; may be a fraction such as `1.5`). See "Pause on trouble" below |
 | `notify` | false | a macOS notification at the end of a run |
 | `policy` | `fair` | the order of the heavy lane: `fair` (held runs, then reuse runs, then normal runs by fair share across repos, with aging; below) or `fifo` (held runs first, then oldest first: the order of slice 1) |
 | `aging` | `30m` | how long a normal run waits before it goes ahead of fair share (a duration, 1 minute to 72 hours). Only `policy: fair` reads it |
@@ -1253,6 +1263,7 @@ each one names the tree (`internal/status/notice.go`). Readers look only at that
 | State | Description | Meaning |
 |---|---|---|
 | `pending` | `idem/1 tree=<hex> queued[ #<place>][ · ~<wait>]` | accepted, waiting |
+| `pending` | `idem/1 tree=<hex> queued · <reason>` | accepted, and the hub starts no runs now: `Docker is not answering` or `low disk (<n.n> GiB free)` |
 | `pending` | `idem/1 tree=<hex> running[ <done>/<total>][ · <job>[ <elapsed>]][ · ~<left> left]` | running |
 | `success` | `idem/1 tree=<hex> img=… v=… <time>` (§7.1) | pass |
 | `failure` | `idem/1 tree=<hex> failed: <jobs>` (§7.1) | a job failed by itself |
@@ -1315,7 +1326,7 @@ pid has to be checked and none can go stale. `GET /v1/leases` lists them (`idem 
 `idem queue`). A heavy lease takes a turn on the same heavy lane as the hub's runs, in the same order: it counts as a
 `normal` run of its repo (the repo of its working directory, or the directory itself outside any repo), asked when it
 asked, so fair share and aging apply to it and its turn counts as its repo's last. A light lease waits for nothing. On a
-hub with no heavy lane (`policy: fifo`, or `scheduler: off`) every lease is granted at once. The request carries the
+hub with no heavy lane (`policy: fifo`) every lease is granted at once. The request carries the
 lock name, the working directory, the lane, the memory ask, the pid and the idem version, never the command's arguments.
 The hub writes one log line for each lease asked, granted and ended, with the version, and counts the leases of each
 version since it started (`idem hub leases`; `idem doctor` notes any from an idem older than the hub).
@@ -1333,6 +1344,41 @@ stderr, and keeps asking until it is released. A heavy lease asked again after a
 hub granted in the meantime, so the command and another may overlap for a while; the files still count both. A wait that
 loses its hub before the grant falls back to the file queue, with one line on stderr. Leases are not stored: a restarted
 hub has none until the holders ask again.
+
+**Pause on trouble.** The hub stops starting runs when Docker does not answer or the disk is nearly full, and starts them
+again by itself. Every 10 seconds it asks for one cheap call (`docker version`, bounded to 5 s) and for the free space
+of the state volume and of each volume that holds a repo it serves (`internal/hub/core/health.go`, with the real source in
+`internal/hub/worker/probe.go`; the source is an interface, so tests drive it with a fake and a fake clock).
+
+| Cause | The hub pauses when | It resumes when |
+|---|---|---|
+| Docker | two readings in a row got no answer (one is a blip), or a run ended not tested because Docker could not start its container or lost it (that counts as both readings) | two good readings in a row (about 20 s) |
+| Disk | the least free space is under `min-free-gib` (default 2 GiB), at once | two readings in a row at 25% over the limit (2.5 GiB by default), so a volume near the limit does not flap |
+
+If both hold, Docker is named. A hub that has just started has not read yet and holds its queue until the first healthy
+reading, so a restart in the middle of an outage does not run the queue into a dead Docker. A free space that cannot be
+read is not a reason to stop. The pause is in memory: a new hub starts by reading, which is the same thing.
+
+While paused:
+
+- **Submissions are accepted and kept on disk** as always; the hook is not told anything is wrong and the push goes ahead.
+- **Queued runs say why.** `idem queue`, the run page and the pending status read `queued · Docker is not answering` or
+  `queued · low disk (1.4 GiB free)` in place of the place and the wait (the free space is the figure from when the pause
+  began, so the text does not change with each reading). They are told only when the state changes, through the limits of
+  `policy: fair` above: a change inside the 2-minute gap between `queued` posts goes out as soon as the gap allows, with no
+  other event needed, and the place comes back the same way when the hub resumes. With `policy: fifo` a run that arrives
+  during a pause says why, and a pause that begins later is not posted again.
+- **Working runs are not stopped.** A low disk is a warning for the runs that already work, not a reason to kill them. A
+  run whose Docker dies ends `not tested` with a reason that names Docker (`docker`, or `docker-down` when Docker was
+  already gone at its start), is requeued once for that reason by the rule below, and counts as an ordinary requeue, not a
+  restart. The verdict also pauses the hub at once, so the requeued run does not start again into the same outage and use
+  up its one retry. A second Docker death of the same run ends it `not tested`.
+- **Nothing else changes.** The drain before an exit still stops dispatch for good, whatever the health says.
+
+`idem hub status` prints `dispatch: paused for <time>: <reason>`, hello carries a check named `dispatch` (a pass) or
+`dispatch-docker` or `dispatch-disk` (a failure, with the reason), and `idem doctor` shows that check with its fix: start
+Docker, or free disk space. The fix never asks for a restart: the hub resumes by itself. The hub writes one log line for
+each change.
 
 **Requeue.** A run that is not tested is put back in the queue once for each reason, keeping its place (its first submit
 time). If the same reason comes back, the run ends as `error` `not tested: <reason>`. A hub restart puts its working
@@ -1357,9 +1403,9 @@ the same for good in one repo. The synchronous hook stays indefinitely.
   process (labelled with its pid) and its leases, then puts the runs that were working back in the queue.
 - *The machine sleeps.* The hub and the Docker VM pause. Timeouts use the monotonic clock, which does not count sleep on
   macOS. On wake the outbox retries. A `pending` overnight is correct.
-- *Docker is down or the disk is low.* A job whose Docker dies is not tested and requeues (once for that reason).
-  `idem hub status` and `idem doctor` show the hub's self-checks: the programs on its PATH, Docker and its context,
-  the GitHub token, free disk. The hub does not yet pause on its own when a check fails.
+- *Docker is down or the disk is low.* The hub stops starting runs and says why; see "Pause on trouble" below. A job
+  whose Docker dies is not tested and requeues (once for that reason). `idem hub status` and `idem doctor` also show the
+  hub's self-checks: the programs on its PATH, Docker and its context, the GitHub token, free disk.
 - *The hub is stuck.* A watchdog checks that the dispatch loop made progress in the last 60 s. If not, the hub writes a
   goroutine dump to its log and exits, and the service manager restarts it.
 - *`brew upgrade` with runs in flight.* The hub watches its executable. When the file it runs is replaced, it
@@ -1382,13 +1428,13 @@ Docker socket. State files are 0600.
 |---|---|
 | `idem hub install [--binary path]` | Writes the service file and prints the command that loads it. Does not run it. |
 | `idem hub start` · `stop` · `restart [--now]` | Start the hub and wait until it answers · SIGTERM, wait up to 15 s for working runs, and the service manager starts it again · the same, or with `--now` kill it at once (working runs requeue). |
-| `idem hub status` · `logs` | Whether it runs, its version, its counts and self-checks · the end of its log. |
+| `idem hub status` · `logs` | Whether it runs, its version, its counts, whether it starts runs or is paused (and why), what the scheduler mode means for it, and its self-checks · the end of its log. |
 | `idem hub leases [--json]` | The leases host commands hold or wait for, with the idem version of each, and how many leases each version asked for since the hub started. |
 | `idem hub uninstall [--remove-file]` | Prints the command that unloads the hub; with the flag, also deletes the service file. |
 | `idem hub add [--repo dir]` · `remove` | Put a repo in hub mode (`git config idem.hub true`) · take it out. |
 | `idem hub cancel <run-id\|commit>` | Cancel the newest live run of a commit. |
 | `idem wait [commit\|run-id] [--timeout d]` | Follow a run and exit with its verdict. |
-| `idem queue [--json] [--url]` | Running runs, then waiting runs in order, and how many posts wait for GitHub. `--url` prints the run page's address, with its token when hub.yml has `page-token`. |
+| `idem queue [--json] [--url]` | Running runs, then waiting runs in order (with `queued · <reason>` when the hub is paused), and how many posts wait for GitHub. `--url` prints the run page's address, with its token when hub.yml has `page-token`. |
 | `idem watch [commit\|run-id]` | Stream one run's progress and the live log of its running jobs (`lint \| ...`). With no argument, the newest run of this repo. Exits like `idem wait`; Ctrl-C ends the watch and leaves the run going. Reads the logs from this machine's disk. |
 | `idem submit [commit] [--branch name]` | Queue a commit's gate without pushing, for one pushed before the hub knew the repo or after its state was deleted. |
 

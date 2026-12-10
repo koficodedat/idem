@@ -79,7 +79,7 @@ func (e *Engine) Place(id string) int {
 }
 
 // Queue is the waiting runs in the order they start, each one's place in line and each known expected wait. Without a
-// heavy lane (scheduler: off) it has the order and neither places nor waits.
+// heavy lane (policy: fifo) it has the order and neither places nor waits.
 func (e *Engine) Queue() (queued []api.Run, place map[string]int, wait map[string]time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -140,11 +140,17 @@ func (e *Engine) refreshLine(own string) error {
 		if (r.State != api.StateQueued && r.State != api.StatePreparing) || r.Class == api.ClassReuse {
 			continue
 		}
-		if e.laneOn() && places[r.ID] == 0 || !e.laneOn() && r.State != api.StateQueued {
+		why := e.pauseText()
+		held := why != "" && r.State == api.StateQueued // the hub starts no runs: the reason replaces place and wait
+		if !held && (e.laneOn() && places[r.ID] == 0 || !e.laneOn() && r.State != api.StateQueued) {
 			continue
 		}
 		d, known := waits[r.ID]
-		shown, err := e.postShown(r, api.PostQueued, queuedText(places[r.ID], d, known))
+		text := queuedText(places[r.ID], d, known)
+		if held {
+			text, known = status.PausedText(why), false
+		}
+		shown, err := e.postShown(r, api.PostQueued, text)
 		if err != nil {
 			fail(r, err)
 			continue

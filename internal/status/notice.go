@@ -51,6 +51,10 @@ func QueuedText(place int, wait string) string {
 	return s
 }
 
+// PausedText is the text of a queued description while the hub starts no runs: "queued · Docker is not answering". The
+// reason replaces the place and the wait, which mean nothing until the hub starts again.
+func PausedText(why string) string { return "queued" + sep + why }
+
 // Wait renders an expected wait for FormatQueued: whole minutes, rounded up and at least one ("~1m"), or hours and
 // minutes from an hour on ("1h15m"). A wait in minutes that jitters by seconds must not look like news.
 func Wait(d time.Duration) string {

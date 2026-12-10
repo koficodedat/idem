@@ -187,12 +187,11 @@ func TestLightLeaseWaitsForNothingAndTakesNoLane(t *testing.T) {
 	g.w.let("x")
 }
 
-// With policy fifo or scheduler off the hub has no heavy lane to order: a lease is recorded and granted at once, and the
-// holder's own scheduler files keep the order.
+// With policy fifo the hub has no heavy lane to order: a lease is recorded and granted at once, and the holder's own
+// scheduler files keep the order. (`scheduler: off` is not such a case: the hub has its lane in every mode.)
 func TestLeaseOnAHubWithoutALaneIsGrantedAtOnce(t *testing.T) {
 	for name, set := range map[string]policy.Settings{
 		"fifo": {Cap: 6},
-		"off":  {Cap: 6, Fair: true, NoGate: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := newGateRig(t, set)

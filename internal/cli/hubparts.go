@@ -27,6 +27,9 @@ type HubParts struct {
 	Recover func(ctx context.Context) (int, error)
 	// SelfCheck is the worker's check of the environment, with the git dirs of the repositories the hub serves.
 	SelfCheck func(ctx context.Context, gitDirs []string) []api.Check
+	// Health builds the engine's health source: a cheap Docker call and the free space of the state and git volumes. The
+	// engine pauses on it (design 4.10).
+	Health func(gitDirs func() []string) core.HealthSource
 	// Close releases the parts when the hub stops.
 	Close func()
 	// WorkState is the state directory the worker's runs use: the one a shell's sync runs use, so that locks, leases
@@ -55,7 +58,10 @@ var newHubParts = func(cfg config.Config, _ string) (HubParts, error) {
 	return HubParts{
 		Worker: w, Poster: p, Recover: w.Recover, WorkState: state, Close: p.Close,
 		SelfCheck: func(ctx context.Context, gitDirs []string) []api.Check {
-			return worker.SelfCheck(ctx, worker.SelfCheckOptions{StateDir: state, GitDirs: gitDirs})
+			return worker.SelfCheck(ctx, worker.SelfCheckOptions{StateDir: state, GitDirs: gitDirs, MinFree: cfg.MinFree()})
+		},
+		Health: func(gitDirs func() []string) core.HealthSource {
+			return worker.Probe(worker.ProbeOptions{StateDir: state, GitDirs: gitDirs})
 		},
 	}, nil
 }

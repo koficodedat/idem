@@ -45,14 +45,15 @@ func announceHeld(out io.Writer, dir string, now time.Time) bool {
 }
 
 // machineLane reads the machine's heavy lane from the user config, the file the scheduler's store reads: how many heavy
-// jobs run at once, and whether the scheduler is off (then the hub has no lane to order). A config that cannot be read
-// gives the defaults, as it does for the worker's monitor, which says so in its own notes.
-func machineLane() (width int, off bool) {
+// jobs run at once. The scheduler mode is not read: the hub queues by the heavy lane and memory in every mode, because
+// queueing is its job; `scheduler:` only decides container limits (design 4.10). A config that cannot be read gives the
+// defaults, as it does for the worker's monitor, which says so in its own notes.
+func machineLane() (width int) {
 	uc, err := userconfig.LoadDefault()
 	if err != nil {
 		uc = userconfig.Defaults()
 	}
-	return uc.HeavyLane, uc.Scheduler == userconfig.Off
+	return uc.HeavyLane
 }
 
 func hubRunCmd(env hubEnv) *cobra.Command {
@@ -78,13 +79,12 @@ func hubRunCmd(env hubEnv) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
 			defer stop()
-			lane, noGate := machineLane()
 			o := daemon.Options{
-				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster, HeavyLane: lane, NoGate: noGate,
+				StateDir: dir, Config: cfg, Worker: parts.Worker, Poster: parts.Poster, HeavyLane: machineLane(),
 				MetricsDir: filepath.Join(parts.WorkState, "metrics"), // the log sync runs write, and `idem report` reads
 				Resolver:   accept.Git{}, Validator: hubValidator(parts.Validator), Pins: accept.New(),
 				Version: version.Version, Checks: parts.Checks, Log: cmd.ErrOrStderr(),
-				Recover: parts.Recover, SelfCheck: parts.SelfCheck, Close: parts.Close,
+				Recover: parts.Recover, SelfCheck: parts.SelfCheck, Health: parts.Health, Close: parts.Close,
 			}
 			if exe, err := env.Exe(); err == nil {
 				o.Binary = exe

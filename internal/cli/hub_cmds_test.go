@@ -2,9 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -384,6 +387,97 @@ func TestPrintQueueShowsPlaceAndExpectedWait(t *testing.T) {
 	mustContain(t, b.String(), "#1")
 	if strings.Contains(b.String(), "wait unknown") == false {
 		t.Errorf("no wait column:\n%s", b.String())
+	}
+}
+
+// While the hub starts no runs, the queue says why in the words the status uses, and says that the runs start by
+// themselves.
+func TestPrintQueueSaysWhyTheRunsWait(t *testing.T) {
+	now := time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)
+	q := api.Queue{
+		Queued: []api.Run{{ID: "r-1", Sha: strings.Repeat("a", 40), Ref: "refs/heads/x", Class: api.ClassNormal, Submitted: now}},
+		Place:  map[string]int{"r-1": 1},
+		WaitMs: map[string]int64{"r-1": time.Hour.Milliseconds()}, // a wait the hub knew before the pause means nothing now
+		Pause:  &api.Pause{Cause: api.PauseDisk, Text: "low disk (1.4 GiB free)", Since: now.Add(-2 * time.Minute)},
+	}
+	var b bytes.Buffer
+	if err := printQueue(&b, q, now); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	mustContain(t, out, "paused for 2m0s", "low disk (1.4 GiB free)", "start by themselves", "queued · low disk (1.4 GiB free)")
+	if strings.Contains(out, "~60m") || strings.Contains(out, "~1h") {
+		t.Errorf("the queue shows a wait while it is paused:\n%s", out)
+	}
+	// Nothing queued: the pause is still worth a line, since the next push will wait.
+	b.Reset()
+	if err := printQueue(&b, api.Queue{Pause: q.Pause}, now); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, b.String(), "nothing is running or waiting", "paused for 2m0s")
+}
+
+// The same through a real server and engine: Docker stops answering, a push waits, and `idem queue`, `--json` and
+// `idem hub status` all say so.
+func TestQueueAndStatusShowAPausedHub(t *testing.T) {
+	src := hubtest.NewHealth()
+	r := newCmdRig(t, hubrig.Options{Health: src})
+	r.hub.Engine.CheckHealth(context.Background()) // the first reading ends the hold
+	src.DockerDown()
+	r.hub.Engine.CheckHealth(context.Background())
+	r.hub.Engine.CheckHealth(context.Background())
+	if code, _, errOut := r.run("submit", "--branch", "feature-x"); code != 0 {
+		t.Fatalf("submit during a pause: exit %d: %s", code, errOut)
+	}
+	if got := r.hub.Runs()[0].State; got != api.StateQueued {
+		t.Fatalf("state %s while paused", got)
+	}
+
+	code, out, errOut := r.run("queue")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	mustContain(t, out, "paused", "Docker is not answering", "queued · Docker is not answering")
+
+	code, out, _ = r.run("queue", "--json")
+	var q api.Queue
+	if err := json.Unmarshal([]byte(out), &q); code != 0 || err != nil || q.Pause == nil || q.Pause.Cause != api.PauseDocker {
+		t.Errorf("queue --json: exit %d, %v, pause %+v", code, err, q.Pause)
+	}
+
+	code, out, _ = r.run("hub", "status")
+	if code != 0 {
+		t.Fatalf("hub status: exit %d\n%s", code, out)
+	}
+	mustContain(t, out, "dispatch: paused", "Docker is not answering", "1 queued")
+
+	src.DockerUp()
+	r.hub.Engine.CheckHealth(context.Background())
+	r.hub.Engine.CheckHealth(context.Background())
+	_, out, _ = r.run("hub", "status")
+	if strings.Contains(out, "paused") {
+		t.Errorf("hub status still says paused:\n%s", out)
+	}
+}
+
+// `scheduler: off` does not turn the hub's queueing off: it queues by the heavy lane and memory in every mode, and the
+// mode decides only container limits. `idem hub status` says so, with the mode the user config has now.
+func TestHubStatusSaysWhatTheSchedulerModeMeansForTheHub(t *testing.T) {
+	r := newCmdRig(t, hubrig.Options{})
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	if err := os.MkdirAll(filepath.Join(cfg, "idem"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for mode, limits := range map[string]string{"off": "no container limits", "observe": "no container limits", "enforce": "container limits are set"} {
+		if err := os.WriteFile(filepath.Join(cfg, "idem", "config.yml"), []byte("scheduler: "+mode+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := r.run("hub", "status")
+		if code != 0 {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+		mustContain(t, out, "scheduler: "+mode, "queues by the heavy lane and memory", limits)
 	}
 }
 

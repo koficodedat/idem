@@ -126,6 +126,13 @@ const (
 	VerdictError     VerdictKind = "error"      // a precondition a retry cannot change
 )
 
+// The reasons of a not-tested verdict that mean Docker did not answer. The engine treats a verdict with one of them as
+// proof that Docker is down, and stops dispatching until Docker answers again (pause.go).
+const (
+	ReasonDocker     = "docker"      // Docker could not start a job's container, or lost it while the job ran
+	ReasonDockerDown = "docker-down" // Docker did not answer when the run began
+)
+
 // Verdict is a worker's answer. Detail is the text for the final status.
 type Verdict struct {
 	Kind   VerdictKind `json:"kind"`

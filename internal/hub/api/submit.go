@@ -50,6 +50,8 @@ type Queue struct {
 	// WaitMs is the expected time to a verdict of the runs whose wait is known, by run id (plan 4.7). A run that is
 	// not in the map has "wait unknown".
 	WaitMs map[string]int64 `json:"wait_ms,omitempty"`
+	// Pause is set while the hub starts no runs (Docker down, disk low). Every waiting run is queued for that reason.
+	Pause *Pause `json:"pause,omitempty"`
 }
 
 // ErrorBody is what the hub sends with any non-2xx answer.

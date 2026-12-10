@@ -63,6 +63,9 @@ func printQueue(w io.Writer, q api.Queue, now time.Time) error {
 	if len(q.Running) == 0 && len(q.Queued) == 0 {
 		fmt.Fprintln(w, "nothing is running or waiting")
 	}
+	if p := q.Pause; p != nil {
+		fmt.Fprintf(w, "dispatch is paused for %s: %s. Runs that wait start by themselves when it clears.\n", age(now, p.Since), p.Text)
+	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	if len(q.Running) > 0 {
 		fmt.Fprintln(tw, "RUNNING\tREPO\tCOMMIT\tBRANCH\tSTATE\tCLASS\tFOR")
@@ -91,7 +94,11 @@ func printQueue(w io.Writer, q api.Queue, now time.Time) error {
 }
 
 // expected is the wait the hub expects before the run's verdict: "~13m" as on the commit status, or "wait unknown".
+// While the hub starts no runs it is the line the commit status shows: "queued · Docker is not answering".
 func expected(q api.Queue, id string) string {
+	if q.Pause != nil {
+		return status.PausedText(q.Pause.Text)
+	}
 	ms, ok := q.WaitMs[id]
 	if !ok {
 		return "wait unknown"

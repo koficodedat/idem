@@ -43,10 +43,9 @@ type Options struct {
 	// MetricsDir is the scheduler's metrics log (STATE/metrics, shared with sync runs). The hub reads it for the
 	// expected wait and appends one line for each run it decides. Empty: no waits shown, no lines written.
 	MetricsDir string
-	// HeavyLane is the user config's heavy-lane (how many heavy jobs the machine runs at once; 0 is 1) and NoGate is
-	// true when its scheduler is off. The hub's own order for the heavy lane follows them.
+	// HeavyLane is the user config's heavy-lane (how many heavy jobs the machine runs at once; 0 is 1). The hub's own
+	// order for the heavy lane follows it, in every scheduler mode.
 	HeavyLane int
-	NoGate    bool
 
 	// The parts that touch the world. TODO(worker): the real Worker and Poster come from internal/hub/worker and
 	// internal/hub/gh; the hub run command passes them in (internal/cli/hubparts.go).
@@ -67,6 +66,11 @@ type Options struct {
 	// hello, and the checks run Docker and gh. Checks, below, are added to it.
 	SelfCheck      func(ctx context.Context, gitDirs []string) []api.Check
 	SelfCheckEvery time.Duration
+	// Health builds the engine's health source (internal/hub/worker.Probe), given the git dirs of the repositories the hub
+	// serves. The engine reads it every HealthEvery (default 10 s) and starts no runs while Docker does not answer or the
+	// disk is under Config.MinFreeGiB (core/health.go). Nil: the hub never pauses.
+	Health      func(gitDirs func() []string) core.HealthSource
+	HealthEvery time.Duration
 	// Close releases the parts when the hub has stopped (the poster's reruns). Nil: nothing.
 	Close func()
 
@@ -198,10 +202,15 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	engCtx, stopAll := context.WithCancel(context.Background())
 	defer stopAll()
 	pg := h.listenPage() // before the engine: it needs to know whether statuses may link to the page
+	var health core.HealthSource
+	if o.Health != nil {
+		health = o.Health(h.servedDirs) // h.eng is set before the first reading
+	}
 	h.eng = core.New(core.Options{
 		Store: st, Worker: o.Worker, Poster: o.Poster, Clock: o.Clock, Settings: o.settings(),
 		History: o.history(o.Clock.Now), OnEnded: o.onEnded(), PageURL: pg.pageURL(),
 		OnError: func(err error) { h.logChange("engine", err.Error()) },
+		Health:  health, MinFree: o.Config.MinFree(), HealthEvery: o.HealthEvery, OnPause: h.logPause,
 	})
 	h.startWatchdog(engCtx) // before the slow start work, which stamps as it goes
 	h.recover(engCtx)
@@ -234,6 +243,7 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	go func() { defer serving.Done(); _ = h.eng.Serve(engCtx) }()
 	go h.pulse(engCtx)
 	go h.retire(engCtx)
+	go h.eng.WatchHealth(engCtx)
 	update := h.startSelfUpdate(engCtx)
 
 	select {

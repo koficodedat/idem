@@ -79,6 +79,8 @@ func (e *Engine) deliver(id string, h *heldVerdict) {
 	var ev policy.Event = policy.Finished{RunID: id, Verdict: h.v}
 	if h.consumed {
 		ev = policy.Tick{}
+	} else {
+		e.provenDockerDown(h.v) // before the requeue: policy must not start the run again into the same outage
 	}
 	err := e.handle(ev)
 	if err == nil {

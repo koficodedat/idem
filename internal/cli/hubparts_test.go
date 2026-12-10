@@ -45,8 +45,8 @@ func TestTheHubPartsAreTheRealWorkerAndPoster(t *testing.T) {
 	if !ok {
 		t.Fatalf("poster %T", parts.Poster)
 	}
-	if parts.Recover == nil || parts.SelfCheck == nil || parts.Close == nil {
-		t.Errorf("recover %v, self-check %v, close %v", parts.Recover != nil, parts.SelfCheck != nil, parts.Close != nil)
+	if parts.Recover == nil || parts.SelfCheck == nil || parts.Close == nil || parts.Health == nil {
+		t.Errorf("recover %v, self-check %v, close %v, health %v", parts.Recover != nil, parts.SelfCheck != nil, parts.Close != nil, parts.Health != nil)
 	}
 	if want := app.StateDir(); parts.WorkState != want {
 		t.Errorf("the worker's state %q is not the sync runs' %q", parts.WorkState, want)

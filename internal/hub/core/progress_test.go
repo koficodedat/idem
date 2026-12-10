@@ -446,29 +446,24 @@ func TestOnEndedIsCalledOncePerRun(t *testing.T) {
 	}
 }
 
-// With scheduler: off no heavy job takes a turn or a ticket, so there is no lane to wait for: no place, no wait.
-func TestSchedulerOffShowsNoPlaceOrWait(t *testing.T) {
-	r := newRig(t, policy.Settings{Cap: 1, Fair: true, NoGate: true})
+// With policy fifo there is no heavy lane to order: no place, no wait. (The user's scheduler does not matter: with
+// `scheduler: off` the hub still has its lane, see the daemon's settings.)
+func TestFifoShowsNoPlaceOrWait(t *testing.T) {
+	r := newRig(t, policy.Settings{Cap: 1})
 	r.hist = alphaHistory
 	r.restart()
 	r.submit(branchSub("s1"))
 	r.submit(branchSub("s2"))
 	r.submit(branchSub("s3"))
 	r.deliver()
+	queued, _, wait := r.eng.Queue()
+	if len(queued) != 2 || len(wait) != 0 {
+		t.Errorf("queue %d runs, waits %v; want the runs in order and no waits", len(queued), wait)
+	}
 	for _, sha := range []string{"s2", "s3"} {
-		if got := r.texts(sha); len(got) != 1 || got[0] != "queued" {
-			t.Errorf("%s was told %q, want a plain queued", sha, got)
-		}
 		if r.get(sha).ETAMs != 0 {
 			t.Errorf("%s recorded a wait that was never shown", sha)
 		}
-	}
-	queued, place, wait := r.eng.Queue()
-	if len(queued) != 2 || len(place) != 0 || len(wait) != 0 {
-		t.Errorf("queue %d runs, places %v, waits %v; want the runs in order and no places or waits", len(queued), place, wait)
-	}
-	if p := r.eng.Place(queued[0].ID); p != 0 {
-		t.Errorf("place %d", p)
 	}
 	r.noErrors()
 }

@@ -32,10 +32,12 @@ func hubRunLine(r api.Run, version string) metrics.Line {
 }
 
 // settings are the engine's knobs: hub.yml's, and the machine's heavy lane. The lane is the user config's, the one the
-// scheduler's store reads: as wide as heavy-lane says, and not there at all with scheduler: off.
+// scheduler's store reads: as wide as heavy-lane says. It is there in every scheduler mode, off included: the hub queues
+// by the heavy lane and memory whatever the user's scheduler says (hub plan 4.6); `scheduler:` only sets container
+// limits.
 func (o Options) settings() policy.Settings {
 	s := o.Config.Settings()
-	s.HeavyLane, s.NoGate = o.HeavyLane, o.NoGate
+	s.HeavyLane = o.HeavyLane
 	return s
 }
 

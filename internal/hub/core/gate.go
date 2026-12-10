@@ -46,9 +46,9 @@ func (e *Engine) HeavyLane() (holders, waiting []string) {
 	return holders, waiting
 }
 
-// laneOn says whether the hub has a heavy lane to order and to show: the fair policy, and a scheduler that runs. With
-// `scheduler: off` no heavy job takes a turn or a ticket, so a place or a wait for the lane would be made up.
-func (e *Engine) laneOn() bool { return e.o.Settings.Fair && !e.o.Settings.NoGate }
+// laneOn says whether the hub has a heavy lane to order and to show: the fair policy. The user's `scheduler:` does not
+// matter: the hub queues by the heavy lane and memory in every mode, because queueing is its job (hub plan 4.6).
+func (e *Engine) laneOn() bool { return e.o.Settings.Fair }
 
 // laneRuns is the snapshot with a turn that is given and not started counted as its repo's last turn, so the order
 // does not give the next turn to the same repo while its job waits for its ticket. The caller holds the lock.

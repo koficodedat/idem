@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -60,6 +61,42 @@ func (h *proc) recover(ctx context.Context) {
 // hello (2 s), and a hello that outlasts that reads as a wedged hub and fails a push closed. The refresh runs until ctx
 // ends.
 func (h *proc) checks(ctx context.Context) func() []api.Check {
+	base := h.baseChecks(ctx)
+	if h.o.Health == nil {
+		return base
+	}
+	return func() []api.Check {
+		var out []api.Check
+		if base != nil {
+			out = append(out, base()...)
+		}
+		return append(out, h.dispatchCheck())
+	}
+}
+
+// logPause writes one line each time the hub stops starting runs, changes its reason, or starts again. The engine calls it
+// with its lock held, so it only logs.
+func (h *proc) logPause(p *api.Pause) {
+	if p == nil {
+		h.logf("pause: dispatch resumed")
+		return
+	}
+	h.logf("pause: dispatch stopped: %s. Queued runs wait on disk and start by themselves when it clears", p.Text)
+}
+
+// dispatchCheck is the hub's own word in hello on whether it starts runs. A pause fails it, under a name that says
+// the cause, and `idem doctor` turns that into the fix. It reads the engine's state and starts nothing.
+func (h *proc) dispatchCheck() api.Check {
+	p := h.eng.Paused()
+	if p == nil {
+		return api.Check{Name: "dispatch", OK: true, Detail: "starting runs"}
+	}
+	return api.Check{Name: "dispatch-" + string(p.Cause), Detail: fmt.Sprintf("paused since %s: %s. Queued runs wait on disk and start by themselves when it clears",
+		p.Since.Format("15:04:05"), p.Text)}
+}
+
+// baseChecks is the worker's self-checks and Options.Checks.
+func (h *proc) baseChecks(ctx context.Context) func() []api.Check {
 	if h.o.SelfCheck == nil {
 		return h.o.Checks
 	}

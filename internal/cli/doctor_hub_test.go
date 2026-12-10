@@ -197,6 +197,36 @@ func TestTheHubsSelfChecksBecomeProblemsWithFixes(t *testing.T) {
 	mustBeProblem(t, find(t, checks, "hub check something-new"), "idem hub logs")
 }
 
+// A paused hub is a problem with the fix for its cause, and no restart: it resumes by itself when the cause clears. A hub
+// that dispatches is a pass.
+func TestAPausedHubIsAProblemThatResumesByItself(t *testing.T) {
+	h := hubrig.Start(t, hubrig.Options{Checks: func() []api.Check {
+		return []api.Check{
+			{Name: "dispatch-docker", Detail: "paused since 14:00:00: Docker is not answering. Queued runs wait on disk"},
+			{Name: "dispatch-disk", Detail: "paused since 14:00:00: low disk (1.4 GiB free). Queued runs wait on disk"},
+			{Name: "dispatch", OK: true, Detail: "starting runs"},
+		}
+	}})
+	r := newDoctorRig(t, h.Sock)
+	r.install(r.release())
+	checks := r.checks()
+	dock := find(t, checks, "hub check dispatch-docker")
+	mustBeProblem(t, dock, "Docker Desktop")
+	disk := find(t, checks, "hub check dispatch-disk")
+	mustBeProblem(t, disk, "free disk space")
+	for _, c := range []check{dock, disk} {
+		if strings.Contains(c.fix, "restart") || !strings.Contains(c.fix, "by itself") {
+			t.Errorf("the fix %q should say that the hub resumes by itself, with no restart", c.fix)
+		}
+		if !strings.Contains(c.problem, "Queued runs wait") {
+			t.Errorf("the problem %q lost the hub's words", c.problem)
+		}
+	}
+	if c := find(t, checks, "hub check dispatch (starting runs)"); !c.ok {
+		t.Errorf("a hub that dispatches is a pass: %+v", c)
+	}
+}
+
 func TestANewerCLIGetsASkewNote(t *testing.T) {
 	h := hubrig.Start(t, hubrig.Options{Version: "0.5.0"})
 	r := newDoctorRig(t, h.Sock)
