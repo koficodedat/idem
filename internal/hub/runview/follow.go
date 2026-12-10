@@ -3,6 +3,7 @@ package runview
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
@@ -16,7 +17,12 @@ type Follower struct {
 	Reconnect func(context.Context) (*client.Client, error)
 	Emit      func(line string) // gets each progress line
 	Retry     time.Duration     // pause before reconnecting; default 1 s
+	// Stalls is how many streams in a row may end with nothing new before Follow gives up; default DefaultStalls.
+	Stalls int
 }
+
+// DefaultStalls is how many streams in a row may bring no new event before Follow stops trying.
+const DefaultStalls = 5
 
 func (f *Follower) emit(line string) {
 	if line != "" && f.Emit != nil {
@@ -29,7 +35,7 @@ func (f *Follower) emit(line string) {
 // or a hub that cannot be reached again, ends it with an error.
 func (f *Follower) Follow(ctx context.Context, id string) (api.Run, error) {
 	c := f.Client
-	seen := 0
+	seen, stalled := 0, 0
 	for {
 		n := 0
 		run, err := c.Events(ctx, id, func(ev api.Event) {
@@ -47,6 +53,11 @@ func (f *Follower) Follow(ctx context.Context, id string) (api.Run, error) {
 		if f.Reconnect == nil || errors.As(err, &se) {
 			return api.Run{}, err
 		}
+		if n > seen {
+			stalled = 0 // this stream brought news, so the hub is working
+		} else if stalled++; stalled >= f.stalls() {
+			return api.Run{}, fmt.Errorf("the event stream failed %d times in a row with nothing new: %w", stalled, err)
+		}
 		seen = max(seen, n)
 		if err := f.pause(ctx); err != nil {
 			return api.Run{}, err
@@ -57,6 +68,13 @@ func (f *Follower) Follow(ctx context.Context, id string) (api.Run, error) {
 		}
 		c = next
 	}
+}
+
+func (f *Follower) stalls() int {
+	if f.Stalls <= 0 {
+		return DefaultStalls
+	}
+	return f.Stalls
 }
 
 func (f *Follower) pause(ctx context.Context) error {

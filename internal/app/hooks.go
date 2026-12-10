@@ -157,8 +157,7 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 	if state != "committed" {
 		return 0
 	}
-	type move struct{ remote, sha string }
-	var moves []move
+	var moves []landing
 	sc := bufio.NewScanner(stdin)
 	for sc.Scan() {
 		f := strings.Split(sc.Text(), " ")
@@ -170,11 +169,12 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 		if !ok || strings.HasSuffix(tracking, "/HEAD") {
 			continue
 		}
-		moves = append(moves, move{remote, f[1]})
+		moves = append(moves, landing{remote, f[1]})
 	}
 	// One deadline for the whole transaction: git waits for this hook.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	a.nudgeLanded(ctx, moves)
 	seen := map[string]bool{}
 	for _, m := range moves {
 		if ctx.Err() != nil {
@@ -185,7 +185,6 @@ func (a *App) ReferenceTransaction(ctx context.Context, state string, stdin io.R
 			continue
 		}
 		seen[m.remote+" "+m.sha] = true
-		a.nudgeLanded(ctx, m.remote, m.sha)
 		// Cheapest checks first: this hook also runs on fetches.
 		if latest, err := a.Store.LatestFull(m.sha); err != nil || latest == nil || !latest.OK {
 			continue // nothing this machine can vouch for: quiet

@@ -214,6 +214,58 @@ func TestFollowGivesUpWhenTheHubDoesNotComeBack(t *testing.T) {
 	}
 }
 
+// A hub that keeps answering with a frame the client cannot read would hold a push forever, silently. After a few
+// streams in a row that bring nothing new, Follow gives up and says why.
+func TestFollowGivesUpAfterStreamsThatBringNothingNew(t *testing.T) {
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/runs/{id}/events", func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {not json\n\n"))
+	})
+	sock := sockServe(t, mux)
+	f := &Follower{
+		Client: dial(t, sock), Retry: time.Millisecond, Emit: func(string) {},
+		Reconnect: func(context.Context) (*client.Client, error) { return dial(t, sock), nil },
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := f.Follow(ctx, "r-1")
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("Follow must stop by itself, got %v (context: %v)", err, ctx.Err())
+	}
+	if n := calls.Load(); n != DefaultStalls {
+		t.Errorf("%d streams, want %d", n, DefaultStalls)
+	}
+	mustHave(t, err.Error(), "5 times in a row", "bad event")
+}
+
+// Streams that do bring events are progress, however often the hub drops them.
+func TestFollowKeepsGoingWhileEachStreamBringsSomethingNew(t *testing.T) {
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/runs/{id}/events", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		n := int(calls.Add(1))
+		for i := 1; i <= n; i++ { // each replay holds one more event than the last, then the stream breaks
+			_, _ = w.Write([]byte(frame("", api.Event{Kind: api.EventJob, Text: fmt.Sprint("e", i)})))
+		}
+		if n == 8 {
+			_, _ = w.Write([]byte(frame("end", api.Run{ID: "r-1", Outcome: api.OutcomePass})))
+		}
+	})
+	sock := sockServe(t, mux)
+	f := &Follower{
+		Client: dial(t, sock), Retry: time.Millisecond, Emit: func(string) {},
+		Reconnect: func(context.Context) (*client.Client, error) { return dial(t, sock), nil },
+	}
+	run, err := f.Follow(context.Background(), "r-1")
+	if err != nil || run.Outcome != api.OutcomePass || calls.Load() != 8 {
+		t.Fatalf("got %+v, %v after %d streams", run, err, calls.Load())
+	}
+}
+
 func TestFollowStopsAtOnceForAnUnknownRun(t *testing.T) {
 	var calls atomic.Int32
 	mux := http.NewServeMux()

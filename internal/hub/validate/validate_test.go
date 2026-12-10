@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -108,6 +110,39 @@ func TestARepoThatRanNoHubAddIsRefused(t *testing.T) {
 	_, err := submit(t, Validator{}, r, r.Head())
 	if msg := refusal(t, err); !strings.Contains(msg, "idem hub add") {
 		t.Errorf("message %q", msg)
+	}
+}
+
+// The gate tests the commit, never the working tree: the validator must judge what git has.
+func TestTheValidatorJudgesTheCommitNotTheWorkingTree(t *testing.T) {
+	r := hubrig.NewRepo(t, map[string]string{".idem.yml": "version: 1\nnot_a_key: true\n"})
+	r.Register()
+	bad := r.Head()
+	if err := os.WriteFile(filepath.Join(r.Dir, ".idem.yml"), []byte(hubrig.ValidConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := submit(t, Validator{}, r, bad)
+	refusal(t, err) // the commit is broken although the file on disk is fine
+
+	good := r.Commit(map[string]string{".idem.yml": hubrig.ValidConfig})
+	if err := os.WriteFile(filepath.Join(r.Dir, ".idem.yml"), []byte("garbage: ["), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(t, Validator{}, r, good); err != nil {
+		t.Errorf("a good commit was refused because of the file on disk: %v", err)
+	}
+}
+
+func TestACommitSubmittedFromAnotherWorktreeIsJudgedByItsOwnTree(t *testing.T) {
+	r := hubrig.NewRepo(t, map[string]string{".idem.yml": "version: 1\nnot_a_key: true\n"})
+	r.Register()
+	bad := r.Head()
+	good := r.Commit(map[string]string{".idem.yml": hubrig.ValidConfig})
+	wt := filepath.Join(t.TempDir(), "wt")
+	r.Git("worktree", "add", "-q", "-b", "wtb", wt, bad) // this checkout holds the broken commit
+	other := &hubrig.Repo{Dir: wt, Common: r.Common}
+	if _, err := submit(t, Validator{}, other, good); err != nil {
+		t.Errorf("the good commit was refused from a worktree at the broken one: %v", err)
 	}
 }
 

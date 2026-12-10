@@ -115,6 +115,42 @@ func TestAnUncommittedTransactionIsNotNudged(t *testing.T) {
 	a.ReferenceTransaction(context.Background(), "prepared", strings.NewReader(moved(repo.Head())))
 }
 
+// movedAll is the stdin of one transaction that moves several remote-tracking refs.
+func movedAll(shas ...string) string {
+	var b strings.Builder
+	for i, sha := range shas {
+		b.WriteString(zeros + " " + sha + " refs/remotes/origin/b" + string(rune('a'+i)) + "\n")
+	}
+	return b.String()
+}
+
+// Several refs moving in one transaction share one dial and one second: git waits for the hook once.
+func TestOneTransactionNudgesEveryShaWithinOneBudget(t *testing.T) {
+	repo, a := landedRepo(t, true)
+	var shas []string
+	for i := 0; i < 3; i++ {
+		shas = append(shas, repo.Commit(map[string]string{"f": string(rune('a' + i))}))
+		makeRunsDir(t, repo)
+	}
+	t.Run("every sha is nudged", func(t *testing.T) {
+		sock, got := landedHub(t, 0)
+		useHub(t, fastEnsure(sock))
+		a.ReferenceTransaction(context.Background(), "committed", strings.NewReader(movedAll(shas...)))
+		if len(got) != 3 {
+			t.Errorf("%d nudges, want 3", len(got))
+		}
+	})
+	t.Run("a stuck hub costs one second in all, not one per sha", func(t *testing.T) {
+		sock, _ := landedHub(t, 10*time.Second)
+		useHub(t, fastEnsure(sock))
+		start := time.Now()
+		a.ReferenceTransaction(context.Background(), "committed", strings.NewReader(movedAll(shas...)))
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("took %v for 3 shas; the budget is one second per hook call", d)
+		}
+	})
+}
+
 // The nudge never keeps git waiting: a hub that is down or stuck costs at most the second it is given.
 func TestADeadOrStuckHubNeverBlocksGit(t *testing.T) {
 	repo, a := landedRepo(t, true)

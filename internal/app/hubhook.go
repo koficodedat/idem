@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,15 +84,38 @@ func (a *App) prePushHub(ctx context.Context, remote string, refs []git.PushedRe
 	if res.Notice != "" {
 		a.say("%s", res.Notice)
 	}
-	a.branchesDeleted(ctx, c, deletes)
-	if len(pushes) == 0 {
-		return HookOK
-	}
-	held, code := a.submitPushes(ctx, c, remote, pushes)
-	if code != HookOK || len(held) == 0 {
+	// Submit first and say nothing until every branch is in: one refusal cancels the whole push in git, so nothing
+	// may have been announced, and no deleted branch's run may have been cancelled, by then.
+	subs, code := a.submitPushes(ctx, c, remote, pushes)
+	if code != HookOK {
 		return code
 	}
+	a.branchesDeleted(ctx, c, deletes)
+	held := a.announce(subs)
+	if len(held) == 0 {
+		return HookOK
+	}
 	return a.holdPush(ctx, opts, c, held)
+}
+
+// submission is one branch the hub took: what was asked, and the answer.
+type submission struct {
+	held bool
+	resp api.SubmitResponse
+}
+
+// announce prints what each submission became and returns the held ones, which the hook waits for.
+func (a *App) announce(subs []submission) []api.SubmitResponse {
+	var held []api.SubmitResponse
+	for _, s := range subs {
+		if s.held {
+			fmt.Fprintln(a.Out, runview.HoldLine(s.resp))
+			held = append(held, s.resp)
+		} else {
+			fmt.Fprint(a.Out, runview.Block(s.resp, true))
+		}
+	}
+	return held
 }
 
 // branchesDeleted tells the hub; a failure is a note, since a deleted branch has nothing to gate.
@@ -103,6 +127,47 @@ func (a *App) branchesDeleted(ctx context.Context, c *client.Client, deletes []g
 	}
 }
 
+// heldBranch reports whether a push of branch to remote waits for its verdict: it may be the deploy branch. A wrong
+// "no" lets code reach the deploy branch before it is tested, so the answer is the union of every sign: main and
+// master (what most repos use, and what is assumed when nothing is known), init.defaultBranch, and the branch the
+// remote's HEAD names, if known. A stale or missing origin/HEAD, or a push by URL, loses only that last sign.
+func (a *App) heldBranch(remote, branch string) bool {
+	if branch == "main" || branch == "master" {
+		return true
+	}
+	if v, err := a.Repo.Run("config", "--get", "init.defaultBranch"); err == nil && v == branch {
+		return true
+	}
+	name := a.remoteName(remote)
+	return name != "" && a.remoteHead(name) == branch
+}
+
+// remoteName is the configured remote a push argument means: the name itself, or the remote whose URL it is (git
+// passes the URL to the hook when the person pushed to one).
+func (a *App) remoteName(remote string) string {
+	if a.namedRemote(remote) {
+		return remote
+	}
+	for _, name := range a.Remotes() {
+		for _, key := range []string{"url", "pushurl"} {
+			urls, err := a.Repo.Run("config", "--get-all", "remote."+name+"."+key)
+			if err == nil && slices.Contains(strings.Split(urls, "\n"), remote) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// remoteHead is the branch refs/remotes/<name>/HEAD names, or "" when it is not set.
+func (a *App) remoteHead(name string) string {
+	ref, err := a.Repo.Run("symbolic-ref", "--quiet", "refs/remotes/"+name+"/HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(ref, "refs/remotes/"+name+"/")
+}
+
 // HubRequest is the hub submission for one pushed branch (`idem submit` builds the same). A push to the remote's
 // default branch is held. remote is a configured remote name, or "" (a bare URL names none).
 func (a *App) HubRequest(remote string, p git.PushedRef) api.SubmitRequest {
@@ -110,7 +175,7 @@ func (a *App) HubRequest(remote string, p git.PushedRef) api.SubmitRequest {
 	if a.namedRemote(remote) {
 		scan, remotes = remote, []string{remote}
 	}
-	isDefault := strings.TrimPrefix(p.RemoteRef, "refs/heads/") == a.DefaultBranch(scan)
+	isDefault := a.heldBranch(remote, strings.TrimPrefix(p.RemoteRef, "refs/heads/"))
 	class := api.ClassNormal
 	if isDefault {
 		class = api.ClassHeld
@@ -121,24 +186,19 @@ func (a *App) HubRequest(remote string, p git.PushedRef) api.SubmitRequest {
 	}
 }
 
-// submitPushes submits every branch and prints what each became. It returns the held submissions (the default
-// branch), which the hook waits for. The first refusal stops it: the push is cancelled.
-func (a *App) submitPushes(ctx context.Context, c *client.Client, remote string, pushes []git.PushedRef) ([]api.SubmitResponse, int) {
-	var held []api.SubmitResponse
+// submitPushes submits every branch, printing nothing for the ones that are taken. The first refusal stops it and
+// prints its reason: the push is cancelled.
+func (a *App) submitPushes(ctx context.Context, c *client.Client, remote string, pushes []git.PushedRef) ([]submission, int) {
+	var subs []submission
 	for _, p := range pushes {
 		req := a.HubRequest(remote, p)
 		resp, err := c.Submit(ctx, req)
 		if err != nil {
 			return nil, a.submitFailed(err)
 		}
-		if req.DefaultBranch {
-			fmt.Fprintln(a.Out, runview.HoldLine(resp))
-			held = append(held, resp)
-		} else {
-			fmt.Fprint(a.Out, runview.Block(resp, true))
-		}
+		subs = append(subs, submission{held: req.DefaultBranch, resp: resp})
 	}
-	return held, HookOK
+	return subs, HookOK
 }
 
 // submitFailed turns the hub's answer to a submission into the hook's message and exit code.
@@ -200,14 +260,27 @@ func (a *App) followFailed(ctx context.Context, run api.Run, err error) int {
 	return HookRefused
 }
 
-// nudgeLanded tells the hub that a remote-tracking ref moved to a sha it holds a run for, so it posts waiting
-// statuses now instead of at its next retry (plan 3.2). Fire and forget: it waits at most a second, says nothing when
-// it fails, and never blocks git.
-func (a *App) nudgeLanded(ctx context.Context, remote, sha string) {
-	if fi, err := os.Stat(filepath.Join(a.Repo.CommonDir, "idem", "runs", sha)); err != nil || !fi.IsDir() {
-		return // the hub makes this directory when it accepts a run: no directory, nothing waiting
+// landing is a remote-tracking ref that moved to sha.
+type landing struct{ remote, sha string }
+
+// withRuns keeps the landings the hub holds a run for, once each. The hub makes <common>/idem/runs/<sha>/ when it
+// accepts a run, so no directory means nothing is waiting.
+func (a *App) withRuns(moves []landing) []landing {
+	var out []landing
+	for _, m := range moves {
+		if fi, err := os.Stat(filepath.Join(a.Repo.CommonDir, "idem", "runs", m.sha)); err == nil && fi.IsDir() && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
 	}
-	if !a.HubMode() {
+	return out
+}
+
+// nudgeLanded tells the hub that remote-tracking refs moved to shas it holds runs for, so it posts waiting statuses
+// now instead of at its next retry (plan 3.2). Fire and forget: one dial and one second for the whole transaction,
+// whatever the number of refs; silent when it fails; never blocks git.
+func (a *App) nudgeLanded(ctx context.Context, moves []landing) {
+	moves = a.withRuns(moves)
+	if len(moves) == 0 || !a.HubMode() {
 		return
 	}
 	opts, err := hubConnect()
@@ -222,5 +295,9 @@ func (a *App) nudgeLanded(ctx context.Context, remote, sha string) {
 	if err != nil {
 		return
 	}
-	_ = c.LandedOn(ctx, remote, sha)
+	for _, m := range moves {
+		if c.LandedOn(ctx, m.remote, m.sha) != nil {
+			return // the hub is slow or gone: the rest would only wait too
+		}
+	}
 }
