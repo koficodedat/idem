@@ -6,48 +6,58 @@ idem: {{.MinIdem}}
 image:                          # pinned by `idem image bump`; never edit the digests by hand
   ref: {{.ImageRef}}
   inputs:                       # what .idem/Dockerfile is built from (idem image inputs)
-    files: [{{join .InputFiles ", "}}]
-{{- if .PackageManager}}
-    package-json: [packageManager]
+    files: [{{join .Inputs.Files ", "}}]
+{{- if .Inputs.PackageJSON}}
+    package-json: [{{join .Inputs.PackageJSON ", "}}]
 {{- end}}
-{{- if .Playwright}}
-    lockfile-packages: ["@playwright/test"]
+{{- if .Inputs.LockfilePackages}}
+    lockfile-packages: [{{quoted .Inputs.LockfilePackages}}]
 {{- end}}
 
 env:                            # the jobs' environment (nothing comes from your shell)
   CI: "1"
   TZ: {{.TZ}}
-  LANG: en_US.UTF-8
+  LANG: {{.Lang}}
 
 jobs:
-  install:
-    network: true
-    cache: [/home/node/.local/share/pnpm/store]
-    env:
-      npm_config_side_effects_cache: "false"
-    steps:
-      - run: pnpm install --frozen-lockfile
 {{- range .Jobs}}
   {{.Name}}:
-    needs: [{{.Needs}}]
-{{- if .Outputs}}
-    outputs: [{{.Outputs}}]
-{{- end}}
-{{- if .E2E}}
-    exclusive: e2e
-    heavy: true
-    timeout: 8m
-    artifacts: [test-results/, playwright-report/]
-{{- end}}
-    steps:
-      - run: {{yaml .Run}}
-{{- end}}
-  audit:
+{{- if .Live}}
     live: true
+{{- end}}
+{{- if .Network}}
     network: true
-    needs: [install]
+{{- end}}
+{{- if .Needs}}
+    needs: [{{join .Needs ", "}}]
+{{- end}}
+{{- if .Cache}}
+    cache: [{{join .Cache ", "}}]
+{{- end}}
+{{- if .Env}}
+    env:
+{{- range $k, $v := .Env}}
+      {{$k}}: {{yaml $v}}
+{{- end}}
+{{- end}}
+{{- if .Outputs}}
+    outputs: [{{join .Outputs ", "}}]
+{{- end}}
+{{- if .Exclusive}}
+    exclusive: {{.Exclusive}}
+{{- end}}
+{{- if .Heavy}}
+    heavy: true
+{{- end}}
+{{- if .Timeout}}
+    timeout: {{.Timeout}}
+{{- end}}
+{{- if .Artifacts}}
+    artifacts: [{{join .Artifacts ", "}}]
+{{- end}}
     steps:
-      - run: pnpm audit --audit-level high
+      - run: {{if .Plain}}{{.Run}}{{else}}{{yaml .Run}}{{end}}
+{{- end}}
   secrets:
     live: true
     uses: idem/secrets

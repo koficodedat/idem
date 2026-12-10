@@ -1,16 +1,20 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/initcmd"
@@ -19,6 +23,7 @@ import (
 
 func newInit() *cobra.Command {
 	var force bool
+	var profileName string
 	c := &cobra.Command{
 		Use:   "init",
 		Short: "Set this repo up for idem: .idem.yml, .idem/Dockerfile, the image workflow and the git hooks",
@@ -32,12 +37,21 @@ func newInit() *cobra.Command {
 			if !ok {
 				return &ExitError{Code: ExitUsage, Err: errors.New("origin is not a github.com repository: idem init names the image after it")}
 			}
-			d, err := initcmd.Detect(a.Repo.Dir, owner, name, a.DefaultBranch("origin"))
+			root := os.DirFS(a.Repo.Dir)
+			var ask func([]initcmd.Candidate) (initcmd.Profile, error)
+			if in := cmd.InOrStdin(); stdinIsTerminal(in) {
+				ask = func(c []initcmd.Candidate) (initcmd.Profile, error) { return promptProfile(in, cmd.OutOrStdout(), c) }
+			}
+			p, why, err := initcmd.Choose(initProfiles, root, profileName, ask)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
-			actionSha := resolveActionSha(cmd)
-			files, err := d.Files(initMinimum(version.Version), actionSha, strings.TrimSuffix(version.Version, "-dev"))
+			fmt.Fprintf(cmd.OutOrStdout(), "profile %s (%s)\n", p.Name(), why)
+			ctx, err := initcmd.NewContext(owner, name, a.DefaultBranch("origin"), initMinimum(version.Version), resolveActionSha(cmd), strings.TrimSuffix(version.Version, "-dev"))
+			if err != nil {
+				return &ExitError{Code: ExitUsage, Err: err}
+			}
+			files, plan, err := initcmd.Generate(p, root, ctx)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
 			}
@@ -65,6 +79,9 @@ func newInit() *cobra.Command {
 				}
 			}
 			w := cmd.OutOrStdout()
+			if old, err := repoRoot.ReadFile(".idem/Dockerfile"); err == nil && initcmd.LacksProfileLine(old) {
+				fmt.Fprintln(w, "note: the existing .idem/Dockerfile was written before profiles and has no `# idem-profile:` line. The new one has it, so the image inputs hash changes once: after the image workflow has built the new image, run `idem image bump`.")
+			}
 			for _, p := range paths {
 				if err := repoRoot.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 					return &ExitError{Code: ExitUsage, Err: err}
@@ -83,12 +100,41 @@ func newInit() *cobra.Command {
 			}
 			fmt.Fprintln(w, "core.hooksPath = .githooks")
 			fmt.Fprintln(w)
-			fmt.Fprint(w, d.Guidance(actionSha, strings.TrimSuffix(version.Version, "-dev")))
+			fmt.Fprint(w, initcmd.Guidance(ctx, plan.Notes))
 			return nil
 		},
 	}
 	c.Flags().BoolVar(&force, "force", false, "overwrite files that already exist")
+	c.Flags().StringVar(&profileName, "profile", "", "the language profile: "+initcmd.ProfileNames()+" (default: found from the files at the repository root)")
 	return c
+}
+
+// initProfiles are the profiles init chooses from; a test swaps in others.
+var initProfiles = initcmd.Profiles
+
+// stdinIsTerminal says whether init can ask a question; a test turns it off.
+var stdinIsTerminal = func(in io.Reader) bool {
+	f, ok := in.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+// promptProfile asks which of several matching profiles to write.
+func promptProfile(in io.Reader, out io.Writer, cands []initcmd.Candidate) (initcmd.Profile, error) {
+	fmt.Fprintln(out, "This repository matches more than one profile:")
+	for i, c := range cands {
+		fmt.Fprintf(out, "  %d) %s (%s)\n", i+1, c.Profile.Name(), strings.Join(c.Evidence, ", "))
+	}
+	r := bufio.NewReader(in)
+	for {
+		fmt.Fprintf(out, "Which one? [1-%d]: ", len(cands))
+		line, err := r.ReadString('\n')
+		if n, convErr := strconv.Atoi(strings.TrimSpace(line)); convErr == nil && n >= 1 && n <= len(cands) {
+			return cands[n-1].Profile, nil
+		}
+		if err != nil {
+			return nil, errors.New("no profile chosen: run `idem init --profile <name>`")
+		}
+	}
 }
 
 // resolveActionSha is the commit of this release's actions (setup, verify): the actions-v<version> tag, which

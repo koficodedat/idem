@@ -1,0 +1,1 @@
+{"name":"alpha","packageManager":"pnpm@12.18.0","scripts":{"test":"vitest run","e2e":"playwright test"}}

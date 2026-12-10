@@ -12,9 +12,9 @@ name: idem-image
 on:
   push:
     branches: ["{{.DefaultBranch}}"]
-    paths: [.idem/**, .idem.yml, .nvmrc, package.json, pnpm-lock.yaml, .github/workflows/idem-image.yml]
+    paths: [.idem/**, .idem.yml{{range .Triggers}}, {{.}}{{end}}, .github/workflows/idem-image.yml]
   pull_request:
-    paths: [.idem/**, .idem.yml, .nvmrc, package.json, pnpm-lock.yaml, .github/workflows/idem-image.yml]
+    paths: [.idem/**, .idem.yml{{range .Triggers}}, {{.}}{{end}}, .github/workflows/idem-image.yml]
   workflow_dispatch:
 
 permissions:
@@ -101,19 +101,13 @@ jobs:
           subject-name: {{.ImageRef}}
           subject-digest: ${{"{{"}} steps.build.outputs.digest {{"}}"}}
           push-to-registry: true
-      - name: pnpm works as the job user without network, on both platforms
+      - name: {{.Smoke.Name}}
         if: steps.tag.outputs.exists != 'true'
         env:
           IMAGE: {{.ImageRef}}
           TAG: ${{"{{"}} steps.tag.outputs.candidate {{"}}"}}
         run: |
-          set -euo pipefail
-          for platform in linux/amd64 linux/arm64; do
-            out=$(docker run --rm --network none --platform "$platform" -v "$PWD:/src:ro" "$IMAGE:$TAG" \
-              sh -c 'mkdir -p /tmp/w && cp /src/package.json /src/pnpm-lock.yaml /tmp/w/ && cd /tmp/w && pnpm --version' 2>&1)
-            echo "$platform: $out"
-            case "$out" in *WARN*|*ERR*|*rror*) echo "::error::pnpm isn't usable offline as the job user on $platform"; exit 1 ;; esac
-          done
+{{indent 10 .Smoke.Script}}
       - name: Publish the checked image under its tag
         if: steps.tag.outputs.exists != 'true'
         env:

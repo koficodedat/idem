@@ -1,16 +1,14 @@
-// Package initcmd is `idem init` (design §5): detect the repo and write .idem.yml, .idem/Dockerfile and the
-// image workflow, then say what to set up by hand.
+// Package initcmd is `idem init` (design §5): pick a profile for the repo, write .idem.yml, .idem/Dockerfile and
+// the image workflow from its plan, then say what to set up by hand.
 package initcmd
 
 import (
 	"bytes"
 	"embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"text/template"
@@ -19,90 +17,28 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/koficodedat/idem/internal/config"
-	"github.com/koficodedat/idem/internal/imageinputs"
 )
 
-//go:embed templates/*.tmpl
+//go:embed templates
 var templates embed.FS
 
 // Repo-controlled values are validated before they reach a Dockerfile, YAML or shell line.
 var (
-	packageManagerRe = regexp.MustCompile(`^pnpm@\d+\.\d+\.\d+(\+sha(1|224|256|384|512)\.[0-9a-f]+)?$`)
-	branchRe         = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
-	tzRe             = regexp.MustCompile(`^[A-Za-z0-9_+/-]+$`)
-	safeRunRe        = regexp.MustCompile(`^[ -~]+$`) // printable ASCII, one line
+	branchRe  = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	tzRe      = regexp.MustCompile(`^[A-Za-z0-9_+/-]+$`)
+	safeRunRe = regexp.MustCompile(`^[ -~]+$`) // printable ASCII, one line
 )
 
-// NodeDigests pins the node base images init knows, by index digest. Unknown versions are an error with the
-// command that finds the digest.
-var NodeDigests = map[string]string{
-	"24.19.0": "sha256:4196d66a565c6f195728d9952f161f4adfe2ad753052a08b7ec7f1c5a6bda42b",
-}
-
-// Detected is what init learned from the repo.
-type Detected struct {
-	Owner, Repo    string
-	DefaultBranch  string
-	Node           string
-	NodeDigest     string
-	PackageManager string // "pnpm@12.18.0"
-	Playwright     string // resolved @playwright/test version, "" when absent
-	Scripts        map[string]string
-	FromCI         []string
-	TZ             string
-}
-
-// Job is one generated job.
-type Job struct {
-	Name, Needs, Run, Outputs string
-	E2E                       bool
-}
-
-// Detect reads the repo at root.
-func Detect(root, owner, repo, defaultBranch string) (*Detected, error) {
-	d := &Detected{Owner: owner, Repo: repo, DefaultBranch: defaultBranch, TZ: hostTZ()}
-	if _, err := os.Stat(filepath.Join(root, imageinputs.Lockfile)); err != nil {
-		return nil, errors.New("no pnpm-lock.yaml: idem init knows pnpm repos so far (write .idem.yml by hand for others)")
-	}
-	nvmrc, err := os.ReadFile(filepath.Join(root, ".nvmrc"))
-	if err != nil {
-		return nil, errors.New("no .nvmrc: init pins the Node version from it")
-	}
-	d.Node = strings.TrimPrefix(strings.TrimSpace(string(nvmrc)), "v")
-	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(d.Node) {
-		return nil, fmt.Errorf(".nvmrc says %q: init needs an exact version like 24.19.0", d.Node)
-	}
-	var ok bool
-	if d.NodeDigest, ok = NodeDigests[d.Node]; !ok {
-		return nil, fmt.Errorf("no pinned digest for node:%s-bookworm yet: find it with `docker buildx imagetools inspect --raw node:%s-bookworm | shasum -a 256` and add it to the Dockerfile", d.Node, d.Node)
-	}
-	var pkg struct {
-		PackageManager string            `json:"packageManager"`
-		Scripts        map[string]string `json:"scripts"`
-	}
-	b, err := os.ReadFile(filepath.Join(root, "package.json"))
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(b, &pkg); err != nil {
-		return nil, fmt.Errorf("package.json: %w", err)
-	}
-	d.PackageManager, d.Scripts = pkg.PackageManager, pkg.Scripts
-	if !packageManagerRe.MatchString(d.PackageManager) {
-		return nil, fmt.Errorf("package.json packageManager is %q: init needs pnpm@<x.y.z> (optionally +sha<n>.<hex>)", d.PackageManager)
-	}
+// NewContext checks the values init takes from outside the repo's files and fills in the host's time zone.
+func NewContext(owner, repo, defaultBranch, minIdem, actionSha, version string) (Context, error) {
 	if !branchRe.MatchString(defaultBranch) {
-		return nil, fmt.Errorf("default branch %q has characters init won't put in a workflow", defaultBranch)
+		return Context{}, fmt.Errorf("default branch %q has characters init won't put in a workflow", defaultBranch)
 	}
-	if !tzRe.MatchString(d.TZ) {
-		d.TZ = "UTC"
+	tz := hostTZ()
+	if !tzRe.MatchString(tz) {
+		tz = "UTC"
 	}
-	lock, _ := os.ReadFile(filepath.Join(root, imageinputs.Lockfile))
-	if v, err := imageinputs.RootVersion(lock, "@playwright/test"); err == nil {
-		d.Playwright = v
-	}
-	d.FromCI = ciRunSteps(filepath.Join(root, ".github", "workflows", "ci.yml"))
-	return d, nil
+	return Context{Owner: owner, Repo: repo, DefaultBranch: defaultBranch, TZ: tz, MinIdem: minIdem, ActionSha: actionSha, Version: version}, nil
 }
 
 func hostTZ() string {
@@ -121,8 +57,8 @@ func hostTZ() string {
 }
 
 // ciRunSteps lists the plain `run:` steps of a workflow (for reference comments).
-func ciRunSteps(path string) []string {
-	b, err := os.ReadFile(path)
+func ciRunSteps(root fs.FS) []string {
+	b, err := fs.ReadFile(root, ".github/workflows/ci.yml")
 	if err != nil {
 		return nil
 	}
@@ -151,95 +87,89 @@ func ciRunSteps(path string) []string {
 	return out
 }
 
-// jobs builds today's T1 order from the package scripts: check → typecheck → unit → build → e2e, plus any
-// script named test:sim or sim after unit.
-func (d *Detected) jobs() []Job {
-	var jobs []Job
-	prev := "install"
-	add := func(name, run string, j Job) {
-		j.Name, j.Needs, j.Run = name, prev, run
-		jobs = append(jobs, j)
-		prev = name
-	}
-	if _, ok := d.Scripts["check"]; ok {
-		add("check", "pnpm run check", Job{})
-	} else if _, ok := d.Scripts["lint"]; ok {
-		add("lint", "pnpm run lint", Job{})
-	}
-	if _, ok := d.Scripts["typecheck"]; ok {
-		add("typecheck", "pnpm run typecheck", Job{})
-	}
-	if _, ok := d.Scripts["test"]; ok {
-		add("unit", "pnpm test", Job{})
-	}
-	for _, s := range []string{"test:sim", "sim"} {
-		if _, ok := d.Scripts[s]; ok {
-			add("sim", "pnpm run "+s, Job{})
-			break
-		}
-	}
-	if _, ok := d.Scripts["build"]; ok {
-		add("build", "pnpm build", Job{Outputs: "dist/"})
-	}
-	if d.Playwright != "" {
-		run := "pnpm exec playwright test"
-		// A repo's own `playwright test …` script keeps its flags (alpha's --trace off); anything else (a
-		// wrapper script) is replaced by plain playwright, which idem's lock and container already cover.
-		if e2e := d.Scripts["e2e"]; strings.HasPrefix(e2e, "playwright test") && safeRunRe.MatchString(e2e) && !strings.ContainsAny(e2e, ";&|`$<>") {
-			run = "pnpm exec " + e2e
-		}
-		// The worker count follows the job's CPU weight (IDEM_CPUS, set when the scheduler enforces), not a fixed
-		// number; 2 is the fallback when it is not set. A repo's own --workers wins.
-		if !strings.Contains(run, "--workers") {
-			run += ` --workers "${IDEM_CPUS:-2}"`
-		}
-		add("e2e", run, Job{E2E: true})
-	}
-	return jobs
+// quote writes s as a YAML double-quoted scalar. A JSON string is one; `<`, `>` and `&` stay as they are so a
+// shell line like `>&2` reads as written.
+func quote(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
-// Files renders every file init writes, keyed by repo-relative path.
-func (d *Detected) Files(minIdem, idemActionSha, idemVersion string) (map[string][]byte, error) {
-	data := map[string]any{
-		"MinIdem": minIdem, "ImageRef": "ghcr.io/" + strings.ToLower(d.Owner) + "/" + strings.ToLower(d.Repo) + "-ci",
-		"InputFiles": []string{".idem/Dockerfile", ".nvmrc"}, "PackageManager": d.PackageManager,
-		"Playwright": d.Playwright, "TZ": d.TZ, "Jobs": d.jobs(), "FromCI": d.FromCI,
-		"Node": d.Node, "NodeDigest": d.NodeDigest, "DefaultBranch": d.DefaultBranch,
-		"IdemActionSha": idemActionSha, "IdemVersion": idemVersion,
+var funcs = template.FuncMap{
+	"join": strings.Join,
+	"yaml": quote,
+	"quoted": func(l []string) string {
+		q := make([]string, len(l))
+		for i, s := range l {
+			q[i] = quote(s)
+		}
+		return strings.Join(q, ", ")
+	},
+	// indent puts n spaces before every non-empty line and drops trailing newlines.
+	"indent": func(n int, s string) string {
+		lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+		for i, l := range lines {
+			if l != "" {
+				lines[i] = strings.Repeat(" ", n) + l
+			}
+		}
+		return strings.Join(lines, "\n")
+	},
+}
+
+// renderTemplate executes the embedded template templates/<name>.
+func renderTemplate(name string, data any) ([]byte, error) {
+	src, err := fs.ReadFile(templates, "templates/"+name)
+	if err != nil {
+		return nil, err
 	}
-	funcs := template.FuncMap{"join": strings.Join, "yaml": func(s string) string {
-		b, _ := json.Marshal(s) // a JSON string is a valid YAML double-quoted scalar
-		return string(b)
-	}}
-	out := map[string][]byte{}
+	t, err := template.New(name).Funcs(funcs).Option("missingkey=error").Parse(string(src))
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, data); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return buf.Bytes(), nil
+}
+
+// Generate asks the profile for its plan and renders every file init writes, keyed by repo-relative path.
+func Generate(p Profile, root fs.FS, ctx Context) (map[string][]byte, *Plan, error) {
+	plan, err := p.Plan(root, ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	data := map[string]any{
+		"MinIdem": ctx.MinIdem, "ImageRef": "ghcr.io/" + strings.ToLower(ctx.Owner) + "/" + strings.ToLower(ctx.Repo) + "-ci",
+		"Inputs": plan.Inputs, "TZ": ctx.TZ, "Lang": plan.Lang, "Jobs": plan.Jobs, "FromCI": ciRunSteps(root),
+		"Triggers": plan.Triggers, "Smoke": plan.Smoke, "DefaultBranch": ctx.DefaultBranch,
+		"IdemActionSha": ctx.ActionSha, "IdemVersion": ctx.Version,
+	}
+	out := map[string][]byte{".idem/Dockerfile": plan.Dockerfile}
 	for path, tmpl := range map[string]string{
 		config.FileName:                    "idem.yml.tmpl",
-		".idem/Dockerfile":                 "Dockerfile.tmpl",
 		".github/workflows/idem-image.yml": "idem-image.yml.tmpl",
 	} {
-		src, err := fs.ReadFile(templates, "templates/"+tmpl)
-		if err != nil {
-			return nil, err
+		if out[path], err = renderTemplate(tmpl, data); err != nil {
+			return nil, nil, err
 		}
-		t, err := template.New(tmpl).Funcs(funcs).Option("missingkey=error").Parse(string(src))
-		if err != nil {
-			return nil, err
-		}
-		var buf bytes.Buffer
-		if err := t.Execute(&buf, data); err != nil {
-			return nil, fmt.Errorf("%s: %w", tmpl, err)
-		}
-		out[path] = buf.Bytes()
 	}
 	if _, err := config.Parse(out[config.FileName]); err != nil {
-		return nil, fmt.Errorf("generated %s doesn't parse: %w", config.FileName, err)
+		return nil, nil, fmt.Errorf("generated %s doesn't parse: %w", config.FileName, err)
 	}
-	return out, nil
+	return out, plan, nil
 }
 
 // Guidance is what init prints after writing: the steps idem never takes itself.
-func (d *Detected) Guidance(idemActionSha, idemVersion string) string {
-	return fmt.Sprintf(`Next, by hand (idem changes no GitHub settings):
+func Guidance(ctx Context, notes []string) string {
+	var pre string
+	if len(notes) > 0 {
+		pre = strings.Join(notes, "\n") + "\n\n"
+	}
+	return pre + fmt.Sprintf(`Next, by hand (idem changes no GitHub settings):
 
 1. Add the verify step as the last step of the required ci job in .github/workflows/ci.yml:
 
@@ -261,5 +191,5 @@ func (d *Detected) Guidance(idemActionSha, idemVersion string) string {
 3. CODEOWNERS: own /.github/workflows/, /.github/CODEOWNERS, /.idem/ and /.idem.yml; require code-owner review.
 4. Org repo? Set the repository variable IDEM_TRUSTED to the logins whose machines may attest.
 5. Merge the image workflow first; when it has built, run `+"`idem image bump`"+`, commit .idem.yml, push.
-`, idemActionSha, idemVersion, d.DefaultBranch)
+`, ctx.ActionSha, ctx.Version, ctx.DefaultBranch)
 }

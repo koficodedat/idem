@@ -1,0 +1,127 @@
+# Builds the idem gate image (.idem/Dockerfile) for linux/amd64 and linux/arm64 and pushes it to
+# ghcr.io/alpha/beta-ci. Written by `idem init`; see https://github.com/koficodedat/idem (design §8).
+#
+# A build happens only when no image exists for the current image inputs (the hash `idem image inputs` prints).
+# Tags: builds on the default branch push inputs-<hash>, the one every later run reuses; a pull request from
+# this repository pushes pr-<number>-<hash>; a manual run on another branch pushes dispatch-<run>-<hash>.
+# Nothing but the default branch ever writes inputs-<hash>. Every image carries the label
+# dev.idem.inputs=<hash>, which `idem image bump` and every run check. Fork and Dependabot pull requests can't
+# push images: a maintainer runs this workflow on the branch (Actions → idem-image → Run workflow).
+name: idem-image
+
+on:
+  push:
+    branches: ["main"]
+    paths: [.idem/**, .idem.yml, .nvmrc, package.json, pnpm-lock.yaml, .github/workflows/idem-image.yml]
+  pull_request:
+    paths: [.idem/**, .idem.yml, .nvmrc, package.json, pnpm-lock.yaml, .github/workflows/idem-image.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idem-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: koficodedat/idem/setup@0123456789abcdef0123456789abcdef01234567 # v0.4.0
+      # Before the existence check: a private repository's packages are private, so an anonymous lookup fails.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image inputs and tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN: ${{ github.run_number }}
+          IMAGE: ghcr.io/alpha/beta-ci
+        run: |
+          set -euo pipefail
+          idem image check
+          hash=$(idem image inputs)
+          short=${hash#sha256:}
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$IMAGE:inputs-$short" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "tag=inputs-$short" >> "$GITHUB_OUTPUT"
+            echo "An image for these inputs exists (inputs-$short): nothing to build."
+            exit 0
+          fi
+          case "$EVENT:$REF" in
+            pull_request:*) tag="pr-${PR}-${short}" ;;
+            *:refs/heads/main) tag="inputs-${short}" ;;
+            *) tag="dispatch-${RUN}-${short}" ;;
+          esac
+          if docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "candidate=candidate-${{ github.run_id }}-${short}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.tag.outputs.exists != 'true'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.tag.outputs.exists != 'true'
+      - id: build
+        if: steps.tag.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: .idem/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # Pushed under a throwaway candidate tag; the real tag is added only after the checks below pass.
+          tags: ghcr.io/alpha/beta-ci:${{ steps.tag.outputs.candidate }}
+          labels: |
+            dev.idem.inputs=${{ steps.tag.outputs.hash }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          provenance: false
+      # Artifact attestations need a public repository (or GitHub Enterprise Cloud); idem image bump says when
+      # provenance can't be verified.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.tag.outputs.exists != 'true' && github.event.repository.visibility == 'public'
+        with:
+          subject-name: ghcr.io/alpha/beta-ci
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: pnpm works as the job user without network, on both platforms
+        if: steps.tag.outputs.exists != 'true'
+        env:
+          IMAGE: ghcr.io/alpha/beta-ci
+          TAG: ${{ steps.tag.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          for platform in linux/amd64 linux/arm64; do
+            out=$(docker run --rm --network none --platform "$platform" -v "$PWD:/src:ro" "$IMAGE:$TAG" \
+              sh -c 'mkdir -p /tmp/w && cp /src/package.json /src/pnpm-lock.yaml /tmp/w/ && cd /tmp/w && pnpm --version' 2>&1)
+            echo "$platform: $out"
+            case "$out" in *WARN*|*ERR*|*rror*) echo "::error::pnpm isn't usable offline as the job user on $platform"; exit 1 ;; esac
+          done
+      - name: Publish the checked image under its tag
+        if: steps.tag.outputs.exists != 'true'
+        env:
+          IMAGE: ghcr.io/alpha/beta-ci
+          CANDIDATE: ${{ steps.tag.outputs.candidate }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE:$CANDIDATE"
+      - name: Next step
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: echo "Pin it on this branch with \`idem image bump --tag $TAG\`, commit .idem.yml and push."
