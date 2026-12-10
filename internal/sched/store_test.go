@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,6 +53,15 @@ func atMost(n int) func(Sample, []Lease) Decision {
 	}
 }
 
+// park blocks until the process is killed. A bare `select {}` is not enough: once the helper's last timer or goroutine
+// is gone, the runtime sees every goroutine asleep and exits the helper with a deadlock error, which makes a live
+// holder look dead. Waiting on a signal channel keeps the runtime's signal goroutine alive, so that cannot happen.
+func park() {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, syscall.SIGUSR2)
+	<-c
+}
+
 func helper(mode string) {
 	s := fastStore(os.Getenv("IDEM_SCHED_DIR"))
 	me := lock.Holder{PID: os.Getpid(), RunID: fmt.Sprintf("r-%d", os.Getpid()), Repo: "helper"}
@@ -63,7 +73,7 @@ func helper(mode string) {
 	}
 	if mode == "ticket" { // hold a ticket forever, never admit
 		fmt.Println("ticketed")
-		select {}
+		park()
 	}
 	h, err := s.Admit(ctx, tk, Pool{CPU: 1, Mem: 1}, atMost(2), nil)
 	if err != nil {
@@ -72,7 +82,7 @@ func helper(mode string) {
 	}
 	fmt.Println("admitted")
 	if mode == "hang" {
-		select {}
+		park()
 	}
 	n := len(s.Leases())
 	time.Sleep(60 * time.Millisecond)

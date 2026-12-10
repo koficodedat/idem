@@ -205,6 +205,15 @@ type silentExec struct {
 	mu           sync.Mutex
 	starts       []time.Duration
 	live         []bool // whether each step's context was live when it started
+	sctx         context.Context
+}
+
+// hungStop reports whether idem's hang rule has stopped the running step. The watcher stops the step in the same
+// goroutine that took the read that found it hung, so no read the fake answers after this is true can be an earlier one.
+func (f *silentExec) hungStop() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sctx != nil && errors.Is(context.Cause(f.sctx), errHung)
 }
 
 func (f *silentExec) containerName(job *config.Job, i int) string {
@@ -224,6 +233,7 @@ func (f *silentExec) step(ctx context.Context, job *config.Job, i int, _ config.
 	f.mu.Lock()
 	f.starts = append(f.starts, f.clock.now().Sub(hangT0))
 	f.live = append(f.live, ctx.Err() == nil)
+	f.sctx = ctx
 	f.mu.Unlock()
 	var exit chan int
 	if i < len(f.exit) {
@@ -260,6 +270,7 @@ func (f *silentExec) startedAt(i int) time.Duration {
 // reads' time, whatever the real poll is. answer gives the read for the read's number (from 1) and virtual time.
 type cgroupFake struct {
 	clock  *vclock
+	frozen func() bool // true once the job is stopped: the watcher goes on reading until its context ends, and those reads must not move the time the tests check
 	answer func(ctx context.Context, n int, at time.Duration) (sample.CgroupRead, error)
 	mu     sync.Mutex
 	n      int
@@ -268,6 +279,9 @@ type cgroupFake struct {
 }
 
 func (f *cgroupFake) read(ctx context.Context, name string) (sample.CgroupRead, error) {
+	if f.frozen != nil && f.frozen() {
+		return sample.CgroupRead{}, errors.New("job stopped")
+	}
 	at := f.clock.add(50 * time.Millisecond)
 	f.mu.Lock()
 	f.n++
@@ -306,7 +320,8 @@ func hangMon(t *testing.T, mode userconfig.Mode) *load.Monitor {
 
 func newHangRig(answer func(context.Context, int, time.Duration) (sample.CgroupRead, error)) (*silentExec, *cgroupFake) {
 	c := newVClock()
-	return &silentExec{clock: c}, &cgroupFake{clock: c, answer: answer}
+	ex := &silentExec{clock: c}
+	return ex, &cgroupFake{clock: c, answer: answer, frozen: ex.hungStop}
 }
 
 const hangWindow = 300 * time.Millisecond

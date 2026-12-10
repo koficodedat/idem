@@ -709,7 +709,9 @@ func TestBusyErrorNamesMemoryAndTheLane(t *testing.T) {
 		s.VM.Mem = 14 * gib // other containers leave less than 8 GiB under the VM's 14.45 GiB ceiling
 		return s, nil
 	})
-	m.Queue = 100 * time.Millisecond
+	// Long enough that a loaded machine still reaches the job's first admission decision before the queue ends;
+	// the job's line records what that decision waited for.
+	m.Queue = 2 * time.Second
 	_, err := m.Enter(context.Background(), &config.Job{Name: "big", Weight: &config.Weight{Mem: 8 * gib}}, false, nil)
 	var busy *BusyError
 	if !errors.As(err, &busy) || !busy.OtherBelowMem || busy.Lane != sched.Light {
