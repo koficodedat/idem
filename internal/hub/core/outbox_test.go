@@ -15,7 +15,13 @@ func entry(id string, kind api.PostKind) api.OutboxEntry {
 	if kind == api.PostFinal {
 		state = api.PostSuccess
 	}
-	return api.OutboxEntry{ID: id, RunID: "r-1", Kind: kind, Sha: hex40("a"), Owner: "acme", Repo: "alpha", State: state}
+	return api.OutboxEntry{ID: id, RunID: "r-1", RunAt: epoch, Kind: kind, Sha: hex40("a"), Owner: "acme", Repo: "alpha", State: state}
+}
+
+// newerRun is an entry of a later run of the same sha.
+func newerRun(e api.OutboxEntry) api.OutboxEntry {
+	e.RunID, e.RunAt = "r-2", epoch.Add(time.Minute)
+	return e
 }
 
 type outboxRig struct {
@@ -229,14 +235,80 @@ func TestADeliveredOlderPostStaysAsAMarker(t *testing.T) {
 	}
 }
 
-func TestDifferentRunsDoNotReplaceEachOther(t *testing.T) {
+func TestANewerRunsPostRetiresAnOlderRunsUndeliveredPosts(t *testing.T) {
 	o := newOutboxRig(t)
-	old := entry("p-old", api.PostFinal)
-	old.RunID = "r-old"
+	o.gh.Unknown = map[string]bool{hex40("a"): true}
+	_ = o.box.Enqueue(entry("p-old-run", api.PostRunning))
+	old := entry("p-old-final", api.PostFinal)
+	old.State = api.PostError
 	_ = o.box.Enqueue(old)
-	_ = o.box.Enqueue(entry("p-new", api.PostQueued)) // same sha, another run (the sha was pushed again)
-	if _, ok, _ := o.store.GetOutbox("p-new"); !ok {
+	_ = o.box.Enqueue(newerRun(entry("p-new-queued", api.PostQueued))) // the sha was pushed again
+	if _, ok, _ := o.store.GetOutbox("p-new-queued"); !ok {
 		t.Fatal("a post of a new run must not be dropped because an old run's final post exists")
+	}
+	got := o.get("p-old-final")
+	if !got.Delivered || got.LastError != "replaced by a newer run" {
+		t.Fatalf("the old final is retired but kept, so its run can end: %+v", got)
+	}
+	o.gh.Land(hex40("a"))
+	o.flush()
+	posts := o.gh.Accepted(hex40("a"))
+	if len(posts) != 1 || posts[0].ID != "p-new-queued" {
+		t.Fatalf("only the newer run's post goes out: %+v", posts)
+	}
+	if got := o.box.TakeRetired(); len(got) != 1 || got[0] != "r-1" {
+		t.Fatalf("the old run is reported so it can end: %v", got)
+	}
+	if got := o.box.TakeRetired(); len(got) != 0 {
+		t.Fatalf("reported twice: %v", got)
+	}
+}
+
+func TestAnOlderRunsPostWrittenLateIsNeverSent(t *testing.T) {
+	o := newOutboxRig(t)
+	_ = o.box.Enqueue(newerRun(entry("p-new", api.PostRunning)))
+	late := entry("p-old-final", api.PostFinal)
+	_ = o.box.Enqueue(late)
+	o.flush()
+	for _, p := range o.gh.Accepted(hex40("a")) {
+		if p.ID == "p-old-final" {
+			t.Fatal("an older run's final status must not land after a newer run's post")
+		}
+	}
+	if !o.get("p-old-final").Delivered {
+		t.Fatal("it is kept as a retired marker")
+	}
+	if got := o.box.TakeRetired(); len(got) != 1 || got[0] != "r-1" {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestPostsToOtherRemotesOrShasAreNotRetired(t *testing.T) {
+	o := newOutboxRig(t)
+	other := newerRun(entry("p-other", api.PostQueued))
+	other.Repo = "mirror"
+	_ = o.box.Enqueue(entry("p-a", api.PostFinal))
+	_ = o.box.Enqueue(other)
+	sha := newerRun(entry("p-sha", api.PostQueued))
+	sha.Sha = hex40("b")
+	_ = o.box.Enqueue(sha)
+	if o.get("p-a").Delivered {
+		t.Fatal("different remote or sha: nothing to retire")
+	}
+}
+
+func TestOutboxRemoveAndEntriesTakeTheLock(t *testing.T) {
+	o := newOutboxRig(t)
+	_ = o.box.Enqueue(entry("p-1", api.PostFinal))
+	es, err := o.box.Entries()
+	if err != nil || len(es) != 1 {
+		t.Fatalf("%v %v", es, err)
+	}
+	if err := o.box.Remove(func(e api.OutboxEntry) bool { return e.RunID == "r-1" }); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := o.box.Backlog(); n != 0 {
+		t.Fatalf("backlog %d", n)
 	}
 }
 

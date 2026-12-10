@@ -143,9 +143,30 @@ func (s *Store) removeFile(dir, name string) error {
 	return nil
 }
 
+// CleanTemp removes the temp files a crashed write left behind. Call it once at start, while holding the instance
+// lock. Never call it while the hub runs: a temp file may be another goroutine's write in progress, and removing it
+// makes that write fail.
+func (s *Store) CleanTemp() error {
+	for _, d := range []string{dirRuns, dirEvents, dirOutbox} {
+		ents, err := os.ReadDir(filepath.Join(s.root, d))
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), tempPrefix) {
+				if err := os.Remove(s.path(d, e.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // loadDir reads every file of dir with decode. Files that cannot be read, do not decode, or whose name does not match
-// their id go to quarantine/ and their new paths are returned. Leftover temp files are removed: only a crashed write
-// leaves one, and the hub holds the instance lock while it loads.
+// their id go to quarantine/ and their new paths are returned. Temp files are skipped: they belong to a write in
+// progress (CleanTemp removes the leftovers of a crash). A file that vanishes between the directory listing and the
+// read was deleted or replaced by someone else; it is skipped, not quarantined.
 func loadDir[T any](s *Store, dir string, decode func([]byte) (T, error), idOf func(T) string) ([]T, []string, error) {
 	ents, err := os.ReadDir(filepath.Join(s.root, dir))
 	if err != nil {
@@ -156,10 +177,12 @@ func loadDir[T any](s *Store, dir string, decode func([]byte) (T, error), idOf f
 	for _, e := range ents {
 		name := e.Name()
 		if strings.HasPrefix(name, tempPrefix) {
-			_ = os.Remove(s.path(dir, name))
 			continue
 		}
 		v, err := readOne(s, dir, name, decode, idOf)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			q, qerr := s.quarantine(dir, name)
 			if qerr != nil {

@@ -37,7 +37,7 @@ func Order(runs []api.Run) []api.Run {
 
 // dispatch starts as many waiting runs as there are free slots.
 func dispatch(runs []api.Run, set Settings) []Decision {
-	free := set.cap() - active(runs)
+	free := set.cap() - active(runs) - stopping(runs, set.Live)
 	var out []Decision
 	for _, r := range Order(runs) {
 		if len(out) >= free {
@@ -46,6 +46,17 @@ func dispatch(runs []api.Run, set Settings) []Decision {
 		out = append(out, Decision{Op: OpDispatch, RunID: r.ID})
 	}
 	return out
+}
+
+// stopping counts the workers that are still live although their run is not active any more.
+func stopping(runs []api.Run, live map[string]bool) int {
+	n := 0
+	for id := range live {
+		if r, ok := find(runs, id); !ok || !r.State.Active() {
+			n++
+		}
+	}
+	return n
 }
 
 func active(runs []api.Run) int {

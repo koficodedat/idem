@@ -45,6 +45,11 @@ type Worker interface {
 // Poster delivers one status to GitHub. It returns the HTTP status of the answer, or an error when no answer came
 // back. A status in 200..299 means delivered; anything else is retried later. The same entry may arrive twice after
 // a crash, so a Poster must treat a repeat as harmless.
+//
+// The engine never posts a final error for a reuse-class run that was cancelled or superseded, but the real Poster
+// must still apply the kept-success rule itself (plan 17.3): never post a pending or error status over the newest
+// trusted success that names the same tree. It can see statuses the engine cannot, for example a pass posted by a
+// synchronous run.
 type Poster interface {
 	Post(ctx context.Context, e api.OutboxEntry) (status int, err error)
 }
@@ -52,6 +57,7 @@ type Poster interface {
 // Store is the durable state. internal/hub/store implements it. Every call that writes is one crash point: when it
 // returns nil the data is on disk.
 type Store interface {
+	CleanTemp() error       // removes what a crashed write left; Start calls it once, never while writers run
 	Create(r api.Run) error // fails with store.ErrExists when the id is taken
 	Save(r api.Run) error
 	LoadRuns() (runs []api.Run, quarantined []string, err error)

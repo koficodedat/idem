@@ -58,12 +58,14 @@ func (s *sim) pick(f func(api.Run) bool) (api.Run, bool) {
 
 func (s *sim) submit() {
 	s.n++
+	// The ref and the default-branch flag vary separately: a ref may be flagged on one run and not on another.
 	ref := simRefs[s.rng.IntN(len(simRefs))]
+	class := []api.Class{api.ClassNormal, api.ClassNormal, api.ClassHeld, api.ClassReuse}[s.rng.IntN(4)]
 	r := api.Run{
 		ID: fmt.Sprintf("r%03d", s.n), Proto: api.Proto, Sha: fmt.Sprintf("sha%03d", s.n),
 		Repo: api.RepoRef{CommonDir: simRepos[s.rng.IntN(len(simRepos))]},
-		Tree: simTrees[s.rng.IntN(len(simTrees))], Ref: ref, Class: api.ClassNormal,
-		DefaultBranch: ref == "refs/heads/main", State: api.StateQueued, Submitted: s.now,
+		Tree: simTrees[s.rng.IntN(len(simTrees))], Ref: ref, Class: class,
+		DefaultBranch: s.rng.IntN(4) == 0, State: api.StateQueued, Submitted: s.now,
 	}
 	if _, dup := FindDuplicate(s.runs, r.Repo.CommonDir, r.Sha); dup {
 		s.failf("generated a duplicate")
@@ -113,7 +115,14 @@ func (s *sim) completePosting() {
 
 func (s *sim) step(ev Event) {
 	snap := cloneRuns(s.runs)
-	ds := Step(s.runs, ev, s.set, s.now)
+	set := s.set
+	set.Live = map[string]bool{} // workers still stopping hold slots too
+	for _, r := range s.runs {
+		if s.rng.IntN(6) == 0 {
+			set.Live[r.ID] = true
+		}
+	}
+	ds := Step(s.runs, ev, set, s.now)
 	for _, d := range ds {
 		i := s.find(d.RunID)
 		if i < 0 {
@@ -180,6 +189,9 @@ func (s *sim) checkSupersede(r api.Run, d Decision) {
 
 func (s *sim) checkMove(before, after api.Run, d Decision) {
 	s.t.Helper()
+	if after.Attempt > MaxAttempts {
+		s.failf("run %s requeued %d times, cap %d", after.ID, after.Attempt, MaxAttempts)
+	}
 	if after.Restarts > 3 {
 		s.failf("run %s restarted %d times", after.ID, after.Restarts)
 	}

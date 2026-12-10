@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/policy"
@@ -16,10 +17,11 @@ func (e *Engine) execute(ctx context.Context, run api.Run) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.stopWorker(run.ID)
+	delete(e.live, run.ID) // from here the run's own state decides whether it holds a slot
 	if e.root.Err() != nil {
 		return
 	}
-	e.report(e.handle(policy.Finished{RunID: run.ID, Verdict: v}))
+	e.deliver(run.ID, &heldVerdict{v: v})
 }
 
 // runWorker calls the worker. A panic becomes an error verdict: the hub outlives any one run.
@@ -30,6 +32,69 @@ func (e *Engine) runWorker(ctx context.Context, run api.Run) (v api.Verdict) {
 		}
 	}()
 	return e.o.Worker.Run(ctx, run, &view{e: e, id: run.ID})
+}
+
+// heldVerdict is a verdict that could not be written yet. The run stays active, and so keeps its slot, and the
+// write is retried from Flush with a growing wait, until it works or the run ends another way.
+type heldVerdict struct {
+	v        api.Verdict
+	attempts int
+	due      time.Time
+}
+
+const maxVerdictWait = 30 * time.Second
+
+// verdictWait is the wait after the given number of failed writes: 1s, 2s, 4s, ... up to 30s.
+func verdictWait(attempts int) time.Duration {
+	if attempts > 5 {
+		return maxVerdictWait
+	}
+	return min(time.Second<<max(attempts-1, 0), maxVerdictWait)
+}
+
+// deliver gives the verdict to policy. If the write fails the verdict is kept for a retry. The caller holds the lock.
+func (e *Engine) deliver(id string, h *heldVerdict) {
+	err := e.handle(policy.Finished{RunID: id, Verdict: h.v})
+	if err == nil {
+		err = e.repairRun(id)
+	}
+	if err == nil {
+		delete(e.held, id)
+		return
+	}
+	e.report(err)
+	h.attempts++
+	h.due = e.now().Add(verdictWait(h.attempts))
+	e.held[id] = h
+}
+
+// repairRun redoes the post of a run that is posting. Its first try may have failed after the run file was written.
+func (e *Engine) repairRun(id string) error {
+	if r, ok := e.runs[id]; ok && r.State == api.StatePosting {
+		return e.postFinal(r)
+	}
+	return nil
+}
+
+// retryHeld tries the verdicts that are due again. It returns when the next one is due (zero when none waits).
+func (e *Engine) retryHeld() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var next time.Time
+	for id, h := range e.held {
+		if e.root.Err() != nil {
+			break
+		}
+		if e.now().Before(h.due) {
+			next = earliest(next, h.due)
+			continue
+		}
+		e.deliver(id, h)
+		if again, ok := e.held[id]; ok {
+			next = earliest(next, again.due)
+		}
+	}
+	return next
 }
 
 // view is the worker's window on its run.

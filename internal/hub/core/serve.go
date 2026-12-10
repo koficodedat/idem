@@ -25,6 +25,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.root = ctx
+	if err := e.o.Store.CleanTemp(); err != nil {
+		return fmt.Errorf("clean temp files: %w", err)
+	}
 	runs, bad, err := e.o.Store.LoadRuns()
 	if err != nil {
 		return fmt.Errorf("load runs: %w", err)
@@ -63,22 +66,22 @@ func (e *Engine) repair() error {
 
 // sweepOrphans removes delivered posts whose run is gone from disk.
 func (e *Engine) sweepOrphans() error {
-	es, err := e.o.Store.ListOutbox()
-	if err != nil {
-		return err
-	}
-	for _, x := range es {
-		if _, ok := e.runs[x.RunID]; !ok && x.Delivered {
-			if err := e.o.Store.DeleteOutbox(x.ID); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return e.outbox.Remove(func(x api.OutboxEntry) bool {
+		_, ok := e.runs[x.RunID]
+		return !ok && x.Delivered
+	})
 }
 
-// Flush delivers the posts that are due and returns when the next retry is due (zero if none waits).
-func (e *Engine) Flush(ctx context.Context) (time.Time, error) { return e.outbox.Flush(ctx) }
+// Flush does the engine's timed work: it retries verdicts that could not be saved, then delivers the posts that are
+// due. It returns when the next of either is due (zero if none waits).
+func (e *Engine) Flush(ctx context.Context) (time.Time, error) {
+	retry := e.retryHeld()
+	next, err := e.outbox.Flush(ctx)
+	e.mu.Lock()
+	e.report(e.endRetired())
+	e.mu.Unlock()
+	return earliest(retry, next), err
+}
 
 // Nudge retries the posts of a sha now. The hub calls it when the push lands on GitHub.
 func (e *Engine) Nudge(sha string) error { return e.outbox.Nudge(sha) }

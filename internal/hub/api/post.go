@@ -59,7 +59,9 @@ func (k PostKind) Rank() int {
 // OutboxEntry is one status not yet delivered: outbox/<ID>.json. The ID is built from the run, the kind and the
 // remote, so writing the same post twice (after a crash) writes one file.
 //
-// Delivered entries stay on disk until the run is done, so a restart can tell "posted" from "never written".
+// Delivered entries stay on disk until the run is done, so a restart can tell "posted" from "never written". A final
+// entry retired by a newer run is kept the same way, marked delivered with LastError "replaced by a newer run", so
+// its run can still end.
 type OutboxEntry struct {
 	ID    string    `json:"id"`
 	RunID string    `json:"run_id"`
@@ -70,6 +72,10 @@ type OutboxEntry struct {
 	Repo  string    `json:"repo,omitempty"`
 	State PostState `json:"state"`
 	Text  string    `json:"text,omitempty"` // what follows "idem/1 tree=<tree> " in the description
+
+	// RunAt is the run's submit time. When one sha has several runs (it was pushed again), the newest run's posts
+	// win: an older run's undelivered post is retired instead of landing after a newer result.
+	RunAt time.Time `json:"run_at,omitzero"`
 
 	Created     time.Time `json:"created,omitzero"`
 	Due         time.Time `json:"due,omitzero"`     // earliest next attempt

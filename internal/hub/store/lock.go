@@ -35,6 +35,9 @@ type Lock struct {
 // AcquireLock takes flock(LOCK_EX|LOCK_NB) on <dir>/hub.lock and writes this process's pid to <dir>/hub.pid. The pid
 // is in a side file so a hub that loses the race can name the holder without touching the locked file. A hub that
 // cannot get the lock gets a *HeldError.
+//
+// Known limit (left as is, it is cosmetic): a killed hub leaves hub.pid behind. A second hub that fails to lock in the
+// instant between the next hub's lock and its pid write can name that stale pid in the message.
 func AcquireLock(dir string) (*Lock, error) {
 	f, err := os.OpenFile(filepath.Join(dir, LockFile), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

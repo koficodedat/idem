@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,18 +147,90 @@ func TestLoadQuarantinesCorruptFiles(t *testing.T) {
 	}
 }
 
-func TestLoadRemovesStaleTempFiles(t *testing.T) {
+func TestLoadLeavesTempFilesAlone(t *testing.T) {
 	s, root := open(t)
-	tmp := filepath.Join(root, "runs", ".tmp-12345")
+	tmp := filepath.Join(root, "outbox", ".tmp-12345") // another writer's file, still being written
 	if err := os.WriteFile(tmp, []byte(`{"id":"r-x"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ListOutbox(); err != nil {
 		t.Fatal(err)
 	}
 	runs, bad, err := s.LoadRuns()
 	if err != nil || len(runs) != 0 || len(bad) != 0 {
 		t.Fatalf("runs=%v bad=%v err=%v", runs, bad, err)
 	}
-	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
-		t.Fatal("a half-written temp file must be removed")
+	if _, err := os.Stat(tmp); err != nil {
+		t.Fatalf("listing must not delete a file that is being written: %v", err)
+	}
+}
+
+func TestCleanTempRemovesLeftoversOfACrashedWrite(t *testing.T) {
+	s, root := open(t)
+	var tmps []string
+	for _, d := range []string{"runs", "outbox", "events"} {
+		p := filepath.Join(root, d, ".tmp-999")
+		if err := os.WriteFile(p, []byte(`{"id":`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmps = append(tmps, p)
+	}
+	keep := filepath.Join(root, "runs", "r-1.json")
+	_ = s.Save(run("r-1"))
+	if err := s.CleanTemp(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range tmps {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s was not removed", p)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("a real run file must stay: %v", err)
+	}
+}
+
+// One goroutine writes and deletes entries while another lists them, the way the flush loop and the engine do.
+// Nothing may fail, and nothing may end up in quarantine (a file that vanishes between ReadDir and ReadFile is
+// not corrupt). Run with -race.
+func TestConcurrentPutListDeleteOnRealDisk(t *testing.T) {
+	s, root := open(t)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if _, err := s.ListOutbox(); err != nil {
+					t.Errorf("ListOutbox: %v", err)
+					return
+				}
+				if _, _, err := s.LoadRuns(); err != nil {
+					t.Errorf("LoadRuns: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 300; i++ {
+		e := api.OutboxEntry{ID: "r-x-final-" + strconv.Itoa(i%5), RunID: "r-x", Kind: api.PostFinal, Sha: "abc", State: api.PostSuccess}
+		if err := s.PutOutbox(e); err != nil {
+			t.Fatalf("PutOutbox %d: %v", i, err)
+		}
+		if i%3 == 0 {
+			if err := s.DeleteOutbox(e.ID); err != nil {
+				t.Fatalf("DeleteOutbox %d: %v", i, err)
+			}
+		}
+		if err := s.Save(run("r-" + strconv.Itoa(i%4))); err != nil {
+			t.Fatalf("Save %d: %v", i, err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if q, _ := os.ReadDir(filepath.Join(root, "quarantine")); len(q) != 0 {
+		t.Fatalf("%d files were quarantined, but nothing was ever corrupt", len(q))
 	}
 }
 

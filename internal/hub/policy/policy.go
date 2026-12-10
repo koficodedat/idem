@@ -27,11 +27,18 @@ const DefaultCap = 6
 // MaxRestarts is how often a run may be interrupted by a hub restart before it ends in error.
 const MaxRestarts = 3
 
+// MaxAttempts is how often one run may be requeued after not-tested verdicts, over all reasons, before it ends as
+// not tested.
+const MaxAttempts = 3
+
 // Settings are the knobs the hub passes in.
 type Settings struct {
 	Cap         int  // active runs allowed; 0 means DefaultCap
 	KeepRunning bool // a newer push does not interrupt a run that already started (hub.yml)
 	Paused      bool // dispatch nothing (Docker down, disk low); everything else still works
+	// Live lists the runs whose worker has not returned. A run that is no longer active (it was superseded or
+	// cancelled just now) but whose worker is still stopping still uses the machine, so it holds a slot.
+	Live map[string]bool
 }
 
 // DefaultSettings returns the defaults.

@@ -129,6 +129,27 @@ func resolveAttached(runs []api.Run) []Decision {
 	return out
 }
 
+// Merge folds a second submission of the same sha into the run that exists. The remotes are joined (existing first),
+// so every remote the sha was pushed to gets its status. A push of the sha to the default branch, or one that asks
+// for the held class, makes the run held: it goes to the front and is never superseded. Nothing else changes: not
+// the id, the state or the submit time.
+func Merge(existing, in api.Run) api.Run {
+	out := existing
+	out.Remotes = slices.Clone(existing.Remotes)
+	for _, name := range in.Remotes {
+		if !slices.Contains(out.Remotes, name) {
+			out.Remotes = append(out.Remotes, name)
+		}
+	}
+	if in.DefaultBranch && !existing.DefaultBranch {
+		out.DefaultBranch, out.Ref = true, in.Ref
+	}
+	if isHeld(in) {
+		out.Class = api.ClassHeld
+	}
+	return out
+}
+
 // FindDuplicate returns the live run of this sha in this repo, if any. A run that ended as cancelled or superseded
 // is not live for this purpose: pushing the sha again starts a new run. A done run is not live either.
 func FindDuplicate(runs []api.Run, commonDir, sha string) (api.Run, bool) {

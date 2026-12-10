@@ -67,6 +67,7 @@ func (e *Engine) after(d policy.Decision, prev, next api.Run) error {
 func (e *Engine) spawn(run api.Run) {
 	ctx, cancel := context.WithCancel(e.root)
 	e.cancels[run.ID] = cancel
+	e.live[run.ID] = true
 	e.o.Spawn(func() { e.execute(ctx, run) })
 }
 
@@ -82,7 +83,7 @@ func (e *Engine) post(run api.Run, kind api.PostKind, text string) error {
 	if run.Class == api.ClassReuse {
 		return nil
 	}
-	return e.enqueue(entriesFor(run, kind, api.PostPending, text))
+	return e.enqueue(entriesFor(run, kind, api.PostPending, text, targets(run)))
 }
 
 func (e *Engine) postQueued(run api.Run) error {
@@ -99,16 +100,27 @@ func (e *Engine) postQueued(run api.Run) error {
 // postFinal queues the run's final status. Writing it twice is harmless (same ids). A run with nothing to post to
 // is done at once.
 func (e *Engine) postFinal(run api.Run) error {
-	if err := e.enqueue(entriesFor(run, api.PostFinal, finalState(run.Outcome), run.Detail)); err != nil {
+	if err := e.enqueue(entriesFor(run, api.PostFinal, finalState(run.Outcome), run.Detail, finalTargets(run))); err != nil {
 		return err
 	}
 	return e.completeIfDelivered(run.ID)
 }
 
+// enqueue writes the entries. A newer run's post may retire an older run's final post; that run can then end.
 func (e *Engine) enqueue(es []api.OutboxEntry) error {
 	for _, x := range es {
 		if err := e.outbox.Enqueue(x); err != nil {
 			return fmt.Errorf("outbox %s: %w", x.ID, err)
+		}
+	}
+	return e.endRetired()
+}
+
+// endRetired lets the runs whose final post was retired end. The caller holds the lock.
+func (e *Engine) endRetired() error {
+	for _, id := range e.outbox.TakeRetired() {
+		if err := e.completeIfDelivered(id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -120,7 +132,7 @@ func (e *Engine) completeIfDelivered(id string) error {
 	if !ok || run.State != api.StatePosting {
 		return nil
 	}
-	es, err := e.o.Store.ListOutbox()
+	es, err := e.outbox.Entries()
 	if err != nil {
 		return err
 	}
@@ -130,7 +142,7 @@ func (e *Engine) completeIfDelivered(id string) error {
 			got++
 		}
 	}
-	if got < len(targets(run)) {
+	if got < len(finalTargets(run)) {
 		return nil
 	}
 	return e.apply(policy.Decision{Op: policy.OpDone, RunID: id})
@@ -138,18 +150,7 @@ func (e *Engine) completeIfDelivered(id string) error {
 
 // purge removes the outbox files of a run that is done.
 func (e *Engine) purge(id string) error {
-	es, err := e.o.Store.ListOutbox()
-	if err != nil {
-		return err
-	}
-	for _, x := range es {
-		if x.RunID == id {
-			if err := e.o.Store.DeleteOutbox(x.ID); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return e.outbox.Remove(func(x api.OutboxEntry) bool { return x.RunID == id })
 }
 
 // delivered is the outbox's callback for an accepted status.

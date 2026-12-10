@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -39,6 +40,8 @@ type Engine struct {
 	mu      sync.Mutex
 	runs    map[string]api.Run
 	cancels map[string]context.CancelFunc // per active run; cancelling stops its worker
+	live    map[string]bool               // runs whose worker has not returned yet
+	held    map[string]*heldVerdict       // verdicts that could not be saved yet
 	root    context.Context
 }
 
@@ -55,7 +58,7 @@ func New(o Options) *Engine {
 	}
 	e := &Engine{
 		o: o, runs: map[string]api.Run{}, cancels: map[string]context.CancelFunc{}, root: context.Background(),
-		outbox: NewOutbox(o.Store, o.Poster, o.Clock),
+		live: map[string]bool{}, held: map[string]*heldVerdict{}, outbox: NewOutbox(o.Store, o.Poster, o.Clock),
 	}
 	e.outbox.OnDelivered = e.delivered
 	return e
@@ -118,7 +121,7 @@ func (e *Engine) Submit(in api.Run) (SubmitResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if dup, ok := policy.FindDuplicate(e.snapshot(), in.Repo.CommonDir, in.Sha); ok {
-		return SubmitResult{Run: dup, Duplicate: true}, nil
+		return e.merge(dup, in)
 	}
 	run, err := e.create(in)
 	if err != nil {
@@ -133,6 +136,40 @@ func (e *Engine) Submit(in api.Run) (SubmitResult, error) {
 		return SubmitResult{Run: e.runs[run.ID]}, err
 	}
 	return SubmitResult{Run: e.runs[run.ID]}, nil
+}
+
+// merge folds a second submission of a live sha into its run (policy.Merge): more remotes, or the default branch. The
+// run keeps its id and state. Posts for the new remotes are queued for the state the run is in, even when its outcome
+// is already decided. The caller holds the lock.
+func (e *Engine) merge(dup, in api.Run) (SubmitResult, error) {
+	merged := policy.Merge(dup, in)
+	if !reflect.DeepEqual(merged, dup) {
+		if err := e.o.Store.Save(merged); err != nil {
+			return SubmitResult{}, fmt.Errorf("save run %s: %w", merged.ID, err)
+		}
+		e.runs[merged.ID] = merged
+		e.note(merged, "merged a second push of the sha")
+		if err := e.handle(policy.Submitted{}); err != nil {
+			return SubmitResult{Run: e.runs[merged.ID], Duplicate: true}, err
+		}
+		if err := e.repost(e.runs[merged.ID]); err != nil {
+			return SubmitResult{Run: e.runs[merged.ID], Duplicate: true}, err
+		}
+	}
+	return SubmitResult{Run: e.runs[merged.ID], Duplicate: true}, nil
+}
+
+// repost writes the status of the run's current state again. Same ids, so only posts that are missing are new.
+func (e *Engine) repost(r api.Run) error {
+	switch r.State {
+	case api.StateQueued:
+		return e.postQueued(r)
+	case api.StateRunning:
+		return e.post(r, api.PostRunning, "running")
+	case api.StatePosting:
+		return e.postFinal(r)
+	}
+	return nil
 }
 
 // create writes the new run file. Two runs of one sha in one second collide on the id; the next second is used.
@@ -213,7 +250,9 @@ func (e *Engine) Health() api.Health {
 // handle asks policy what the event means and applies each decision. The caller holds the lock. When a write fails
 // the loop stops: what is in memory still matches what is on disk, and the next event recomputes the rest.
 func (e *Engine) handle(ev policy.Event) error {
-	for _, d := range policy.Step(e.snapshot(), ev, e.o.Settings, e.now()) {
+	set := e.o.Settings
+	set.Live = e.live // workers that have not returned still hold their slots
+	for _, d := range policy.Step(e.snapshot(), ev, set, e.now()) {
 		if err := e.apply(d); err != nil {
 			return err
 		}

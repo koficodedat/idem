@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/koficodedat/idem/internal/hub/api"
@@ -53,6 +54,10 @@ func notTested(r api.Run, v api.Verdict) []Decision {
 	reason := v.Reason
 	if reason == "" {
 		reason = "unknown"
+	}
+	if r.Attempt >= MaxAttempts {
+		return []Decision{{Op: OpFinish, RunID: r.ID, Outcome: api.OutcomeNotTested, Reason: "gave-up",
+			Detail: fmt.Sprintf("not tested: gave up after %d attempts", MaxAttempts)}}
 	}
 	if !slices.Contains(r.Requeued, reason) {
 		return []Decision{{Op: OpRequeue, RunID: r.ID, Reason: reason}}

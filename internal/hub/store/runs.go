@@ -49,6 +49,9 @@ func (s *Store) LoadRuns() ([]api.Run, []string, error) {
 }
 
 // AppendEvent adds one line to the run's event log and fsyncs it.
+//
+// Known limit (left as is, it is cosmetic): if a crash cut the previous line short, the next event is appended to
+// the torn text and both lines are lost to Events. The log is progress for a person, not state the hub relies on.
 func (s *Store) AppendEvent(ev api.Event) error {
 	if !validName(ev.RunID) {
 		return fmt.Errorf("unsafe run id %q", ev.RunID)

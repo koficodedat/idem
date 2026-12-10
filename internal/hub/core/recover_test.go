@@ -89,7 +89,7 @@ func TestADeliveredFinalPostIsNotSentAgain(t *testing.T) {
 	run := seed(t, r.store, "a", func(x *api.Run) { x.State, x.Outcome = api.StatePosting, api.OutcomePass })
 	// The hub died after GitHub took the post and before the run was marked done.
 	if err := r.store.PutOutbox(api.OutboxEntry{
-		ID: run.ID + "-final-0", RunID: run.ID, Kind: api.PostFinal, Sha: run.Sha, Owner: "acme", Repo: "alpha",
+		ID: run.ID + "-final-acme_alpha", RunID: run.ID, RunAt: run.Submitted, Kind: api.PostFinal, Sha: run.Sha, Owner: "acme", Repo: "alpha",
 		State: api.PostSuccess, Delivered: true, Created: epoch,
 	}); err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ func TestADeliveredFinalPostIsNotSentAgain(t *testing.T) {
 func TestDeliveredMarkersOfDoneRunsAreCleared(t *testing.T) {
 	r := newRig(t, policy.DefaultSettings())
 	run := seed(t, r.store, "a", func(x *api.Run) { x.State, x.Outcome = api.StateDone, api.OutcomePass })
-	_ = r.store.PutOutbox(api.OutboxEntry{ID: run.ID + "-final-0", RunID: run.ID, Kind: api.PostFinal, Sha: run.Sha, Delivered: true})
+	_ = r.store.PutOutbox(api.OutboxEntry{ID: run.ID + "-final-acme_alpha", RunID: run.ID, Kind: api.PostFinal, Sha: run.Sha, Delivered: true})
 	r.restart()
 	if es, _ := r.store.ListOutbox(); len(es) != 0 {
 		t.Fatalf("%+v", es)

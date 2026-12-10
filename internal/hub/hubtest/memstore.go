@@ -24,6 +24,9 @@ func NewMemStore() *MemStore {
 	return &MemStore{runs: map[string][]byte{}, events: map[string][]api.Event{}, outbox: map[string][]byte{}}
 }
 
+// CleanTemp does nothing: memory has no half-written files.
+func (m *MemStore) CleanTemp() error { return nil }
+
 func (m *MemStore) Create(r api.Run) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -405,6 +405,56 @@ func TestVerdicts(t *testing.T) {
 	}
 }
 
+func TestARunThatKeepsBeingNotTestedGivesUpAfterThreeRequeues(t *testing.T) {
+	run := mk("a", 1, state(api.StateRunning), requeued("one", "two", "three"))
+	got, _ := replay([]api.Run{run}, Finished{RunID: "a", Verdict: api.Verdict{Kind: api.VerdictNotTested, Reason: "four"}}, Settings{Paused: true})
+	r := get(got, "a")
+	if r.Outcome != api.OutcomeNotTested || r.Reason != "gave-up" || r.Detail != "not tested: gave up after 3 attempts" || r.Attempt != 3 {
+		t.Fatalf("%+v", r)
+	}
+	run = mk("a", 1, state(api.StateRunning), requeued("one", "two"))
+	got, _ = replay([]api.Run{run}, Finished{RunID: "a", Verdict: api.Verdict{Kind: api.VerdictNotTested, Reason: "three"}}, Settings{Paused: true})
+	if r := get(got, "a"); r.Outcome != api.OutcomeNone || r.Attempt != 3 {
+		t.Fatalf("the third requeue is still allowed: %+v", r)
+	}
+}
+
+func TestWorkersStillStoppingHoldTheirSlots(t *testing.T) {
+	runs := []api.Run{mk("a", 1, ref("a")), mk("b", 2, ref("b")), mk("c", 3, ref("c"))}
+	live := map[string]bool{"gone1": true, "gone2": true} // workers of runs that ended
+	_, ds := replay(runs, Tick{}, Settings{Cap: 3, Live: live})
+	if ids(ds, OpDispatch) != "a" {
+		t.Fatalf("dispatched %q, want one free slot", ids(ds, OpDispatch))
+	}
+	live["gone3"], live["gone4"] = true, true
+	_, ds = replay(runs, Tick{}, Settings{Cap: 3, Live: live})
+	if len(ds) != 0 {
+		t.Fatalf("more stopping workers than slots: %+v", ds)
+	}
+}
+
+// The worker of a run that is superseded by this very event is still live: its slot is not free yet.
+func TestARunSupersededNowKeepsItsSlotUntilItsWorkerReturns(t *testing.T) {
+	runs := []api.Run{mk("old", 1, state(api.StateRunning)), mk("n", 2)}
+	_, ds := replay(runs, Submitted{}, Settings{Cap: 1, Live: map[string]bool{"old": true}})
+	if ids(ds, OpInterrupt) != "old" || ids(ds, OpDispatch) != "" {
+		t.Fatalf("%+v", ds)
+	}
+	_, ds = replay(runs, Submitted{}, Settings{Cap: 1})
+	if ids(ds, OpDispatch) != "n" {
+		t.Fatalf("with no live worker the slot is free: %+v", ds)
+	}
+}
+
+// A live worker of a run that is still active is counted once, as active.
+func TestAnActiveRunsLiveWorkerIsNotCountedTwice(t *testing.T) {
+	runs := []api.Run{mk("a", 1, state(api.StateRunning), ref("a")), mk("b", 2, ref("b"))}
+	_, ds := replay(runs, Tick{}, Settings{Cap: 2, Live: map[string]bool{"a": true}})
+	if ids(ds, OpDispatch) != "b" {
+		t.Fatalf("%+v", ds)
+	}
+}
+
 func TestRequeueKeepsTheOriginalPlaceInTheQueue(t *testing.T) {
 	runs := []api.Run{mk("a", 1, state(api.StateRunning), ref("a")), mk("b", 2, ref("b"))}
 	got, _ := replay(runs, Finished{RunID: "a", Verdict: api.Verdict{Kind: api.VerdictNotTested, Reason: "x"}}, Settings{Cap: 1})
@@ -554,6 +604,47 @@ func TestFindDuplicate(t *testing.T) {
 	}
 	if _, ok := FindDuplicate(runs, "/w/beta/.git", "sha-q"); ok {
 		t.Error("another repo is not a duplicate")
+	}
+}
+
+func TestMergeAddsRemotesAndUpgradesTheClass(t *testing.T) {
+	old := mk("a", 1, ref("f1"))
+	old.Remotes = []string{"origin"}
+
+	in := mk("a2", 2, defaultBranch())
+	in.Sha = old.Sha
+	in.Remotes = []string{"mirror", "origin"}
+	got := Merge(old, in)
+	if want := []string{"origin", "mirror"}; !reflect.DeepEqual(got.Remotes, want) {
+		t.Fatalf("remotes %v, want %v (existing first, no repeats)", got.Remotes, want)
+	}
+	if !got.DefaultBranch || got.Class != api.ClassHeld || got.Ref != "refs/heads/main" {
+		t.Fatalf("a push of the same sha to the default branch makes the run held: %+v", got)
+	}
+	if got.ID != old.ID || !got.Submitted.Equal(old.Submitted) || got.State != old.State {
+		t.Fatalf("identity and state must not change: %+v", got)
+	}
+
+	held := mk("a3", 3, class(api.ClassHeld))
+	if got := Merge(old, held); got.Class != api.ClassHeld || got.DefaultBranch {
+		t.Fatalf("%+v", got)
+	}
+	if got := Merge(got, old); got.Class != api.ClassHeld {
+		t.Fatal("a held run is never downgraded")
+	}
+	if got := Merge(old, old); !reflect.DeepEqual(got, old) {
+		t.Fatalf("merging a run with itself changes nothing: %+v", got)
+	}
+}
+
+func TestMergeDoesNotAliasTheInput(t *testing.T) {
+	old := mk("a", 1)
+	old.Remotes = []string{"origin"}
+	in := mk("a", 2)
+	in.Remotes = []string{"mirror"}
+	_ = Merge(old, in)
+	if len(old.Remotes) != 1 {
+		t.Fatal("Merge changed its input")
 	}
 }
 

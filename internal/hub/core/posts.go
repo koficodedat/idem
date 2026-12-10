@@ -27,16 +27,26 @@ func targets(r api.Run) []target {
 	return out
 }
 
-// postID is stable: the same run, kind and remote always give the same id, so a repeated write is one file.
-func postID(run api.Run, kind api.PostKind, i int) string {
-	return fmt.Sprintf("%s-%s-%d", run.ID, kind, i)
+// finalTargets is where the run's final status goes. A reuse run that ended as cancelled or superseded posts nothing:
+// a pass record already covers its tree, and an error over a standing success would turn the check red (plan 17.3).
+func finalTargets(r api.Run) []target {
+	if r.Class == api.ClassReuse && (r.Outcome == api.OutcomeCancelled || r.Outcome == api.OutcomeSuperseded) {
+		return nil
+	}
+	return targets(r)
 }
 
-func entriesFor(run api.Run, kind api.PostKind, state api.PostState, text string) []api.OutboxEntry {
+// postID is stable: the same run, kind and remote always give the same id, so a repeated write is one file. It is
+// built from the remote's name, not its place in a list, so a remote added later does not shift the others.
+func postID(run api.Run, kind api.PostKind, t target) string {
+	return fmt.Sprintf("%s-%s-%s_%s", run.ID, kind, t.owner, t.repo)
+}
+
+func entriesFor(run api.Run, kind api.PostKind, state api.PostState, text string, to []target) []api.OutboxEntry {
 	var out []api.OutboxEntry
-	for i, t := range targets(run) {
+	for _, t := range to {
 		out = append(out, api.OutboxEntry{
-			ID: postID(run, kind, i), RunID: run.ID, Kind: kind, Sha: run.Sha, Tree: run.Tree,
+			ID: postID(run, kind, t), RunID: run.ID, Kind: kind, Sha: run.Sha, Tree: run.Tree, RunAt: run.Submitted,
 			Owner: t.owner, Repo: t.repo, State: state, Text: text,
 		})
 	}

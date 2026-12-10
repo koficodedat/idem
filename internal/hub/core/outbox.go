@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,17 +34,25 @@ func Backoff(attempts int) time.Duration {
 //   - Per run and status line, a later kind replaces an earlier one that was not delivered (queued, running, final).
 //     A delivered entry stays on disk until its run is done, so a restart can tell "posted" from "never written".
 //   - A pending entry expires after PendingTTL. A final entry never does.
+//   - When one sha has several runs (it was pushed again), the newest run's posts win. An older run's undelivered
+//     post is retired: deleted, or for a final post kept as a delivered marker so that run can still end. The ids of
+//     such runs come out of TakeRetired.
+//
+// Every read and write of entry files goes through mu, so a delete cannot be undone by a late write.
 type Outbox struct {
 	// OnDelivered is called once for each entry GitHub accepted, after the entry is marked delivered.
 	OnDelivered func(api.OutboxEntry)
 
-	store  Store
-	poster Poster
-	clock  Clock
-	mu     sync.Mutex // guards read-modify-write of entry files
-	flush  sync.Mutex // one Flush at a time
-	wake   chan struct{}
+	store   Store
+	poster  Poster
+	clock   Clock
+	mu      sync.Mutex // guards read-modify-write of entry files
+	flush   sync.Mutex // one Flush at a time
+	wake    chan struct{}
+	retired []string // runs whose final post was retired, not yet taken
 }
+
+const retiredNote = "replaced by a newer run"
 
 // NewOutbox returns an outbox over the store.
 func NewOutbox(s Store, p Poster, c Clock) *Outbox {
@@ -63,8 +72,28 @@ func (o *Outbox) notify() {
 // sameLine reports whether two entries are the same status line of the same run.
 func sameLine(a, b api.OutboxEntry) bool { return a.RunID == b.RunID && a.Key() == b.Key() }
 
+// runNewer reports whether a belongs to a newer run than b, for the same sha and remote.
+func runNewer(a, b api.OutboxEntry) bool {
+	if a.RunID == b.RunID || a.Key() != b.Key() {
+		return false
+	}
+	if !a.RunAt.Equal(b.RunAt) {
+		return a.RunAt.After(b.RunAt)
+	}
+	return a.RunID > b.RunID
+}
+
+func newerRunHasAPost(e api.OutboxEntry, all []api.OutboxEntry) bool {
+	for _, x := range all {
+		if runNewer(x, e) {
+			return true
+		}
+	}
+	return false
+}
+
 // Enqueue writes an entry that is due now. It does nothing when the id exists or a later kind of the same line
-// exists.
+// exists. If a newer run of the same sha already has a post, the entry is retired at once.
 func (o *Outbox) Enqueue(e api.OutboxEntry) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -82,17 +111,81 @@ func (o *Outbox) Enqueue(e api.OutboxEntry) error {
 	if !e.Final() {
 		e.Expires = now.Add(PendingTTL)
 	}
+	if newerRunHasAPost(e, existing) {
+		if !e.Final() {
+			return nil
+		}
+		return o.retire(e)
+	}
 	if err := o.store.PutOutbox(e); err != nil {
 		return err
 	}
 	for _, x := range existing {
-		if sameLine(x, e) && !x.Delivered && x.Kind.Rank() < e.Kind.Rank() {
+		if x.Delivered {
+			continue
+		}
+		var err error
+		switch {
+		case sameLine(x, e) && x.Kind.Rank() < e.Kind.Rank():
+			err = o.store.DeleteOutbox(x.ID)
+		case runNewer(e, x):
+			err = o.retire(x)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	o.notify()
+	return nil
+}
+
+// retire stops an entry from ever being sent. A final entry stays as a delivered marker and its run is remembered, so
+// the run can end; any other entry is deleted. The caller holds mu.
+func (o *Outbox) retire(x api.OutboxEntry) error {
+	if !x.Final() {
+		return o.store.DeleteOutbox(x.ID)
+	}
+	x.Delivered, x.DeliveredAt, x.LastError = true, o.clock.Now(), retiredNote
+	if err := o.store.PutOutbox(x); err != nil {
+		return err
+	}
+	if !slices.Contains(o.retired, x.RunID) {
+		o.retired = append(o.retired, x.RunID)
+	}
+	return nil
+}
+
+// TakeRetired returns the runs whose final post was retired since the last call. The engine ends them.
+func (o *Outbox) TakeRetired() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := o.retired
+	o.retired = nil
+	return out
+}
+
+// Entries lists every entry, delivered or not, oldest first.
+func (o *Outbox) Entries() ([]api.OutboxEntry, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.store.ListOutbox()
+}
+
+// Remove deletes the entries for which match is true.
+func (o *Outbox) Remove(match func(api.OutboxEntry) bool) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	es, err := o.store.ListOutbox()
+	if err != nil {
+		return err
+	}
+	for _, x := range es {
+		if match(x) {
 			if err := o.store.DeleteOutbox(x.ID); err != nil {
 				return err
 			}
 		}
 	}
-	o.notify()
 	return nil
 }
 
@@ -119,7 +212,7 @@ func (o *Outbox) Nudge(sha string) error {
 
 // Backlog counts the entries not yet delivered.
 func (o *Outbox) Backlog() (int, error) {
-	es, err := o.store.ListOutbox()
+	es, err := o.Entries()
 	n := 0
 	for _, e := range es {
 		if !e.Delivered {
@@ -152,8 +245,8 @@ func (o *Outbox) Flush(ctx context.Context) (time.Time, error) {
 	return next, nil
 }
 
-// undelivered lists the entries still to send, oldest first. An entry that a later kind of its line replaced (a crash
-// can leave both) is removed.
+// undelivered lists the entries still to send, oldest first. An entry that a later kind of its line replaced, or that
+// a newer run of the same sha made stale (a crash can leave both), is removed or retired.
 func (o *Outbox) undelivered() ([]api.OutboxEntry, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -166,13 +259,17 @@ func (o *Outbox) undelivered() ([]api.OutboxEntry, error) {
 		if e.Delivered {
 			continue
 		}
-		if replacedBy(e, all) {
-			if err := o.store.DeleteOutbox(e.ID); err != nil {
-				return nil, err
-			}
-			continue
+		switch {
+		case replacedBy(e, all):
+			err = o.store.DeleteOutbox(e.ID)
+		case newerRunHasAPost(e, all):
+			err = o.retire(e)
+		default:
+			out = append(out, e)
 		}
-		out = append(out, e)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
