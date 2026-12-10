@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,11 +79,45 @@ func (trapExec) finish(context.Context, *config.Job, bool) (map[string]string, e
 	return nil, nil
 }
 
-// endDuring ends the run with cause while the job's step works.
-func endDuring(cause error) (context.Context, func()) {
+// endDuring ends the run with cause once ready says the job is where the case needs it. It polls, with a hard
+// deadline, so a slow machine cannot end the run before the job gets there.
+func endDuring(cause error, ready func() bool) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	tm := time.AfterFunc(30*time.Millisecond, func() { cancel(cause) })
-	return ctx, func() { tm.Stop(); cancel(nil) }
+	done := make(chan struct{})
+	go func() {
+		deadline := time.Now().Add(30 * time.Second)
+		for !ready() && time.Now().Before(deadline) {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+		cancel(cause)
+	}()
+	return ctx, func() { close(done); cancel(nil) }
+}
+
+// enteredExec says when a step of the job has started.
+type enteredExec struct {
+	executor
+	entered atomic.Bool
+}
+
+func (e *enteredExec) step(ctx context.Context, job *config.Job, i int, s config.Step, log io.Writer) (int, error) {
+	e.entered.Store(true)
+	return e.executor.step(ctx, job, i, s, log)
+}
+
+// killLineWritten reports whether mon's metrics hold a job line of a memory kill.
+func killLineWritten(mon *load.Monitor) bool {
+	ls, _ := metrics.Read(mon.MetricsDir, time.Now().Add(-time.Hour))
+	for _, l := range ls {
+		if l.Kind == metrics.KindJob && l.OOM {
+			return true
+		}
+	}
+	return false
 }
 
 func TestJobLineCarriesFacts(t *testing.T) {
@@ -189,21 +224,29 @@ func TestRecordedOutcomeIsJudgeOfFacts(t *testing.T) {
 				jobs = plain
 			}
 			ctx, stop := context.Background(), func() {}
+			ex := c.ex
 			if c.cause != nil {
-				ctx, stop = endDuring(c.cause)
+				// A memory-killed job's run ends once the kill's line is written (the retry then waits for memory);
+				// any other case ends once a step has started.
+				ready := func() bool { return killLineWritten(mon) }
+				if c.retry == nil {
+					entered := &enteredExec{executor: c.ex}
+					ex, ready = entered, entered.entered.Load
+				}
+				ctx, stop = endDuring(c.cause, ready)
 			}
 			defer stop()
 			var results []JobResult
 			if c.session {
 				o := sessionOptions(t, "version: 1\nimage: {ref: ghcr.io/o/r-ci}\njobs: "+jobs+"\n")
 				o.Monitor = mon
-				res, err := fakeSession(t, o, c.ex).RunJobs(ctx, nil)
+				res, err := fakeSession(t, o, ex).RunJobs(ctx, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
 				results = res.Jobs
 			} else {
-				results = append(results, runYAML(t, ctx, mon, c.ex, jobs, func(o *Options) {
+				results = append(results, runYAML(t, ctx, mon, ex, jobs, func(o *Options) {
 					if c.ended {
 						o.ended = func() bool { return true }
 					}

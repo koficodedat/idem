@@ -355,6 +355,11 @@ func TestAStuckLoopDumpsGoroutinesAndExitsTwo(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("the watchdog never tripped\n%s", h.log)
 	}
+	// The dump may still be written when the exit hook has run.
+	eventually(t, "the dump", func() bool {
+		s := h.log.String()
+		return strings.Contains(s, "goroutine ") && strings.Contains(s, "watchdog")
+	})
 	mustContain(t, h.log.String(), "goroutine ", "watchdog")
 }
 
@@ -417,6 +422,8 @@ func TestStartForgetsFinishedRunsOlderThanKeepDays(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(h.dir, "events", "r-20260101T000000-old00001.jsonl")); err == nil {
 		t.Error("its event log is still on disk")
 	}
+	// The line is logged after the run is gone, so it can follow the check above.
+	eventually(t, "the forget line", func() bool { return strings.Contains(h.log.String(), "forgot 1 finished run") })
 	mustContain(t, h.log.String(), "forgot 1 finished run")
 }
 
