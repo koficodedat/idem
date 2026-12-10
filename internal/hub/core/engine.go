@@ -1,0 +1,222 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/policy"
+	"github.com/koficodedat/idem/internal/hub/store"
+)
+
+// ErrUnknownRun is returned for a run id the engine does not have.
+var ErrUnknownRun = errors.New("unknown run")
+
+// ErrInvalid is returned by Submit for a submission that cannot be a run.
+var ErrInvalid = errors.New("invalid submission")
+
+// Options are the parts an Engine is built from.
+type Options struct {
+	Store    Store
+	Worker   Worker
+	Poster   Poster
+	Clock    Clock           // default: the system clock
+	Settings policy.Settings // zero value: cap 6, supersede running runs
+	Spawn    func(func())    // starts a worker task; default `go f()`. Tests queue the task and run it on demand.
+	OnError  func(error)     // background failures and quarantined files; default: ignored
+}
+
+// Engine owns the runs. All changes go through one lock, each is written to disk before it counts, and policy
+// decides every state change. Start must be called before anything else.
+type Engine struct {
+	o      Options
+	outbox *Outbox
+
+	mu      sync.Mutex
+	runs    map[string]api.Run
+	cancels map[string]context.CancelFunc // per active run; cancelling stops its worker
+	root    context.Context
+}
+
+// New builds an engine. It does not touch the disk until Start.
+func New(o Options) *Engine {
+	if o.Clock == nil {
+		o.Clock = Real{}
+	}
+	if o.Spawn == nil {
+		o.Spawn = func(f func()) { go f() }
+	}
+	if o.OnError == nil {
+		o.OnError = func(error) {}
+	}
+	e := &Engine{
+		o: o, runs: map[string]api.Run{}, cancels: map[string]context.CancelFunc{}, root: context.Background(),
+		outbox: NewOutbox(o.Store, o.Poster, o.Clock),
+	}
+	e.outbox.OnDelivered = e.delivered
+	return e
+}
+
+func (e *Engine) now() time.Time { return e.o.Clock.Now() }
+
+func (e *Engine) report(err error) {
+	if err != nil {
+		e.o.OnError(err)
+	}
+}
+
+// snapshot is every run, oldest first. The caller holds the lock.
+func (e *Engine) snapshot() []api.Run {
+	out := make([]api.Run, 0, len(e.runs))
+	for _, r := range e.runs {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Submitted.Equal(out[j].Submitted) {
+			return out[i].Submitted.Before(out[j].Submitted)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// Runs returns a copy of every run, oldest first.
+func (e *Engine) Runs() []api.Run {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.snapshot()
+}
+
+// Get returns one run.
+func (e *Engine) Get(id string) (api.Run, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r, ok := e.runs[id]
+	return r, ok
+}
+
+// Events returns a run's event log.
+func (e *Engine) Events(id string) ([]api.Event, error) { return e.o.Store.Events(id) }
+
+// SubmitResult is what Submit returns. Duplicate is true when the sha already had a live run.
+type SubmitResult struct {
+	Run       api.Run
+	Duplicate bool
+}
+
+// Submit accepts a run. It returns once the run's file is on disk; the caller may tell the user "accepted" then.
+// The submission needs Repo.CommonDir, Sha, Tree and Ref; the engine sets the id, state and times. A sha that has a
+// live run in the same repo returns that run.
+func (e *Engine) Submit(in api.Run) (SubmitResult, error) {
+	if in.Repo.CommonDir == "" || in.Sha == "" || in.Ref == "" {
+		return SubmitResult{}, fmt.Errorf("%w: repo, sha and ref are required", ErrInvalid)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if dup, ok := policy.FindDuplicate(e.snapshot(), in.Repo.CommonDir, in.Sha); ok {
+		return SubmitResult{Run: dup, Duplicate: true}, nil
+	}
+	run, err := e.create(in)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	e.runs[run.ID] = run
+	e.note(run, "accepted")
+	if err := e.handle(policy.Submitted{}); err != nil {
+		return SubmitResult{Run: run}, err
+	}
+	if err := e.postQueued(e.runs[run.ID]); err != nil {
+		return SubmitResult{Run: e.runs[run.ID]}, err
+	}
+	return SubmitResult{Run: e.runs[run.ID]}, nil
+}
+
+// create writes the new run file. Two runs of one sha in one second collide on the id; the next second is used.
+func (e *Engine) create(in api.Run) (api.Run, error) {
+	now := e.now()
+	for i := 0; i < 20; i++ {
+		id, err := store.NewRunID(now.Add(time.Duration(i)*time.Second), in.Sha)
+		if err != nil {
+			return api.Run{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		run := newRun(in, id, now)
+		err = e.o.Store.Create(run)
+		if errors.Is(err, store.ErrExists) {
+			continue
+		}
+		if err != nil {
+			return api.Run{}, fmt.Errorf("write run %s: %w", id, err)
+		}
+		return run, nil
+	}
+	return api.Run{}, errors.New("no free run id")
+}
+
+// newRun takes what the client may set and fills in what only the hub decides.
+func newRun(in api.Run, id string, now time.Time) api.Run {
+	r := in
+	r.ID, r.Proto, r.State, r.Outcome, r.Submitted = id, api.Proto, api.StateQueued, api.OutcomeNone, now
+	r.Attempt, r.Requeued, r.Restarts, r.AttachedTo, r.SupersededBy, r.Reason, r.Detail = 0, nil, 0, "", "", "", ""
+	r.Started, r.Ended = time.Time{}, time.Time{}
+	if r.Class == "" {
+		r.Class = api.ClassNormal
+	}
+	if r.PinRef == "" {
+		r.PinRef = "refs/idem/hub/" + id
+	}
+	if r.Source.Kind == "" {
+		r.Source = api.Source{Kind: api.SourceLocalRepo, Path: r.Repo.CommonDir, Sha: r.Sha}
+	}
+	return r
+}
+
+// Cancel ends a run at the owner's request. Cancelling a run that already ended is not an error.
+func (e *Engine) Cancel(id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.runs[id]; !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownRun, id)
+	}
+	return e.handle(policy.Cancel{RunID: id})
+}
+
+// BranchDeleted drops the waiting runs of a branch that was deleted on this machine.
+func (e *Engine) BranchDeleted(commonDir, ref string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.handle(policy.BranchDeleted{CommonDir: commonDir, Ref: ref})
+}
+
+// Health counts runs by state and the posts still to deliver.
+func (e *Engine) Health() api.Health {
+	e.mu.Lock()
+	h := api.Health{Proto: api.Proto}
+	for _, r := range e.runs {
+		switch {
+		case r.State == api.StateQueued:
+			h.Queued++
+		case r.State.Active():
+			h.Active++
+		case r.State == api.StatePosting:
+			h.Posting++
+		}
+	}
+	e.mu.Unlock()
+	h.Outbox, _ = e.outbox.Backlog()
+	return h
+}
+
+// handle asks policy what the event means and applies each decision. The caller holds the lock. When a write fails
+// the loop stops: what is in memory still matches what is on disk, and the next event recomputes the rest.
+func (e *Engine) handle(ev policy.Event) error {
+	for _, d := range policy.Step(e.snapshot(), ev, e.o.Settings, e.now()) {
+		if err := e.apply(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}

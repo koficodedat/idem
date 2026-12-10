@@ -1,0 +1,163 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+
+	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/policy"
+)
+
+// apply writes one decision to disk and then does what it implies. The run file is written first, so a crash leaves
+// either the old state or the new one; the side effects (start a worker, queue a post) are repaired by Start.
+// The caller holds the lock.
+func (e *Engine) apply(d policy.Decision) error {
+	cur, ok := e.runs[d.RunID]
+	if !ok {
+		return nil
+	}
+	next := policy.Apply(cur, d, e.now())
+	if reflect.DeepEqual(cur, next) {
+		return nil
+	}
+	if err := e.o.Store.Save(next); err != nil {
+		return fmt.Errorf("save run %s: %w", next.ID, err)
+	}
+	e.runs[next.ID] = next
+	e.note(next, noteText(next))
+	return e.after(d, cur, next)
+}
+
+func noteText(r api.Run) string {
+	if r.Detail != "" {
+		return r.Detail
+	}
+	return string(r.State)
+}
+
+// note adds a state line to the run's event log. A log that cannot be written does not stop the run.
+func (e *Engine) note(r api.Run, text string) {
+	e.event(api.Event{Time: e.now(), RunID: r.ID, Kind: api.EventState, State: r.State, Outcome: r.Outcome, Text: text})
+}
+
+func (e *Engine) event(ev api.Event) {
+	if err := e.o.Store.AppendEvent(ev); err != nil {
+		e.report(fmt.Errorf("event for %s: %w", ev.RunID, err))
+	}
+}
+
+// after runs the side effects of a decision that was written.
+func (e *Engine) after(d policy.Decision, prev, next api.Run) error {
+	switch d.Op {
+	case policy.OpDispatch:
+		e.spawn(next)
+	case policy.OpStart:
+		return e.post(next, api.PostRunning, "running")
+	case policy.OpFinish, policy.OpInterrupt:
+		e.stopWorker(next.ID)
+		return e.postFinal(next)
+	case policy.OpDone:
+		return e.purge(next.ID)
+	}
+	return nil
+}
+
+// spawn starts the worker for a dispatched run. Its context is cancelled when the run is superseded or cancelled.
+func (e *Engine) spawn(run api.Run) {
+	ctx, cancel := context.WithCancel(e.root)
+	e.cancels[run.ID] = cancel
+	e.o.Spawn(func() { e.execute(ctx, run) })
+}
+
+func (e *Engine) stopWorker(id string) {
+	if cancel := e.cancels[id]; cancel != nil {
+		cancel()
+		delete(e.cancels, id)
+	}
+}
+
+// post queues a pending status for each GitHub remote. A reuse run posts no pending: its standing success stays.
+func (e *Engine) post(run api.Run, kind api.PostKind, text string) error {
+	if run.Class == api.ClassReuse {
+		return nil
+	}
+	return e.enqueue(entriesFor(run, kind, api.PostPending, text))
+}
+
+func (e *Engine) postQueued(run api.Run) error {
+	if run.State != api.StateQueued {
+		return nil
+	}
+	text := "queued"
+	if p := policy.Info(e.snapshot(), run.ID).Position; p > 0 {
+		text = fmt.Sprintf("queued #%d", p)
+	}
+	return e.post(run, api.PostQueued, text)
+}
+
+// postFinal queues the run's final status. Writing it twice is harmless (same ids). A run with nothing to post to
+// is done at once.
+func (e *Engine) postFinal(run api.Run) error {
+	if err := e.enqueue(entriesFor(run, api.PostFinal, finalState(run.Outcome), run.Detail)); err != nil {
+		return err
+	}
+	return e.completeIfDelivered(run.ID)
+}
+
+func (e *Engine) enqueue(es []api.OutboxEntry) error {
+	for _, x := range es {
+		if err := e.outbox.Enqueue(x); err != nil {
+			return fmt.Errorf("outbox %s: %w", x.ID, err)
+		}
+	}
+	return nil
+}
+
+// completeIfDelivered moves a posting run to done once every final post is delivered.
+func (e *Engine) completeIfDelivered(id string) error {
+	run, ok := e.runs[id]
+	if !ok || run.State != api.StatePosting {
+		return nil
+	}
+	es, err := e.o.Store.ListOutbox()
+	if err != nil {
+		return err
+	}
+	got := 0
+	for _, x := range es {
+		if x.RunID == id && x.Final() && x.Delivered {
+			got++
+		}
+	}
+	if got < len(targets(run)) {
+		return nil
+	}
+	return e.apply(policy.Decision{Op: policy.OpDone, RunID: id})
+}
+
+// purge removes the outbox files of a run that is done.
+func (e *Engine) purge(id string) error {
+	es, err := e.o.Store.ListOutbox()
+	if err != nil {
+		return err
+	}
+	for _, x := range es {
+		if x.RunID == id {
+			if err := e.o.Store.DeleteOutbox(x.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// delivered is the outbox's callback for an accepted status.
+func (e *Engine) delivered(x api.OutboxEntry) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.event(api.Event{Time: e.now(), RunID: x.RunID, Kind: api.EventPost, Text: fmt.Sprintf("%s %s posted to %s/%s", x.Kind, x.State, x.Owner, x.Repo)})
+	if x.Final() {
+		e.report(e.completeIfDelivered(x.RunID))
+	}
+}
