@@ -32,7 +32,34 @@ func TestStateDirEnvMustBeAbsolute(t *testing.T) {
 	}
 }
 
+func TestConfigDirDefaultsUnderHomeAndIgnoresXDG(t *testing.T) {
+	t.Setenv(EnvConfigDir, "")
+	t.Setenv("XDG_CONFIG_HOME", "/somewhere/else") // launchd does not set it, so a shell and the agent would disagree
+	got, err := configDir("/Users/alpha")
+	if err != nil || got != "/Users/alpha/.config/idem" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestConfigDirEnvOverrides(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(EnvConfigDir, dir)
+	got, err := ConfigDir()
+	if err != nil || got != dir {
+		t.Fatalf("got %q, %v; want %q", got, err, dir)
+	}
+	t.Setenv(EnvConfigDir, "relative")
+	if _, err := ConfigDir(); err == nil {
+		t.Fatal("a relative IDEM_CONFIG_DIR must be refused")
+	}
+	t.Setenv(EnvConfigDir, "")
+	if _, err := configDir(""); err == nil {
+		t.Fatal("no home and no override must be an error")
+	}
+}
+
 func TestStateDirNeedsAHome(t *testing.T) {
+	t.Setenv(EnvStateDir, "") // a developer's own override must not leak into this test
 	if _, err := stateDir(""); err == nil {
 		t.Fatal("no home and no override must be an error")
 	}

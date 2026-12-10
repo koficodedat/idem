@@ -18,7 +18,7 @@ func TestEmptyFileIsTheDefaults(t *testing.T) {
 
 func TestDefaults(t *testing.T) {
 	d := Defaults()
-	if d.KeepRunning || d.Notify || d.Concurrency != 6 || d.Policy != "fifo" {
+	if d.KeepRunning || d.Notify || d.Concurrency != 6 || d.Policy != "fifo" || d.KeepDays != 14 {
 		t.Fatalf("defaults: %+v", d)
 	}
 }
@@ -82,11 +82,32 @@ func TestLoadNamesTheFileInTheError(t *testing.T) {
 	}
 }
 
-func TestPathFollowsTheUserConfig(t *testing.T) {
+// hub.yml is read by the launchd agent, which has no XDG variables, so it must not follow them.
+func TestPathIgnoresXDGAndFollowsTheOverride(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "/cfg")
-	p, err := Path()
-	if err != nil || p != "/cfg/idem/hub.yml" {
-		t.Fatalf("got %q, %v", p, err)
+	t.Setenv("IDEM_CONFIG_DIR", "/over")
+	if p, err := Path(); err != nil || p != "/over/hub.yml" {
+		t.Fatalf("with the override: %q, %v", p, err)
+	}
+	t.Setenv("IDEM_CONFIG_DIR", "")
+	home, _ := os.UserHomeDir()
+	if p, err := Path(); err != nil || p != filepath.Join(home, ".config", "idem", "hub.yml") {
+		t.Fatalf("without it: %q, %v", p, err)
+	}
+}
+
+func TestKeepDays(t *testing.T) {
+	if d := Defaults().KeepDays; d != 14 {
+		t.Errorf("default %d, want 14", d)
+	}
+	c, err := Parse([]byte("keep-days: 30\n"))
+	if err != nil || c.KeepDays != 30 {
+		t.Fatalf("got %+v, %v", c, err)
+	}
+	for _, bad := range []string{"keep-days: 0", "keep-days: -1", "keep-days: 99999", "keep-days: forever"} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("%q: want an error", bad)
+		}
 	}
 }
 

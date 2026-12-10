@@ -145,6 +145,67 @@ func TestEnsureDoesNotKickAWedgedHub(t *testing.T) {
 	}
 }
 
+// The service starts, accepts connections, and never answers hello: the final error must say "restart", not "start".
+func TestEnsureSaysWedgedWhenTheStartedHubNeverAnswers(t *testing.T) {
+	sock := sockPath(t)
+	r := &fakeRunner{}
+	r.onCall = func() {
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { c.Close() })
+			}
+		}()
+	}
+	_, _, err := Ensure(context.Background(), ensureOpts(sock, r, kick))
+	de := as[*DownError](t, err)
+	if !de.Wedged {
+		t.Error("the last probe was a hub that accepts and does not answer: Wedged must be set")
+	}
+	mustContain(t, de.Error(), "idem hub restart")
+}
+
+// Wait bounds the whole thing, including a hello that is slow to answer.
+func TestEnsureWaitBoundsASlowHello(t *testing.T) {
+	sock := sockPath(t)
+	r := &fakeRunner{}
+	r.onCall = func() {
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { c.Close() })
+			}
+		}()
+	}
+	o := ensureOpts(sock, r, kick)
+	o.HelloTimeout = 5 * time.Second
+	o.Wait = 200 * time.Millisecond
+	start := time.Now()
+	_, _, err := Ensure(context.Background(), o)
+	as[*DownError](t, err)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Ensure took %v with Wait=200ms: the hello timeout must not outlast Wait", d)
+	}
+}
+
 func TestEnsureReturnsAProtocolErrorAsIs(t *testing.T) {
 	sock := sockPath(t)
 	mux := http.NewServeMux()

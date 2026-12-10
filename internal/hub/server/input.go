@@ -42,9 +42,13 @@ func checkRef(ref string) error {
 	if !ok || name == "" || len(ref) > maxField {
 		return fmt.Errorf("ref must be a branch (refs/heads/<name>), got %q", clip(ref))
 	}
-	if strings.Contains(name, "..") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".lock") ||
-		strings.Contains(name, "@{") || strings.HasPrefix(name, "-") {
+	if strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.HasPrefix(name, "-") {
 		return fmt.Errorf("not a valid branch name: %q", clip(ref))
+	}
+	for _, part := range strings.Split(name, "/") { // git checks every path component
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return fmt.Errorf("not a valid branch name: %q", clip(ref))
+		}
 	}
 	for _, c := range name {
 		if c < 0x20 || c == 0x7f || strings.ContainsRune(" ~^:?*[\\", c) {

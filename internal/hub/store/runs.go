@@ -35,6 +35,18 @@ func (s *Store) Save(r api.Run) error { return s.writeJSON(dirRuns, r.ID, r, fal
 // DeleteRun removes a run file. It is for tests and for clearing old runs, not part of a run's life.
 func (s *Store) DeleteRun(id string) error { return s.removeFile(dirRuns, id) }
 
+// DeleteEvents removes a run's event log. A log that is not there is not an error.
+func (s *Store) DeleteEvents(runID string) error {
+	if !validName(runID) {
+		return fmt.Errorf("unsafe run id %q", runID)
+	}
+	err := os.Remove(s.path(dirEvents, runID+".jsonl"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // LoadRuns reads every run, oldest submission first. Unreadable files are quarantined and listed in the second
 // result; they never stop the load.
 func (s *Store) LoadRuns() ([]api.Run, []string, error) {

@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"runtime"
@@ -23,9 +24,13 @@ func (s *Server) hello(w http.ResponseWriter, _ *http.Request) {
 
 // decodeBody reads one JSON object. Unknown keys are ignored, so a newer client can talk to this hub.
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
-	body := http.MaxBytesReader(w, r.Body, maxBody)
-	if err := json.NewDecoder(body).Decode(v); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	if err := dec.Decode(v); err != nil {
 		writeError(w, http.StatusBadRequest, api.CodeBadRequest, "bad request body: "+err.Error())
+		return false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) { // nothing but white space may follow the object
+		writeError(w, http.StatusBadRequest, api.CodeBadRequest, "bad request body: unexpected data after the request")
 		return false
 	}
 	return true
@@ -57,11 +62,18 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, api.CodeBadRequest, err.Error())
 		return
 	}
+	warning := ""
 	if err != nil {
-		fail(w, err)
-		return
+		if res.Run.ID == "" {
+			fail(w, err)
+			return
+		}
+		warning = err.Error() // the run file is on disk: the push is gated, and the engine repairs the rest
 	}
-	if !res.Duplicate && s.o.Accepter != nil {
+	// Accept on every request, duplicates too. It is repeatable, so it also finishes what an earlier request that
+	// failed half way left undone, and no caller is told "accepted" for a run whose pin is not known to exist.
+	// A worker may start in the instant before the pin is made; the commit is still on the pushed branch then.
+	if s.o.Accepter != nil {
 		if err := s.o.Accepter.Accept(res.Run); err != nil {
 			// The run cannot be kept safe, so the push must not count on it. Ending it keeps the engine's books honest.
 			_ = s.o.Engine.Cancel(res.Run.ID)
@@ -70,7 +82,9 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cur, _ := s.o.Engine.Get(res.Run.ID)
-	writeJSON(w, http.StatusOK, api.SubmitResponse{Run: cur, Duplicate: res.Duplicate, Position: policy.Info(s.o.Engine.Runs(), cur.ID).Position})
+	writeJSON(w, http.StatusOK, api.SubmitResponse{
+		Run: cur, Duplicate: res.Duplicate, Position: policy.Info(s.o.Engine.Runs(), cur.ID).Position, Warning: warning,
+	})
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {

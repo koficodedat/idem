@@ -60,7 +60,7 @@ func waitHello(t *testing.T, state string) {
 
 func TestHubRunServesUntilItIsStopped(t *testing.T) {
 	r := newHubRig(t)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(paths.EnvConfigDir, t.TempDir())
 	seen := withParts(t)
 	cancel, done := startRun(t, r)
 	waitHello(t, r.state)
@@ -81,7 +81,7 @@ func TestHubRunServesUntilItIsStopped(t *testing.T) {
 
 func TestASecondHubRunSaysSoAndExitsZero(t *testing.T) {
 	r := newHubRig(t)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(paths.EnvConfigDir, t.TempDir())
 	withParts(t)
 	startRun(t, r)
 	waitHello(t, r.state)
@@ -96,15 +96,43 @@ func TestASecondHubRunSaysSoAndExitsZero(t *testing.T) {
 	}
 }
 
+// The service manager starts a second hub again and again while a foreground one holds the lock. Its output goes to
+// the log file, so the line is written at most once a minute there; a person at a terminal always sees it.
+func TestARepeatedAlreadyRunningLineIsWrittenOncePerMinute(t *testing.T) {
+	r := newHubRig(t)
+	t.Setenv(paths.EnvConfigDir, t.TempDir())
+	withParts(t)
+	startRun(t, r)
+	waitHello(t, r.state)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	try := func() string {
+		second := newHubRig(t)
+		t.Setenv(paths.EnvStateDir, r.state)
+		second.env.Now = func() time.Time { return now }
+		if err := second.run("run"); err != nil {
+			t.Fatal(err)
+		}
+		return second.out.String()
+	}
+	if got := try(); !strings.Contains(got, "already running") {
+		t.Fatalf("the first time says so, got %q", got)
+	}
+	now = now.Add(30 * time.Second)
+	if got := try(); got != "" {
+		t.Errorf("30 s later it stays quiet, got %q", got)
+	}
+	now = now.Add(31 * time.Second)
+	if got := try(); !strings.Contains(got, "already running") {
+		t.Errorf("a minute later it says so again, got %q", got)
+	}
+}
+
 // 0.4 ran on the defaults when it met a key it did not know. The hub must not start on a hub.yml it cannot read.
 func TestHubRunRefusesAConfigWithAnUnknownKey(t *testing.T) {
 	r := newHubRig(t)
 	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
-	if err := os.MkdirAll(filepath.Join(cfg, "idem"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfg, "idem", "hub.yml"), []byte("concurency: 3\n"), 0o600); err != nil {
+	t.Setenv(paths.EnvConfigDir, cfg)
+	if err := os.WriteFile(filepath.Join(cfg, "hub.yml"), []byte("concurency: 3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	seen := withParts(t)
@@ -123,17 +151,14 @@ func TestHubRunRefusesAConfigWithAnUnknownKey(t *testing.T) {
 func TestHubRunAppliesTheConfig(t *testing.T) {
 	r := newHubRig(t)
 	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
-	if err := os.MkdirAll(filepath.Join(cfg, "idem"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfg, "idem", "hub.yml"), []byte("concurrency: 2\nkeep-running: true\n"), 0o600); err != nil {
+	t.Setenv(paths.EnvConfigDir, cfg)
+	if err := os.WriteFile(filepath.Join(cfg, "hub.yml"), []byte("concurrency: 2\nkeep-running: true\nkeep-days: 3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	seen := withParts(t)
 	startRun(t, r)
 	waitHello(t, r.state)
-	if len(*seen) != 1 || (*seen)[0].Concurrency != 2 || !(*seen)[0].KeepRunning {
+	if len(*seen) != 1 || (*seen)[0].Concurrency != 2 || !(*seen)[0].KeepRunning || (*seen)[0].KeepDays != 3 {
 		t.Errorf("the seam got %+v", *seen)
 	}
 }

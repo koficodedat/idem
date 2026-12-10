@@ -41,6 +41,18 @@ type fakePins struct {
 	accepted   []string
 	sweeps     int
 	reconciled int
+	// slowFor makes Sweep and Reconcile take that long, calling tick every 20 ms like a long git sweep does.
+	slowFor time.Duration
+}
+
+func (f *fakePins) slow(tick func()) {
+	end := time.Now().Add(f.slowFor)
+	for time.Now().Before(end) {
+		time.Sleep(20 * time.Millisecond)
+		if tick != nil {
+			tick()
+		}
+	}
 }
 
 func (f *fakePins) Accept(r api.Run) error {
@@ -50,17 +62,22 @@ func (f *fakePins) Accept(r api.Run) error {
 	return nil
 }
 
-func (f *fakePins) Sweep([]api.Run) []error {
+func (f *fakePins) Sweep(_ []api.Run, tick func()) []error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.sweeps++
+	first := f.sweeps == 1
+	f.mu.Unlock()
+	if first { // the first sweep is the long one
+		f.slow(tick)
+	}
 	return nil
 }
 
-func (f *fakePins) Reconcile([]api.Run) error {
+func (f *fakePins) Reconcile(_ []api.Run, tick func()) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.reconciled++
+	f.mu.Unlock()
+	f.slow(tick)
 	return nil
 }
 

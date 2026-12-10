@@ -29,6 +29,15 @@ type hubEnv struct {
 	Runner client.Runner                // runs launchctl or systemctl
 	// StartWait is how long `hub start` waits for the hub after the service manager starts it; default 5 s.
 	StartWait time.Duration
+	// Now is the clock for the once-a-minute "already running" line; default time.Now.
+	Now func() time.Time
+}
+
+func (e hubEnv) now() time.Time {
+	if e.Now == nil {
+		return time.Now()
+	}
+	return e.Now()
 }
 
 func defaultHubEnv() hubEnv {

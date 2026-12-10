@@ -101,8 +101,43 @@ func TestSystemdUnitQuotesAPathWithSpaces(t *testing.T) {
 }
 
 func TestSystemdUnitForwardsAStateDirOverride(t *testing.T) {
-	got, _ := SystemdUnit(FileOptions{Binary: "/b/idem", LogPath: "/l", StateDir: "/scratch/hub"})
-	mustContain(t, string(got), "Environment=IDEM_STATE_DIR=/scratch/hub\n")
+	got, _ := SystemdUnit(FileOptions{Binary: "/b/idem", LogPath: "/l", StateDir: "/scratch/hub", ConfigDir: "/scratch/cfg"})
+	mustContain(t, string(got), `Environment="IDEM_STATE_DIR=/scratch/hub"`+"\n", `Environment="IDEM_CONFIG_DIR=/scratch/cfg"`+"\n")
+}
+
+// systemd reads % as a specifier and $ as a variable in ExecStart, and splits an Environment line at spaces unless the
+// whole assignment is quoted.
+func TestSystemdUnitEscapesSpecialCharactersInPaths(t *testing.T) {
+	got, _ := SystemdUnit(FileOptions{Binary: "/home/a%u/b$HOME/idem", LogPath: "/l", StateDir: "/scratch/my hub"})
+	mustContain(t, string(got), "ExecStart=/home/a%%u/b$$HOME/idem hub run\n", `Environment="IDEM_STATE_DIR=/scratch/my hub"`+"\n")
+}
+
+func TestPlistForwardsAConfigDirOverride(t *testing.T) {
+	o := fileOpts()
+	o.ConfigDir = "/scratch/cfg"
+	got, _ := Plist(o)
+	mustContain(t, string(got), "<key>IDEM_CONFIG_DIR</key>", "<string>/scratch/cfg</string>")
+}
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"/Users/alpha/Library/x.plist": "/Users/alpha/Library/x.plist",
+		"/Users/a b/x.plist":           "'/Users/a b/x.plist'",
+		"/Users/o'neil/x.plist":        `'/Users/o'\''neil/x.plist'`,
+		"/Users/$HOME/x":               "'/Users/$HOME/x'",
+	} {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLoadHintQuotesAPathWithSpaces(t *testing.T) {
+	mac := Platform{GOOS: "darwin", Home: "/Users/a b", UID: 501}
+	want := "launchctl bootstrap gui/$(id -u) '/Users/a b/Library/LaunchAgents/dev.idem.hub.plist'"
+	if got := mac.LoadHint(); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
 }
 
 func TestRefuseTempBinaries(t *testing.T) {

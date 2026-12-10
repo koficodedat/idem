@@ -43,6 +43,8 @@ func Plist(o FileOptions) ([]byte, error) {
 	<true/>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
 	<key>ProcessType</key>
 	<string>Standard</string>
 	<key>EnvironmentVariables</key>
@@ -52,6 +54,9 @@ func Plist(o FileOptions) ([]byte, error) {
 `)
 	if o.StateDir != "" {
 		w("\t\t<key>" + paths.EnvStateDir + "</key>\n\t\t<string>" + esc(o.StateDir) + "</string>\n")
+	}
+	if o.ConfigDir != "" {
+		w("\t\t<key>" + paths.EnvConfigDir + "</key>\n\t\t<string>" + esc(o.ConfigDir) + "</string>\n")
 	}
 	w(`	</dict>
 	<key>StandardOutPath</key>

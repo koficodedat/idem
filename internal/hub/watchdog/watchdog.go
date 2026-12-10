@@ -17,6 +17,8 @@ import (
 const (
 	DefaultTimeout = 60 * time.Second
 	DefaultEvery   = 5 * time.Second
+	// DefaultDumpLimit is how long the dog waits for the goroutine dump before it exits anyway.
+	DefaultDumpLimit = 3 * time.Second
 	// ExitCode is what a tripped dog exits with.
 	ExitCode = 2
 )
@@ -29,6 +31,8 @@ type Dog struct {
 	Clock   core.Clock
 	Dump    func()    // writes the goroutine stacks to the log
 	Exit    func(int) // ends the process
+	// DumpLimit bounds the wait for Dump; default 3 s.
+	DumpLimit time.Duration
 
 	mu   sync.Mutex
 	last time.Time
@@ -64,10 +68,22 @@ func (d *Dog) Check() bool {
 		return false
 	}
 	if d.Dump != nil {
-		d.Dump()
+		done := make(chan struct{})
+		go func() { defer close(done); d.Dump() }()
+		select { // a log that blocks must not keep a wedged hub alive
+		case <-done:
+		case <-time.After(d.dumpLimit()):
+		}
 	}
 	d.Exit(ExitCode)
 	return true
+}
+
+func (d *Dog) dumpLimit() time.Duration {
+	if d.DumpLimit <= 0 {
+		return DefaultDumpLimit
+	}
+	return d.DumpLimit
 }
 
 // Run checks every few seconds until ctx ends or the dog trips. It stamps first, so a slow start is not a stall.

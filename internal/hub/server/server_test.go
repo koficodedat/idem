@@ -1,12 +1,15 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/core"
 )
 
 func TestHello(t *testing.T) {
@@ -48,15 +51,94 @@ func TestSubmitReportsThePlaceInTheQueue(t *testing.T) {
 	}
 }
 
-func TestSubmittingTheSameShaTwiceKeepsOneRunAndOnePin(t *testing.T) {
+// Accepting is repeatable, and a duplicate must not be told "accepted" before the pin is known to exist: the first
+// request may have failed after the run file was written.
+func TestSubmittingTheSameShaTwiceKeepsOneRunAndAcceptsEachTime(t *testing.T) {
 	r := newRig(t)
 	one := r.submit(shaA, "feature-x")
 	two := r.submit(shaA, "feature-x")
 	if !two.Duplicate || two.Run.ID != one.Run.ID {
 		t.Errorf("second: %+v", two)
 	}
+	if len(r.acc.got) != 2 || r.acc.got[0].ID != r.acc.got[1].ID {
+		t.Errorf("accepter saw %d calls, want one per request for the same run", len(r.acc.got))
+	}
+}
+
+// partialEngine writes the run, then fails like a disk that gave out while the queued status was written.
+type partialEngine struct{ *spyEngine }
+
+func (p partialEngine) Submit(in api.Run) (core.SubmitResult, error) {
+	res, err := p.spyEngine.Submit(in)
+	if err != nil {
+		return res, err
+	}
+	return res, errors.New("write outbox: disk full")
+}
+
+func TestARunThatExistsAfterASubmitErrorIsStillAcceptedAndPinned(t *testing.T) {
+	r := newRig(t)
+	r.srv = New(Options{Engine: partialEngine{r.eng}, Resolver: fakeResolver{}, Accepter: r.acc, Poll: time.Millisecond})
+	r.handler = r.srv.Handler()
+	rec := r.call("POST", "/v1/runs", api.SubmitRequest{RepoPath: "/w/alpha", Sha: shaA, Ref: "refs/heads/x"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code %d %s: the run is on disk, so the push is gated", rec.Code, rec.Body)
+	}
+	resp := decode[api.SubmitResponse](t, rec)
+	if resp.Warning == "" || resp.Run.ID == "" {
+		t.Errorf("response %+v: want the run and a warning", resp)
+	}
 	if len(r.acc.got) != 1 {
-		t.Errorf("accepter called %d times, want 1", len(r.acc.got))
+		t.Errorf("accepter called %d times, want 1: the run must be pinned", len(r.acc.got))
+	}
+}
+
+// The hub saved a run but died before it pinned it. The hook retries the push, the server sees a duplicate, and must
+// still pin it (plan 3.2): otherwise the run has no pin and no runs directory for ever.
+func TestADuplicateOfARunThatWasSavedButNeverPinnedGetsPinned(t *testing.T) {
+	r := newRig(t)
+	in, err := fakeResolver{}.Resolve(context.Background(), api.SubmitRequest{RepoPath: "/w/alpha", Sha: shaA, Ref: "refs/heads/x", Remotes: []string{"origin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.eng.Submit(in); err != nil { // saved; the process dies here
+		t.Fatal(err)
+	}
+	rec := r.call("POST", "/v1/runs", api.SubmitRequest{RepoPath: "/w/alpha", Sha: shaA, Ref: "refs/heads/x", Remotes: []string{"origin"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if resp := decode[api.SubmitResponse](t, rec); !resp.Duplicate || len(r.acc.got) != 1 {
+		t.Errorf("duplicate=%v, accepter calls=%d: the run was accepted with no pin", resp.Duplicate, len(r.acc.got))
+	}
+}
+
+func TestTrailingDataAfterTheRequestIsRefused(t *testing.T) {
+	r := newRig(t)
+	one := `{"repo_path":"/w/alpha","sha":"` + shaA + `","ref":"refs/heads/x"}`
+	for name, body := range map[string]string{
+		"a second object": one + one,
+		"junk":            one + " x",
+	} {
+		if rec := r.call("POST", "/v1/runs", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: code %d, want 400", name, rec.Code)
+		}
+	}
+	if rec := r.call("POST", "/v1/runs", one+"\n  \n"); rec.Code != http.StatusOK {
+		t.Errorf("trailing white space is fine: code %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestEachPartOfARefIsChecked(t *testing.T) {
+	for _, ref := range []string{"refs/heads/a/.hidden", "refs/heads/a//b", "refs/heads/.a", "refs/heads/a.lock/b", "refs/heads/a/b.lock", "refs/heads//a"} {
+		if err := checkRef(ref); err == nil {
+			t.Errorf("%q: want an error", ref)
+		}
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/heads/team/fix-1", "refs/heads/v1.2", "refs/heads/a.b/c"} {
+		if err := checkRef(ref); err != nil {
+			t.Errorf("%q: %v", ref, err)
+		}
 	}
 }
 

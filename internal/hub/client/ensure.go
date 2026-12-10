@@ -51,22 +51,26 @@ func Ensure(ctx context.Context, o EnsureOptions) (*Client, HelloResult, error) 
 
 // waitFor polls for the hub until Wait is over.
 func waitFor(ctx context.Context, o EnsureOptions, down *DownError) (*Client, HelloResult, error) {
-	deadline := time.NewTimer(orDefault(o.Wait, 5*time.Second))
-	defer deadline.Stop()
+	// One context bounds the whole wait, so a hello that is slow to answer cannot outlast Wait.
+	ctx, cancel := context.WithTimeout(ctx, orDefault(o.Wait, 5*time.Second))
+	defer cancel()
 	tick := time.NewTicker(orDefault(o.Poll, 100*time.Millisecond))
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, HelloResult{}, down
-		case <-deadline.C:
-			return nil, HelloResult{}, down
 		case <-tick.C:
 			c, res, err := Connect(ctx, o.Options)
 			if err == nil {
 				return c, res, nil
 			}
+			if end, _ := ctx.Deadline(); ctx.Err() != nil || !time.Now().Before(end) {
+				return nil, HelloResult{}, down // the wait ran out during this probe: keep what the last full probe saw
+			}
 			down.Cause = err
+			var we *WedgedError
+			down.Wedged = errors.As(err, &we) // follows the latest probe, and clears when the socket is gone again
 			if !IsDown(err) {
 				return nil, HelloResult{}, err
 			}

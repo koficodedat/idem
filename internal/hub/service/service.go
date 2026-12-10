@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/koficodedat/idem/internal/hub/paths"
 )
@@ -20,6 +21,8 @@ type FileOptions struct {
 	Binary   string // absolute path of the idem to run
 	LogPath  string // where stdout and stderr go
 	StateDir string // set only when it is not the default; the service passes it on as IDEM_STATE_DIR
+	// ConfigDir is set only when IDEM_CONFIG_DIR was set; the service passes it on, so it reads the same hub.yml.
+	ConfigDir string
 }
 
 // Platform is the system the service runs on. GOOS is "darwin" or "linux".
@@ -79,9 +82,22 @@ func (p Platform) TermCmd() []string {
 // LoadHint is the command the owner runs once to load the installed file. We print it and never run it.
 func (p Platform) LoadHint() string {
 	if p.darwin() {
-		return "launchctl bootstrap gui/$(id -u) " + p.FilePath()
+		return "launchctl bootstrap gui/$(id -u) " + shellQuote(p.FilePath())
 	}
 	return "systemctl --user enable --now " + paths.UnitName
+}
+
+// shellQuote makes s one safe word for a shell. A plain path stays as it is.
+func shellQuote(s string) string {
+	plain := s != ""
+	for _, c := range s {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("/._-+=:@%,", c)
+		plain = plain && ok
+	}
+	if plain {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // UnloadHint is the command the owner runs to unload the service.

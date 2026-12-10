@@ -74,6 +74,29 @@ func TestNoProgressInSixtySecondsDumpsAndExitsWithTwo(t *testing.T) {
 	}
 }
 
+// The dump goes to the log, and a log that blocks must not keep the hub alive: the dog gives the dump a short time,
+// then exits anyway.
+func TestADumpThatBlocksDoesNotKeepTheHubFromExiting(t *testing.T) {
+	clk := hubtest.NewClock(epoch)
+	e := newExits()
+	block := make(chan struct{})
+	defer close(block)
+	d := newDog(clk, e)
+	d.Dump = func() { <-block }
+	d.DumpLimit = 50 * time.Millisecond
+	d.Stamp()
+	clk.Advance(61 * time.Second)
+	go d.Check()
+	select {
+	case c := <-e.ch:
+		if c != ExitCode {
+			t.Errorf("exit code %d", c)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the dog never exited while its dump was blocked")
+	}
+}
+
 func TestTheDogWatchesOnItsOwnClock(t *testing.T) {
 	clk, e := hubtest.NewClock(epoch), newExits()
 	d := newDog(clk, e)

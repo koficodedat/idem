@@ -16,14 +16,16 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/koficodedat/idem/internal/hub/paths"
 	"github.com/koficodedat/idem/internal/hub/policy"
-	"github.com/koficodedat/idem/internal/userconfig"
 )
 
 // Limits and names.
 const (
 	DefaultConcurrency = policy.DefaultCap
 	MaxConcurrency     = 64
+	DefaultKeepDays    = 14
+	MaxKeepDays        = 3650
 	PolicyFIFO         = "fifo"
 )
 
@@ -33,11 +35,12 @@ type Config struct {
 	Notify      bool   // a macOS notification at the end of a run
 	Concurrency int    // runs the hub works on at once
 	Policy      string // "fifo" in slice 1
+	KeepDays    int    // finished runs older than this are forgotten (run files and event logs)
 }
 
 // Defaults is the config of a machine with no file.
 func Defaults() Config {
-	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFIFO}
+	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFIFO, KeepDays: DefaultKeepDays}
 }
 
 // Settings turns the config into the knobs the engine takes.
@@ -45,7 +48,7 @@ func (c Config) Settings() policy.Settings {
 	return policy.Settings{Cap: c.Concurrency, KeepRunning: c.KeepRunning}
 }
 
-var knownKeys = []string{"concurrency", "keep-running", "notify", "policy"}
+var knownKeys = []string{"concurrency", "keep-days", "keep-running", "notify", "policy"}
 
 // Parse decodes strictly. A key left out takes its default; a key that is not known, or a value of the wrong kind,
 // is an error that names it.
@@ -104,6 +107,7 @@ func apply(c Config, m map[string]any) (Config, error) {
 		{"notify", func(v any) error { return setBool(&c.Notify, v) }},
 		{"concurrency", func(v any) error { return setConcurrency(&c.Concurrency, v) }},
 		{"policy", func(v any) error { return setPolicy(&c.Policy, v) }},
+		{"keep-days", func(v any) error { return setKeepDays(&c.KeepDays, v) }},
 	} {
 		v, ok := m[f.key]
 		if !ok {
@@ -137,6 +141,15 @@ func setConcurrency(dst *int, v any) error {
 	return nil
 }
 
+func setKeepDays(dst *int, v any) error {
+	n, ok := v.(int)
+	if !ok || n < 1 || n > MaxKeepDays {
+		return fmt.Errorf("%v is not a whole number of days between 1 and %d", v, MaxKeepDays)
+	}
+	*dst = n
+	return nil
+}
+
 func setPolicy(dst *string, v any) error {
 	s, ok := v.(string)
 	if !ok || s != PolicyFIFO {
@@ -163,13 +176,14 @@ func Load(path string) (Config, error) {
 	return c, nil
 }
 
-// Path is hub.yml next to the user's config.yml: $XDG_CONFIG_HOME/idem/hub.yml, else ~/.config/idem/hub.yml.
+// Path is hub.yml: $IDEM_CONFIG_DIR/hub.yml, else ~/.config/idem/hub.yml. It does not follow XDG_CONFIG_HOME, which
+// launchd does not set.
 func Path() (string, error) {
-	p, err := userconfig.Path()
+	dir, err := paths.ConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(p), "hub.yml"), nil
+	return filepath.Join(dir, "hub.yml"), nil
 }
 
 // LoadDefault loads the config at Path().

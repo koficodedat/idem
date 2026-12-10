@@ -19,6 +19,10 @@ type SubmitResponse struct {
 	Run       Run  `json:"run"`
 	Duplicate bool `json:"duplicate,omitempty"`
 	Position  int  `json:"position,omitempty"` // 1-based place among the queued runs; 0 when the run is not queued
+
+	// Warning is set when the run is on disk and pinned but a later step failed (for example writing its queued
+	// status). The push is gated; the hub repairs the rest on its next pass.
+	Warning string `json:"warning,omitempty"`
 }
 
 // LandedRequest is the body of POST /v1/landed: the push of Sha reached GitHub, so waiting posts may go.

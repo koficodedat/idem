@@ -141,7 +141,7 @@ func TestSweepReleasesOnlyRunsWhoseOutcomeIsDecided(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if errs := p.Sweep([]api.Run{queued, posting, done}); len(errs) != 0 {
+	if errs := p.Sweep([]api.Run{queued, posting, done}, nil); len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	refs := git(t, common, "for-each-ref", "--format=%(refname)", "refs/idem/hub/")
@@ -159,7 +159,7 @@ func TestReconcileRemovesPinsOfRunsThatAreGone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := New().Reconcile([]api.Run{live}); err != nil {
+	if err := New().Reconcile([]api.Run{live}, nil); err != nil {
 		t.Fatal(err)
 	}
 	refs := git(t, common, "for-each-ref", "--format=%(refname)", "refs/idem/hub/")

@@ -63,6 +63,9 @@ func hubInstallCmd(env hubEnv) *cobra.Command {
 			if os.Getenv(paths.EnvStateDir) != "" {
 				opts.StateDir = dir // the service must look where this shell looks
 			}
+			if d := os.Getenv(paths.EnvConfigDir); d != "" {
+				opts.ConfigDir = d // and read the same hub.yml
+			}
 			path, err := service.Install(p, opts)
 			if err != nil {
 				return &ExitError{Code: ExitUsage, Err: err}
@@ -138,13 +141,14 @@ func hubStartCmd(env hubEnv) *cobra.Command {
 func hubStopCmd(env hubEnv) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
-		Short: "Send SIGTERM to the hub: it finishes its working runs and exits",
-		Long: "The hub drains and exits. The service file has KeepAlive on, so the service manager starts it again at once.\n" +
-			"To keep it off, run `idem hub uninstall`.",
+		Short: "Send SIGTERM to the hub: it waits up to 15 s for working runs, then exits",
+		Long: "The hub stops taking new runs, starts none, and waits up to 15 s for the runs that are working. Runs still\n" +
+			"working after that are cut off and requeue when the hub starts again. The service file has KeepAlive on, so the\n" +
+			"service manager starts it again. To keep it off, run `idem hub uninstall`.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return signalHub(cmd, env, env.platform().TermCmd(),
-				"sent SIGTERM: the hub finishes its working runs and exits; the service manager starts it again (KeepAlive). To keep it off: idem hub uninstall")
+				"sent SIGTERM: the hub waits up to 15 s for its working runs (the rest requeue) and exits; the service manager starts it again (KeepAlive). To keep it off: idem hub uninstall")
 		},
 	}
 }
@@ -153,14 +157,16 @@ func hubRestartCmd(env hubEnv) *cobra.Command {
 	var now bool
 	cmd := &cobra.Command{
 		Use:   "restart",
-		Short: "Restart the hub after its working runs finish; --now kills it at once",
-		Args:  cobra.NoArgs,
+		Short: "Restart the hub; it waits up to 15 s for working runs, --now kills it at once",
+		Long: "Sends SIGTERM. The hub waits up to 15 s for the runs that are working; any still working then are cut off and\n" +
+			"requeue when the hub starts again. With --now the hub is killed at once and its working runs requeue.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			p := env.platform()
 			if now {
 				return signalHub(cmd, env, p.RestartNowCmd(), "restarted at once: runs that were working go back to the queue")
 			}
-			return signalHub(cmd, env, p.TermCmd(), "sent SIGTERM: the hub finishes its working runs, exits, and the service manager starts it again")
+			return signalHub(cmd, env, p.TermCmd(), "sent SIGTERM: the hub waits up to 15 s for its working runs (the rest requeue), exits, and the service manager starts it again")
 		},
 	}
 	cmd.Flags().BoolVar(&now, "now", false, "kill the hub at once; its working runs requeue")

@@ -12,6 +12,29 @@ import (
 // EnvStateDir overrides the state directory. Tests and a development hub always set it.
 const EnvStateDir = "IDEM_STATE_DIR"
 
+// EnvConfigDir overrides the idem config directory, the one that holds hub.yml.
+const EnvConfigDir = "IDEM_CONFIG_DIR"
+
+// ConfigDir is the idem config directory: $IDEM_CONFIG_DIR, else ~/.config/idem. Like StateDir it does not follow an
+// XDG variable: launchd does not set it, so a shell and the agent would read different files.
+func ConfigDir() (string, error) {
+	home, _ := os.UserHomeDir()
+	return configDir(home)
+}
+
+func configDir(home string) (string, error) {
+	if d := os.Getenv(EnvConfigDir); d != "" {
+		if !filepath.IsAbs(d) {
+			return "", fmt.Errorf("%s must be an absolute path, got %q", EnvConfigDir, d)
+		}
+		return filepath.Clean(d), nil
+	}
+	if home == "" {
+		return "", errors.New("cannot find the home directory for hub.yml; set " + EnvConfigDir)
+	}
+	return filepath.Join(home, ".config", "idem"), nil
+}
+
 // Label is the launchd label of the hub.
 const Label = "dev.idem.hub"
 

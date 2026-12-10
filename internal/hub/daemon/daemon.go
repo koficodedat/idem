@@ -29,10 +29,11 @@ import (
 // PinKeeper keeps the pin refs of runs (internal/hub/accept.Pins).
 type PinKeeper interface {
 	server.Accepter
-	// Sweep releases the pins of runs whose outcome is decided.
-	Sweep(runs []api.Run) []error
-	// Reconcile removes pins that belong to no waiting or working run. It runs once at start.
-	Reconcile(runs []api.Run) error
+	// Sweep releases the pins of runs whose outcome is decided, a bounded number per call. It calls tick as it works.
+	Sweep(runs []api.Run, tick func()) []error
+	// Reconcile runs once at start: it removes pins that belong to no waiting or working run, counts every finished
+	// run as released, and pins again a run that is still waiting. It calls tick as it works.
+	Reconcile(runs []api.Run, tick func()) error
 }
 
 // Options are everything a hub is made of. The zero value of a timing field means its default.
@@ -66,6 +67,10 @@ type Options struct {
 	Watchdog        time.Duration // no progress for this long trips the watchdog; default 60 s
 	WatchdogEvery   time.Duration // default 5 s
 	SelfUpdateEvery time.Duration // default 30 s
+	// KeepFor is how long a finished run is kept. Default: Config.KeepDays days. Tests set a short one.
+	KeepFor time.Duration
+	// PruneEvery is how often finished runs older than KeepFor are forgotten; default 24 h.
+	PruneEvery time.Duration
 	// BinaryStat stamps the hub's own executable. Nil turns self-update off.
 	BinaryStat func() (selfupdate.Stamp, error)
 	// OnPulse runs at the start of each pulse. Tests use it to wedge the loop.
@@ -79,7 +84,20 @@ func def(d, fallback time.Duration) time.Duration {
 	return d
 }
 
+// keepFor is the retention window.
+func (o Options) keepFor() time.Duration {
+	if o.KeepFor > 0 {
+		return o.KeepFor
+	}
+	days := o.Config.KeepDays
+	if days <= 0 {
+		days = config.DefaultKeepDays
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
 func (o Options) withDefaults() Options {
+	o.PruneEvery = def(o.PruneEvery, 24*time.Hour)
 	o.TermDrain = def(o.TermDrain, 15*time.Second)
 	o.UpdateDrain = def(o.UpdateDrain, 30*time.Minute)
 	o.DrainPoll = def(o.DrainPoll, 250*time.Millisecond)
@@ -160,12 +178,17 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 		Store: st, Worker: o.Worker, Poster: o.Poster, Clock: o.Clock, Settings: o.Config.Settings(),
 		OnError: func(err error) { h.logChange("engine", err.Error()) },
 	})
+	h.startWatchdog(engCtx) // before the slow start work, which stamps as it goes
 	if err := h.eng.Start(engCtx); err != nil {
 		return 1, fmt.Errorf("start engine: %w", err)
 	}
-	if err := o.Pins.Reconcile(h.eng.Runs()); err != nil {
-		h.logf("pins: %v", err) // a leftover pin only holds a commit a little longer
+	h.dog.Stamp()
+	// Pins match the runs on disk: stale pins go, finished runs count as released, and a run a crash left without
+	// its pin gets one. A failure only means a commit stays pinned a little longer or a run is pinned late.
+	if err := o.Pins.Reconcile(h.eng.Runs(), h.dog.Stamp); err != nil {
+		h.logf("pins: %v", err)
 	}
+	h.dog.Stamp()
 	ln, err := server.Listen(o.StateDir, lock)
 	if err != nil {
 		return 1, err
@@ -180,15 +203,15 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	serving.Add(2)
 	go func() { defer serving.Done(); _ = h.srv.Serve(server.WithPeerCheck(ln, o.PeerCheck)) }()
 	go func() { defer serving.Done(); _ = h.eng.Serve(engCtx) }()
-	h.startWatchdog(engCtx)
 	go h.pulse(engCtx)
+	go h.retire(engCtx)
 	update := h.startSelfUpdate(engCtx)
 
 	select {
 	case <-ctx.Done():
-		h.drain("stop requested", o.TermDrain)
+		h.drain(ctx, "stop requested", o.TermDrain)
 	case <-update:
-		h.drain("binary changed", o.UpdateDrain)
+		h.drain(ctx, "binary changed", o.UpdateDrain)
 	}
 	stopAll()
 	if err := h.srv.Shutdown(2 * time.Second); err != nil {

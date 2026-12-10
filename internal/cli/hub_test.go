@@ -317,6 +317,32 @@ func TestStopAndRestart(t *testing.T) {
 	}
 }
 
+// The drain limit is 15 s, not "when the runs finish": the help must not promise more than the hub does.
+func TestStopAndRestartHelpSayWhatHappensToRunsThatOutlastTheDrain(t *testing.T) {
+	r := newHubRig(t)
+	for _, name := range []string{"stop", "restart"} {
+		if err := r.run(name, "--help"); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.out.String(); !strings.Contains(got, "15 s") || !strings.Contains(got, "requeue") {
+			t.Errorf("%s --help must give the 15 s limit and say the rest requeue:\n%s", name, got)
+		}
+	}
+}
+
+func TestInstallPassesAConfigDirOverrideOn(t *testing.T) {
+	r := newHubRig(t)
+	t.Setenv(paths.EnvConfigDir, "/scratch/cfg")
+	r.install()
+	b, err := os.ReadFile(r.plistPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "<key>IDEM_CONFIG_DIR</key>") || !strings.Contains(string(b), "/scratch/cfg") {
+		t.Errorf("the service file does not carry the override:\n%s", b)
+	}
+}
+
 func TestStopReportsALaunchctlFailure(t *testing.T) {
 	r := newHubRig(t)
 	r.install()

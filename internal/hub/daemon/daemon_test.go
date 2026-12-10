@@ -204,11 +204,12 @@ func TestAReplacedBinaryDrainsAndExitsZero(t *testing.T) {
 	h.start()
 	a := h.submit(shaA, "one")
 	eventually(t, "a to run", func() bool { return h.runState(a.ID).State == api.StateRunning })
-	eventually(t, "the hub to refuse new runs", func() bool {
-		_, err := h.client().Submit(context.Background(), api.SubmitRequest{RepoPath: "/w/alpha", Sha: shaB, Ref: "refs/heads/b"})
-		var se *client.StatusError
-		return errors.As(err, &se) && se.Draining()
-	})
+	eventually(t, "the update drain to begin", func() bool { return strings.Contains(h.log.String(), "binary changed") })
+	// Plan 7.2: during an update drain the hub still takes pushes and keeps them on disk; only starting stops.
+	b := h.submit(shaB, "two")
+	if b.State != api.StateQueued {
+		t.Errorf("a run submitted during the update drain is %s, want queued", b.State)
+	}
 	select {
 	case r := <-h.done:
 		t.Fatalf("the hub left before the working run finished: %+v", r)
@@ -219,10 +220,34 @@ func TestAReplacedBinaryDrainsAndExitsZero(t *testing.T) {
 	if r.code != 0 || r.err != nil {
 		t.Fatalf("result %+v", r)
 	}
-	if got := loadRuns(t, h.dir)[a.ID].Outcome; got != api.OutcomePass {
-		t.Errorf("the working run must finish before the exit; outcome %q", got)
+	runs := loadRuns(t, h.dir)
+	if runs[a.ID].Outcome != api.OutcomePass {
+		t.Errorf("the working run must finish before the exit; outcome %q", runs[a.ID].Outcome)
 	}
-	mustContain(t, h.log.String(), "binary changed")
+	if runs[b.ID].State != api.StateQueued || h.worker.CallsFor(shaB) != 0 {
+		t.Errorf("the run taken during the drain must wait on disk for the next hub, is %s", runs[b.ID].State)
+	}
+}
+
+// A SIGTERM that arrives while the 30-minute update drain is running must not wait out that drain: it gets the
+// short SIGTERM limit, and from then on new runs are refused.
+func TestASigtermDuringTheUpdateDrainShortensIt(t *testing.T) {
+	h := newHub(t)
+	h.worker.On(shaA, hubtest.Step{Hold: make(chan struct{})}) // never finishes
+	h.o.BinaryStat = changing(1)
+	h.o.SelfUpdateEvery = 20 * time.Millisecond
+	h.o.UpdateDrain = time.Hour
+	h.o.TermDrain = 200 * time.Millisecond
+	h.start()
+	a := h.submit(shaA, "one")
+	eventually(t, "a to run", func() bool { return h.runState(a.ID).State == api.StateRunning })
+	eventually(t, "the update drain to begin", func() bool { return strings.Contains(h.log.String(), "binary changed") })
+	h.cancel() // SIGTERM
+	r := h.wait(5 * time.Second)
+	if r.code != 0 || r.err != nil {
+		t.Fatalf("result %+v\n%s", r, h.log)
+	}
+	mustContain(t, h.log.String(), "stop requested")
 }
 
 func TestTheUpdateDrainIsBounded(t *testing.T) {
@@ -273,6 +298,84 @@ func TestAStuckLoopDumpsGoroutinesAndExitsTwo(t *testing.T) {
 		t.Fatalf("the watchdog never tripped\n%s", h.log)
 	}
 	mustContain(t, h.log.String(), "goroutine ", "watchdog")
+}
+
+// After a restart the first sweep may have a long history to go through. It reports progress as it works, so the
+// watchdog does not take it for a wedged loop (the hub would restart for ever).
+func TestALongSweepAndALongReconcileAreNotAStall(t *testing.T) {
+	h := newHub(t)
+	h.pins.slowFor = 500 * time.Millisecond
+	exited := make(chan int, 4)
+	h.o.Exit = func(c int) { exited <- c }
+	h.o.Watchdog = 150 * time.Millisecond
+	h.o.WatchdogEvery = 20 * time.Millisecond
+	h.start()
+	select {
+	case c := <-exited:
+		t.Fatalf("the watchdog tripped on slow but busy pin work (exit %d)\n%s", c, h.log)
+	case <-time.After(1200 * time.Millisecond):
+	}
+	if _, sweeps, rec := h.pins.counts(); sweeps == 0 || rec != 1 {
+		t.Errorf("sweeps %d, reconciles %d", sweeps, rec)
+	}
+}
+
+// ---- retention ----
+
+func oldDoneRun(id string, ended time.Time) api.Run {
+	return api.Run{
+		ID: id, Proto: api.Proto, Sha: shaA, Ref: "refs/heads/old", State: api.StateDone, Outcome: api.OutcomePass,
+		Submitted: ended.Add(-time.Minute), Ended: ended, PinRef: "refs/idem/hub/" + id,
+		Repo: api.RepoRef{CommonDir: "/w/alpha/.git", MainDir: "/w/alpha", Name: "alpha"},
+	}
+}
+
+func seed(t *testing.T, dir string, runs ...api.Run) {
+	t.Helper()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if err := st.Create(r); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendEvent(api.Event{RunID: r.ID, Kind: api.EventNote, Text: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStartForgetsFinishedRunsOlderThanKeepDays(t *testing.T) {
+	h := newHub(t)
+	now := time.Now()
+	seed(t, h.dir, oldDoneRun("r-20260101T000000-old00001", now.Add(-20*24*time.Hour)), oldDoneRun("r-20260101T000000-new00001", now.Add(-2*24*time.Hour)))
+	h.o.Config.KeepDays = 14
+	h.start()
+	eventually(t, "the old run to go", func() bool { _, ok := loadRuns(t, h.dir)["r-20260101T000000-old00001"]; return !ok })
+	if _, ok := loadRuns(t, h.dir)["r-20260101T000000-new00001"]; !ok {
+		t.Error("a run inside the window was forgotten")
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "events", "r-20260101T000000-old00001.jsonl")); err == nil {
+		t.Error("its event log is still on disk")
+	}
+	mustContain(t, h.log.String(), "forgot 1 finished run")
+}
+
+func TestTheHubForgetsAgainWhileItRuns(t *testing.T) {
+	h := newHub(t)
+	h.o.KeepFor = 100 * time.Millisecond
+	h.o.PruneEvery = 20 * time.Millisecond
+	h.start()
+	a := h.submit(shaA, "one") // a running hub only knows its own runs: let this one finish and age past KeepFor
+	eventually(t, "a to finish and age out", func() bool {
+		_, err := h.client().Get(context.Background(), a.ID)
+		var se *client.StatusError
+		return errors.As(err, &se) && se.NotFound()
+	})
+	if _, ok := loadRuns(t, h.dir)[a.ID]; ok {
+		t.Error("the run file is still on disk")
+	}
 }
 
 func TestAHealthyLoopKeepsTheWatchdogQuiet(t *testing.T) {
