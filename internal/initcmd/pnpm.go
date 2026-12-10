@@ -15,7 +15,7 @@ import (
 var (
 	packageManagerRe = regexp.MustCompile(`^pnpm@\d+\.\d+\.\d+(\+sha(1|224|256|384|512)\.[0-9a-f]+)?$`)
 	exactNodeRe      = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
-	semverRe         = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.]+)?$`)
+	semverRe         = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 	fromNodeRe       = regexp.MustCompile(`(?m)^FROM node:(\d+\.\d+\.\d+)-bookworm@sha256:[0-9a-f]{64}\s*$`)
 	argPMRe          = regexp.MustCompile(`(?m)^ARG PACKAGE_MANAGER=(\S+)\s*$`)
 	argPWRe          = regexp.MustCompile(`(?m)^ARG PLAYWRIGHT_VERSION=(\S+)\s*$`)

@@ -12,6 +12,12 @@ var (
 	profileLineRe = regexp.MustCompile(`(?m)^# idem-profile: (\S+)[ \t]*$`)
 )
 
+// LacksProfileLine reports whether a Dockerfile is one init wrote before profiles existed: it has the init marker
+// and no `# idem-profile:` line. Writing a new one in its place changes the image inputs hash.
+func LacksProfileLine(dockerfile []byte) bool {
+	return initMarkerRe.Match(dockerfile) && !profileLineRe.Match(dockerfile)
+}
+
 // CheckDockerfile verifies that an init-written .idem/Dockerfile still matches what the repo declares, using the
 // check of the profile the Dockerfile names (`# idem-profile: <name>`). A Dockerfile with the init marker and no
 // profile line was written before profiles existed: it is a pnpm one. A Dockerfile init didn't write is left to

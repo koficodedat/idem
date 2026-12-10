@@ -79,6 +79,9 @@ func newInit() *cobra.Command {
 				}
 			}
 			w := cmd.OutOrStdout()
+			if old, err := repoRoot.ReadFile(".idem/Dockerfile"); err == nil && initcmd.LacksProfileLine(old) {
+				fmt.Fprintln(w, "note: the existing .idem/Dockerfile was written before profiles and has no `# idem-profile:` line. The new one has it, so the image inputs hash changes once: after the image workflow has built the new image, run `idem image bump`.")
+			}
 			for _, p := range paths {
 				if err := repoRoot.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 					return &ExitError{Code: ExitUsage, Err: err}

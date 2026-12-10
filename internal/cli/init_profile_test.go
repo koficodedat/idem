@@ -92,6 +92,41 @@ func runCmd(t *testing.T, args ...string) (int, string, string) {
 	return code, out.String(), errOut.String()
 }
 
+// A Dockerfile written before profiles has no profile line. Rewriting it adds one, which changes the image inputs
+// hash once: init says so. A Dockerfile that already has the line, or is not init's, gets no note.
+func TestInitForceNotesTheOneTimeHashChange(t *testing.T) {
+	const marker = "# syntax=docker/dockerfile:1\n# The gate image for idem (https://example.invalid).\nFROM x\n"
+	for name, tc := range map[string]struct {
+		old  string
+		want bool
+	}{
+		"written before profiles": {marker, true},
+		"already has the line":    {marker + "# idem-profile: pnpm\n", false},
+		"not written by init":     {"FROM x\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{".idem/Dockerfile": tc.old}
+			for p, s := range pnpmRepo {
+				files[p] = s
+			}
+			initRepo(t, files)
+			code, out, errOut := runInit(t, "--force")
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			got := strings.Contains(out, "idem image bump") && strings.Contains(out, "changes once")
+			if got != tc.want {
+				t.Errorf("note printed = %v, want %v:\n%s", got, tc.want, out)
+			}
+		})
+	}
+	// A first run, with nothing to rewrite, prints no such note.
+	initRepo(t, pnpmRepo)
+	if _, out, _ := runInit(t, "--force"); strings.Contains(out, "changes once") {
+		t.Errorf("note on a first run:\n%s", out)
+	}
+}
+
 func TestInitProfileFlag(t *testing.T) {
 	dir := initRepo(t, pnpmRepo)
 	code, out, errOut := runInit(t, "--profile", "generic")

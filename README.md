@@ -41,6 +41,11 @@ git push         # from now on every push runs the gates first
 `--profile pnpm` or `--profile generic` to choose. If several profiles match, init asks on a terminal and otherwise
 exits 2 and names the `--profile` options.
 
+A `.idem/Dockerfile` that init wrote carries a `# idem-profile: <name>` line. One written by an older init does not,
+and keeps working (it is checked as `pnpm`). Running `idem init --force` on such a repo rewrites it with the line,
+which changes the image inputs hash once: init says so, and after the image workflow has built the new image you run
+`idem image bump`.
+
 Other commands: `idem run [job…] [--native]`, `idem status`, `idem attest`, `idem doctor`, `idem lock`, and the hub
 commands (`idem hub`, `idem wait`, `idem watch`, `idem queue`, see [The hub](#the-hub)).
 
