@@ -46,9 +46,6 @@ type Settings struct {
 	// HeavyLane is how many heavy jobs may run at once, as the scheduler's store reads it (user config heavy-lane,
 	// 1 to 8). The hub's gate grants that many turns, and the expected wait counts that many places. 0 means 1.
 	HeavyLane int
-	// NoGate is set when the user's scheduler is off: no heavy job takes a turn or a ticket, so the hub has no heavy
-	// lane to order and shows no place or wait for it.
-	NoGate bool
 	// Live lists the runs whose worker has not returned. A run that is no longer active (it was superseded or
 	// cancelled just now) but whose worker is still stopping still uses the machine, so it holds a slot.
 	Live map[string]bool

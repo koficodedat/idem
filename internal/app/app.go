@@ -31,6 +31,7 @@ import (
 	"github.com/koficodedat/idem/internal/secrets"
 	"github.com/koficodedat/idem/internal/status"
 	"github.com/koficodedat/idem/internal/ui"
+	"github.com/koficodedat/idem/internal/userconfig"
 	"github.com/koficodedat/idem/internal/version"
 )
 
@@ -172,7 +173,8 @@ type RunOptions struct {
 	// The hub's options. Zero values are the sync run's behavior.
 	//
 	// RunLimit replaces limits.run when positive; negative means no run clock. AdmitAlways queues jobs for room even
-	// when the user's scheduler is observe. NoQueueLimit lets a job wait for room or a lock as long as it takes.
+	// when the user's scheduler is observe, and when it is off (the run then acts as observe: queueing is the hub's job,
+	// and container limits stay with enforce). NoQueueLimit lets a job wait for room or a lock as long as it takes.
 	RunLimit     time.Duration
 	AdmitAlways  bool
 	NoQueueLimit bool
@@ -374,6 +376,11 @@ func (a *App) runMonitor(runID, sha string, c *config.Config, o RunOptions) *loa
 		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
 	}
 	mon.AdmitAlways, mon.NoQueueLimit, mon.HeavyGate = o.AdmitAlways, o.NoQueueLimit, o.HeavyGate
+	if o.AdmitAlways && mon.Mode == userconfig.Off {
+		// Queueing is the hub's job (hub plan 4.6), so `scheduler: off` cannot turn it off for the hub's runs. They run
+		// as in observe: tickets, leases and the wait for memory, and no container limits, which off never had.
+		mon.Mode = userconfig.Observe
+	}
 	mon.Leaser = o.Leaser
 	return mon
 }

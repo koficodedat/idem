@@ -13,6 +13,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/hub/client"
 	"github.com/koficodedat/idem/internal/hub/paths"
+	"github.com/koficodedat/idem/internal/userconfig"
 )
 
 func hubStatusCmd() *cobra.Command {
@@ -38,7 +39,12 @@ func hubStatusCmd() *cobra.Command {
 			}
 			if health, err := c.Health(cmd.Context()); err == nil {
 				fmt.Fprintf(out, "runs: %d queued, %d working, %d posting; %d posts waiting\n", health.Queued, health.Active, health.Posting, health.Outbox)
+				if p := health.Pause; p != nil {
+					fmt.Fprintf(out, "dispatch: paused for %s: %s. Queued runs start by themselves when it clears (`idem doctor` has the fix)\n",
+						age(time.Now(), p.Since), p.Text)
+				}
 			}
+			fmt.Fprintln(out, schedulerLine())
 			for _, ck := range h.Checks {
 				state := "ok"
 				if !ck.OK {
@@ -49,6 +55,20 @@ func hubStatusCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// schedulerLine says what the user's scheduler mode means for the hub: the hub queues by the heavy lane and memory in
+// every mode, because queueing is its job; the mode decides only whether containers get limits (design 4.10).
+func schedulerLine() string {
+	uc, err := userconfig.LoadDefault()
+	if err != nil {
+		uc = userconfig.Defaults() // the hub's worker does the same and says so in its own notes
+	}
+	limits := "no container limits"
+	if uc.Scheduler == userconfig.Enforce {
+		limits = "container limits are set"
+	}
+	return fmt.Sprintf("scheduler: %s (the hub queues by the heavy lane and memory in every mode; %s)", uc.Scheduler, limits)
 }
 
 func optional(detail string) string {

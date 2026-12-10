@@ -15,10 +15,12 @@ import (
 	"github.com/koficodedat/idem/internal/docker"
 	"github.com/koficodedat/idem/internal/github"
 	"github.com/koficodedat/idem/internal/hub/api"
+	"github.com/koficodedat/idem/internal/hub/core"
 )
 
-// DefaultMinFree is the free space under which the state and git volumes are a warning (hub plan section 8, Proposed).
-const DefaultMinFree = 2 << 30
+// DefaultMinFree is the free space under which the state and git volumes are a warning, and under which the engine
+// stops starting runs (hub.yml min-free-gib).
+const DefaultMinFree = core.DefaultMinFree
 
 // SelfCheckOptions say what to look at. The zero value checks this machine's state directory.
 type SelfCheckOptions struct {

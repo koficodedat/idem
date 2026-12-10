@@ -23,6 +23,10 @@ type SubmitResponse struct {
 	// Warning is set when the run is on disk and pinned but a later step failed (for example writing its queued
 	// status). The push is gated; the hub repairs the rest on its next pass.
 	Warning string `json:"warning,omitempty"`
+
+	// Pause is set while the hub starts no runs (Docker down, disk low) and the run waits for it. A held push says so,
+	// because nothing else would happen on screen for as long as the outage lasts.
+	Pause *Pause `json:"pause,omitempty"`
 }
 
 // LandedRequest is the body of POST /v1/landed: the push of Sha reached GitHub, so waiting posts may go.
@@ -50,6 +54,8 @@ type Queue struct {
 	// WaitMs is the expected time to a verdict of the runs whose wait is known, by run id (plan 4.7). A run that is
 	// not in the map has "wait unknown".
 	WaitMs map[string]int64 `json:"wait_ms,omitempty"`
+	// Pause is set while the hub starts no runs (Docker down, disk low). Every waiting run is queued for that reason.
+	Pause *Pause `json:"pause,omitempty"`
 }
 
 // ErrorBody is what the hub sends with any non-2xx answer.

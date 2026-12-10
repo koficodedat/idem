@@ -13,6 +13,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/app"
 	"github.com/koficodedat/idem/internal/config"
+	"github.com/koficodedat/idem/internal/userconfig"
 )
 
 func TestWeightCPUNote(t *testing.T) {
@@ -90,6 +91,46 @@ func doctorRepo(t *testing.T, jobs string, setup func(dir string)) []check {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return doctorChecks(ctx, a, false, &cobra.Command{})
+}
+
+// `scheduler: off` does not switch the measurements off for runs that go through the hub: the hub queues on them in
+// every mode. So the check that the metrics directory can be written must not be skipped, and its fix must not
+// send the user to the setting that does not help.
+func TestDoctorChecksTheMetricsDirEvenWhenTheSchedulerIsOff(t *testing.T) {
+	checks := doctorRepo(t, "  a:\n    run: \"true\"\n", func(string) {
+		cfg, err := userconfig.Path()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg, []byte("scheduler: off\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		metrics := filepath.Join(app.StateDir(), "metrics")
+		if err := os.MkdirAll(filepath.Dir(metrics), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metrics, []byte("not a directory"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var got check
+	for _, c := range checks {
+		if strings.Contains(c.what, "machine scheduler") {
+			got = c
+		}
+	}
+	if got.what == "" {
+		t.Fatal("no machine scheduler check")
+	}
+	if got.ok {
+		t.Errorf("a metrics directory that cannot be written passed under `scheduler: off`: %+v", got)
+	}
+	if strings.Contains(got.fix, "scheduler: off") {
+		t.Errorf("the fix %q sends the user to the setting that does not help", got.fix)
+	}
 }
 
 // hooksCheck is the doctor's check about git hooks.

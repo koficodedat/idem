@@ -34,15 +34,12 @@ func TestHubRunLineHoldsWhatTheReportReads(t *testing.T) {
 	}
 }
 
-// The engine's heavy lane is the machine's: as wide as the user's heavy-lane, and none when the scheduler is off.
+// The engine's heavy lane is the machine's: as wide as the user's heavy-lane. Nothing about the user's scheduler mode
+// reaches the engine's settings: with `scheduler: off` the hub still queues by the heavy lane (hub plan 4.6).
 func TestEngineSettingsCarryTheMachinesHeavyLane(t *testing.T) {
 	o := Options{Config: config.Defaults(), HeavyLane: 3}
-	if s := o.settings(); s.HeavyLane != 3 || s.NoGate || !s.Fair {
-		t.Errorf("settings %+v, want a lane of 3 with the gate on", s)
-	}
-	o.NoGate = true
-	if s := o.settings(); !s.NoGate {
-		t.Errorf("settings %+v, want no gate with scheduler: off", s)
+	if s := o.settings(); s.HeavyLane != 3 || !s.Fair {
+		t.Errorf("settings %+v, want a fair lane of 3", s)
 	}
 }
 

@@ -35,6 +35,9 @@ type Options struct {
 	Fair bool
 	// Logf gets the server's lease lines.
 	Logf func(format string, args ...any)
+	// Health is the engine's health source. The test makes the engine read it with Hub.Engine.CheckHealth. Nil: the
+	// hub never pauses.
+	Health core.HealthSource
 }
 
 // Hub is a running test hub.
@@ -85,6 +88,7 @@ func (h *Hub) boot(t testing.TB) {
 	o := h.o
 	h.Engine = core.New(core.Options{
 		Store: hubtest.NewMemStore(), Worker: h.w, Poster: h.GitHub, Clock: h.Clock, Settings: policy.Settings{Cap: 6, Fair: o.Fair},
+		Health: o.Health,
 	})
 	if err := h.Engine.Start(context.Background()); err != nil {
 		t.Fatal(err)

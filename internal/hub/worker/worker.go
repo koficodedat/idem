@@ -8,8 +8,8 @@
 //
 // A run differs from a sync run in four ways, all set through app.RunOptions and never changing a sync run:
 //   - no run clock (limits.run): nobody waits on the push;
-//   - the scheduler queues even when the user's config says observe, and without a queue limit; container limits still
-//     follow that config;
+//   - the scheduler queues even when the user's config says observe or off (off then acts as observe), and without a
+//     queue limit; container limits still follow that config, so only enforce has any;
 //   - a missing gate image is pulled, with a bound on the time it takes;
 //   - the run's output is the job logs under the repository's idem directory, and its progress goes to the View.
 package worker

@@ -81,9 +81,11 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cur, _ := s.o.Engine.Get(res.Run.ID)
-	writeJSON(w, http.StatusOK, api.SubmitResponse{
-		Run: cur, Duplicate: res.Duplicate, Position: s.o.Engine.Place(cur.ID), Warning: warning,
-	})
+	resp := api.SubmitResponse{Run: cur, Duplicate: res.Duplicate, Position: s.o.Engine.Place(cur.ID), Warning: warning}
+	if cur.State == api.StateQueued {
+		resp.Pause = s.o.Engine.Health().Pause // the run waits for the pause, not for its turn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +190,11 @@ func (s *Server) queue(w http.ResponseWriter, _ *http.Request) {
 	if q.Queued == nil {
 		q.Queued = []api.Run{}
 	}
-	q.Outbox = s.o.Engine.Health().Outbox
+	h := s.o.Engine.Health()
+	q.Outbox, q.Pause = h.Outbox, h.Pause
+	if q.Pause != nil {
+		q.WaitMs = nil // a wait the hub knew before the pause means nothing until it starts again
+	}
 	writeJSON(w, http.StatusOK, q)
 }
 

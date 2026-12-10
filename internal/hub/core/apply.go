@@ -7,6 +7,7 @@ import (
 
 	"github.com/koficodedat/idem/internal/hub/api"
 	"github.com/koficodedat/idem/internal/hub/policy"
+	"github.com/koficodedat/idem/internal/status"
 )
 
 // apply writes one decision to disk and then does what it implies. The run file is written first, so a crash leaves
@@ -125,6 +126,9 @@ func (e *Engine) postQueued(run api.Run) error {
 	text := "queued"
 	if p := policy.Info(e.snapshot(), run.ID).Position; p > 0 {
 		text = fmt.Sprintf("queued #%d", p)
+	}
+	if why := e.pauseText(); why != "" {
+		text = status.PausedText(why)
 	}
 	return e.post(run, api.PostQueued, text)
 }

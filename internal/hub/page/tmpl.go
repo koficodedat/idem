@@ -29,6 +29,7 @@ pre{background:#161b22;border-color:#30363d}.muted{color:#8b949e}a{color:#58a6ff
 
 const indexText = `{{template "head" .}}
 <h1>Queue</h1>
+{{if .Paused}}<p class="error">{{.Paused}}</p>{{end}}
 {{if .Empty}}<p>nothing is running or waiting</p>{{end}}
 {{if .Running}}<h2>Running</h2>
 <table><tr><th>Repo</th><th>Commit</th><th>Branch</th><th>State</th><th>Class</th><th>For</th></tr>
@@ -50,6 +51,7 @@ const runText = `{{template "head" .}}
 <p class="muted">run <code>{{.ID}}</code> &middot; commit <code>{{.Commit}}</code></p>
 <table>
 <tr><th>State</th><td>{{.State}}</td></tr>
+{{if .Waits}}<tr><th>Waiting</th><td>{{.Waits}}</td></tr>{{end}}
 <tr><th>Outcome</th><td class="{{.Outcome}}">{{if .Outcome}}{{.Outcome}}{{else}}not decided yet{{end}}</td></tr>
 {{if .Detail}}<tr><th>Detail</th><td>{{.Detail}}</td></tr>{{end}}
 {{if .Reason}}<tr><th>Reason</th><td>{{.Reason}}</td></tr>{{end}}

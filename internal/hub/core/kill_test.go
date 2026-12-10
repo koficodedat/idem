@@ -28,8 +28,10 @@ type scenario struct {
 	ks     *hubtest.KillStore
 
 	settings policy.Settings
+	health   *hubtest.Health       // the engine's health source; nil: none
 	plan     func() []func() error // the steps of the afternoon
 	prepare  func()                // runs once the steps are done, before the final convergence (GitHub gets the sha)
+	round    func()                // runs at the start of each round of the final convergence (the hub's own timers)
 	verify   func(label string)    // what must hold at the end
 }
 
@@ -55,8 +57,12 @@ func (s *scenario) boot(killAt int, after bool) error {
 		s.ks = hubtest.NewKillStore(s.base, killAt, after)
 		st = s.ks
 	}
+	var hs core.HealthSource // not the typed nil of a scenario without one
+	if s.health != nil {
+		hs = s.health
+	}
 	s.eng = core.New(core.Options{
-		Store: st, Worker: s.worker, Poster: s.gh, Clock: s.clock, Settings: s.settings, Spawn: s.sp.Spawn,
+		Store: st, Worker: s.worker, Poster: s.gh, Clock: s.clock, Settings: s.settings, Spawn: s.sp.Spawn, Health: hs,
 		OnError: func(err error) {
 			if !errors.Is(err, hubtest.ErrKilled) {
 				s.t.Errorf("engine reported: %v", err)
@@ -113,12 +119,21 @@ func (s *scenario) steps() []func() error {
 func (s *scenario) converge() {
 	s.t.Helper()
 	for i := 0; i < 200; i++ {
+		if s.round != nil {
+			s.round()
+		}
 		s.sp.RunAll()
 		if _, err := s.eng.Flush(context.Background()); err != nil {
 			s.t.Fatal(err)
 		}
 		if s.sp.Pending() == 0 && s.undelivered() == 0 {
-			return
+			if s.round == nil {
+				return
+			}
+			s.round() // a verdict of this round may have paused the hub: its timers decide whether anything is left to start
+			if s.sp.Pending() == 0 && s.undelivered() == 0 {
+				return
+			}
 		}
 		s.clock.Advance(time.Minute)
 	}
@@ -420,4 +435,89 @@ func (s *scenario) checkMerge(label string) {
 	if s.gh.Repeats > 1 {
 		s.t.Errorf("%s: %d repeated posts", label, s.gh.Repeats)
 	}
+}
+
+// The third afternoon: Docker goes down while runs wait and comes back. The pause writes statuses (the reason, then the
+// place again) and nothing else, so a kill at any of those writes must leave every run ending once with one final post.
+func newPauseScenario(t *testing.T, base core.Store) *scenario {
+	clk := hubtest.NewClock(epoch)
+	w := hubtest.NewWorker().On(hex40("B"), hubtest.NotTested(api.ReasonDocker), hubtest.Pass("b-ok"))
+	s := &scenario{t: t, base: base, clock: clk, gh: &hubtest.GitHub{Clock: clk}, worker: w,
+		settings: policy.Settings{Cap: 2, Fair: true}, health: hubtest.NewHealth()}
+	s.plan, s.verify = s.pauseSteps, s.checkPause
+	// The last life: Docker answers, and the hub reads its health as it does while it runs, so the readings that end a
+	// pause (a requeued run that finds Docker gone starts one) come in every round.
+	s.prepare = func() { s.health.DockerUp() }
+	s.round = func() { s.probe(2) }
+	return s
+}
+
+func (s *scenario) probe(n int) {
+	for i := 0; i < n; i++ {
+		s.eng.CheckHealth(context.Background())
+		s.clock.Advance(10 * time.Second)
+	}
+}
+
+func (s *scenario) probeStep(n int) func() error {
+	return func() error {
+		s.probe(n)
+		return s.dead()
+	}
+}
+
+func (s *scenario) dockerDown() error { s.health.DockerDown(); return nil }
+func (s *scenario) dockerUp() error   { s.health.DockerUp(); return nil }
+
+func (s *scenario) advance(d time.Duration) func() error {
+	return func() error { s.clock.Advance(d); return nil }
+}
+
+func (s *scenario) pauseSteps() []func() error {
+	return []func() error{
+		s.probeStep(1), // the first reading releases the hold
+		s.submit("A", "f1", "T1"), s.submit("B", "f2", "T2"), s.submit("C", "f3", "T3"),
+		s.dockerDown, s.probeStep(2), // paused: C waits, and says why
+		s.submit("D", "f4", "T4"),
+		s.advance(core.MinQueuedGap), s.probeStep(1), s.flush,
+		s.dockerUp, s.probeStep(2), // resumed
+		s.runOne, s.runOne, s.flush, s.runOne, s.runOne, s.flush,
+	}
+}
+
+// checkPause: every run is done and passed once, with exactly one final post and nothing after it.
+func (s *scenario) checkPause(label string) {
+	s.t.Helper()
+	runs, _, err := s.base.LoadRuns()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if len(runs) != 4 {
+		s.t.Errorf("%s: %d runs, want 4", label, len(runs))
+	}
+	for _, r := range runs {
+		if r.State != api.StateDone || r.Outcome != api.OutcomePass {
+			s.t.Errorf("%s: run %s is %s/%s, want done/pass (attempt %d, requeued %v, restarts %d)", label, r.ID, r.State, r.Outcome, r.Attempt, r.Requeued, r.Restarts)
+		}
+		posts := s.gh.Accepted(r.Sha)
+		finals := 0
+		for _, p := range posts {
+			if p.Final() {
+				finals++
+			}
+		}
+		if finals != 1 || !posts[len(posts)-1].Final() {
+			s.t.Errorf("%s: run %s has %d final posts, the last post is final: %v", label, r.ID, finals, posts[len(posts)-1].Final())
+		}
+	}
+	if es, _ := s.base.ListOutbox(); len(es) != 0 {
+		s.t.Errorf("%s: %d outbox files left after every run is done", label, len(es))
+	}
+	if s.gh.Repeats > 1 {
+		s.t.Errorf("%s: %d repeated posts", label, s.gh.Repeats)
+	}
+}
+
+func TestKillAtEveryWriteWhileThePauseBeginsAndEnds(t *testing.T) {
+	killAtEveryWrite(t, newPauseScenario, 25)
 }

@@ -101,14 +101,17 @@ type rig struct {
 	handler http.Handler
 }
 
-func newRig(t *testing.T) *rig {
+func newRig(t *testing.T) *rig { t.Helper(); return newRigWithHealth(t, nil) }
+
+// newRigWithHealth is newRig with an engine that reads health; nil: no pause at all.
+func newRigWithHealth(t *testing.T, health core.HealthSource) *rig {
 	t.Helper()
 	clk := hubtest.NewClock(epoch)
 	r := &rig{t: t, acc: &fakeAccepter{}, sp: &hubtest.Spawner{}, clock: clk, worker: hubtest.NewWorker()}
 	r.val = &fakeValidator{}
 	r.eng = &spyEngine{Engine: core.New(core.Options{
 		Store: hubtest.NewMemStore(), Worker: r.worker, Poster: &hubtest.GitHub{Clock: clk}, Clock: clk,
-		Settings: policy.Settings{Cap: 6}, Spawn: r.sp.Spawn,
+		Settings: policy.Settings{Cap: 6}, Spawn: r.sp.Spawn, Health: health,
 	})}
 	if err := r.eng.Start(context.Background()); err != nil {
 		t.Fatal(err)

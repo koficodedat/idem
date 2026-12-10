@@ -148,6 +148,22 @@ func TestDetailTextMatchesTheFullFormats(t *testing.T) {
 	}
 }
 
+// A run that waits because the hub stopped dispatching says why, in a line that still starts like any queued line and
+// still parses as a notice.
+func TestPausedText(t *testing.T) {
+	got := PausedText("Docker is not answering")
+	if got != "queued · Docker is not answering" {
+		t.Errorf("PausedText = %q", got)
+	}
+	n, ok := ParseNotice("idem/1 tree=" + tree + " " + got)
+	if !ok || n.Detail != got {
+		t.Errorf("ParseNotice = %+v, %v", n, ok)
+	}
+	if _, ok := Parse("idem/1 tree=" + tree + " " + got); ok {
+		t.Error("a paused notice parsed as an attestation")
+	}
+}
+
 func TestWaitText(t *testing.T) {
 	for _, c := range []struct {
 		d    time.Duration

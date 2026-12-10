@@ -50,6 +50,10 @@ type rig struct {
 	custom core.Worker           // replaces the scripted worker when set
 	// pageURL is the run page's link for a run; nil: no page.
 	pageURL func(runID string) string
+	// health is the source the engine pauses on; nil: the engine never pauses.
+	health  core.HealthSource
+	minFree uint64 // the free space under which the engine pauses; 0: the default
+	onPause func(*api.Pause)
 
 	mu   sync.Mutex
 	errs []error
@@ -79,7 +83,7 @@ func (r *rig) newEngine(s core.Store) *core.Engine {
 	}
 	return core.New(core.Options{
 		Store: s, Worker: w, Poster: r.gh, Clock: r.clock, Settings: r.set, Spawn: r.sp.Spawn,
-		History: r.hist, OnEnded: r.ended, PageURL: r.pageURL,
+		History: r.hist, OnEnded: r.ended, PageURL: r.pageURL, Health: r.health, MinFree: r.minFree, OnPause: r.onPause,
 		OnError: func(err error) { r.mu.Lock(); r.errs = append(r.errs, err); r.mu.Unlock() },
 	})
 }

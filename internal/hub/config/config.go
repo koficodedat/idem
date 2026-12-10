@@ -35,6 +35,9 @@ const (
 	DefaultPagePort    = 7717
 	MinPagePort        = 1024 // below it a port needs privileges
 	MaxPagePort        = 65535
+	DefaultMinFreeGiB  = 2
+	MinMinFreeGiB      = 0.5 // below it a git fetch or an image layer can fill the disk between two readings
+	MaxMinFreeGiB      = 4096
 )
 
 // Config is the parsed hub.yml.
@@ -58,12 +61,18 @@ type Config struct {
 	// PRComment posts one comment on the pull request of a commit whose run failed, naming the failed jobs. Off by
 	// default.
 	PRComment bool
+	// MinFreeGiB is the free space on the state and git volumes under which the hub starts no runs (design 4.10). It
+	// need not be a whole number.
+	MinFreeGiB float64
 }
+
+// MinFree is MinFreeGiB in bytes.
+func (c Config) MinFree() uint64 { return uint64(c.MinFreeGiB * (1 << 30)) }
 
 // Defaults is the config of a machine with no file.
 func Defaults() Config {
 	return Config{Concurrency: DefaultConcurrency, Policy: PolicyFair, KeepDays: DefaultKeepDays, Aging: DefaultAging,
-		Page: true, PagePort: DefaultPagePort}
+		Page: true, PagePort: DefaultPagePort, MinFreeGiB: DefaultMinFreeGiB}
 }
 
 // Settings turns the config into the knobs the engine takes.
@@ -71,7 +80,7 @@ func (c Config) Settings() policy.Settings {
 	return policy.Settings{Cap: c.Concurrency, KeepRunning: c.KeepRunning, Fair: c.Policy == PolicyFair, Aging: c.Aging}
 }
 
-var knownKeys = []string{"aging", "concurrency", "keep-days", "keep-running", "notify", "page", "page-port", "page-token", "policy", "pr-comment"}
+var knownKeys = []string{"aging", "concurrency", "keep-days", "keep-running", "min-free-gib", "notify", "page", "page-port", "page-token", "policy", "pr-comment"}
 
 // Parse decodes strictly. A key left out takes its default; a key that is not known, or a value of the wrong kind,
 // is an error that names it.
@@ -136,6 +145,7 @@ func apply(c Config, m map[string]any) (Config, error) {
 		{"page-port", func(v any) error { return setPagePort(&c.PagePort, v) }},
 		{"page-token", func(v any) error { return setBool(&c.PageToken, v) }},
 		{"pr-comment", func(v any) error { return setBool(&c.PRComment, v) }},
+		{"min-free-gib", func(v any) error { return setMinFree(&c.MinFreeGiB, v) }},
 	} {
 		v, ok := m[f.key]
 		if !ok {
@@ -175,6 +185,25 @@ func setPagePort(dst *int, v any) error {
 		return fmt.Errorf("%v is not a whole number between %d and %d", v, MinPagePort, MaxPagePort)
 	}
 	*dst = n
+	return nil
+}
+
+// setMinFree takes a whole number or a fraction of GiB, from MinMinFreeGiB to MaxMinFreeGiB. A NaN fails every
+// comparison, so the test is written as "not within the range", never as "outside it".
+func setMinFree(dst *float64, v any) error {
+	var g float64
+	switch n := v.(type) {
+	case int:
+		g = float64(n)
+	case float64:
+		g = n
+	default:
+		return fmt.Errorf("%v is not a number of GiB such as 2", v)
+	}
+	if !(g >= MinMinFreeGiB && g <= MaxMinFreeGiB) {
+		return fmt.Errorf("%v is not between %v and %d GiB", v, MinMinFreeGiB, MaxMinFreeGiB)
+	}
+	*dst = g
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/koficodedat/idem/internal/runner"
 	"github.com/koficodedat/idem/internal/sched"
 	"github.com/koficodedat/idem/internal/ui"
+	"github.com/koficodedat/idem/internal/userconfig"
 )
 
 // hubRepo makes a git repository with the files committed and returns it with the commit.
@@ -118,6 +119,46 @@ func TestRunMonitorFollowsTheRunOptions(t *testing.T) {
 	g := testGate{}
 	if m := a.runMonitor("R4", "abc", c, RunOptions{HeavyGate: g}); m.HeavyGate != g {
 		t.Errorf("the hub's gate was not passed on: %v", m.HeavyGate)
+	}
+}
+
+// Queueing is the hub's job (hub plan 4.6), so `scheduler: off` in the user config turns off only what a sync run would
+// have: the hub's runs still take their turn for the heavy lane and wait for memory, as in observe, and set no container
+// limits. A sync run in off stays off, and enforce is left as it is.
+func TestAHubRunQueuesEvenWhenTheSchedulerIsOff(t *testing.T) {
+	r, _ := hubRepo(t, map[string]string{".idem.yml": hubConfig})
+	a := ForRepo(r, io.Discard, nil, t.TempDir())
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	if err := os.MkdirAll(filepath.Join(cfg, "idem"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setMode := func(mode string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cfg, "idem", "config.yml"), []byte("scheduler: "+mode+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &config.Config{}
+	hubOpts := RunOptions{AdmitAlways: true, NoQueueLimit: true}
+
+	setMode("off")
+	if m := a.runMonitor("S", "abc", c, RunOptions{}); m.Enabled() || m.Queueing() {
+		t.Errorf("a sync run in off: enabled %v, queueing %v", m.Enabled(), m.Queueing())
+	}
+	m := a.runMonitor("H", "abc", c, hubOpts)
+	if !m.Enabled() || !m.Queueing() || m.Enforcing() || m.Mode != userconfig.Observe {
+		t.Errorf("a hub run in off: mode %s, enabled %v, queueing %v, enforcing %v; want observe that queues and sets no limits",
+			m.Mode, m.Enabled(), m.Queueing(), m.Enforcing())
+	}
+
+	setMode("observe")
+	if m := a.runMonitor("H", "abc", c, hubOpts); m.Mode != userconfig.Observe || !m.Queueing() {
+		t.Errorf("a hub run in observe: mode %s, queueing %v", m.Mode, m.Queueing())
+	}
+	setMode("enforce")
+	if m := a.runMonitor("H", "abc", c, hubOpts); m.Mode != userconfig.Enforce || !m.Enforcing() {
+		t.Errorf("a hub run in enforce: mode %s", m.Mode)
 	}
 }
 
