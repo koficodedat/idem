@@ -196,6 +196,8 @@ type statusReport struct {
 	GHLogin string              `json:"githubPoster,omitempty"`
 	// Queue is this repository's runs waiting for the machine (design §4.8.5).
 	Queue []load.WaiterView `json:"queue,omitempty"`
+	// Hub is the hub's view of this commit; set only in a repo that sends its pushes to the hub.
+	Hub *hubState `json:"hub,omitempty"`
 }
 
 // queuedLine is the status line of a queued job: which job and commit, then why it waits. Two commits can wait for
@@ -263,6 +265,7 @@ func newStatus() *cobra.Command {
 					}
 				}
 			}
+			rep.Hub = hubStateFor(cmd.Context(), a, sha)
 			if compare != "" {
 				return compareOutputs(cmd, rep.Pass, compare)
 			}
@@ -295,6 +298,7 @@ func newStatus() *cobra.Command {
 			default:
 				fmt.Fprintf(w, "GitHub: %s by %s\n", rep.GHState, rep.GHLogin)
 			}
+			printHubState(w, rep.Hub)
 			return nil
 		},
 	}
