@@ -86,6 +86,12 @@ func FormatCancelled(tree string) string {
 	return fit(tree, "cancelled: by the owner")
 }
 
+// Describe renders the description of a status from the text after the prefix: "idem/1 tree=<tree> " then text, on one
+// line, cut to MaxDescription characters. The hub's outbox keeps that text; this is what goes to GitHub.
+func Describe(tree, text string) string {
+	return fit(tree, oneLine(text))
+}
+
 // oneLine collapses all white space, newlines included, to single spaces.
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")

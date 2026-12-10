@@ -436,3 +436,63 @@ func TestRemoveStaleNeverRemovesANewerHolder(t *testing.T) {
 		t.Fatalf("lock now %q", b)
 	}
 }
+
+// A live holder that took the lock more than 6 hours ago is still the holder when its process started before it
+// took it: a hub run that waited overnight, or one long job. Only a process that started after the lock was taken is a
+// reused pid. Where start times cannot be read the 6-hour rule still applies.
+func TestStaleReasonOldLiveHolderStartedBeforeItIsLive(t *testing.T) {
+	if _, known := StartedAfter(os.Getpid(), time.Now()); !known {
+		t.Skip("process start times cannot be read here")
+	}
+	now := time.Now()
+	held := &Holder{PID: os.Getpid(), Since: now.Add(24 * time.Hour)} // taken a day from now: this process is older
+	later := now.Add(24*time.Hour + PIDReuse + time.Minute)           // and 6h1m have passed since
+	if r := StaleReason(held, later, pidAlive, time.Hour); r != "" {
+		t.Errorf("a live holder older than its lock judged stale: %s", r)
+	}
+	command := &Holder{PID: os.Getpid(), Since: now.Add(24 * time.Hour), PGIDAt: now.Add(24*time.Hour + time.Minute)}
+	if r := StaleReason(command, later, pidAlive, time.Hour); r != "" {
+		t.Errorf("a live `idem lock` holder older than its command judged stale: %s", r)
+	}
+	reused := &Holder{PID: os.Getpid(), Since: now.Add(-7 * time.Hour)} // this process started after the lock was taken
+	if r := StaleReason(reused, now, pidAlive, time.Hour); !strings.Contains(r, "reused") {
+		t.Errorf("a pid that started after the lock was taken: %q", r)
+	}
+}
+
+// Where a start time cannot be read the 6-hour rule bounds a live holder, as before.
+func TestStaleReasonFallsBackToSixHoursWithoutAStartTime(t *testing.T) {
+	old := startOf
+	startOf = func(int) (time.Time, bool) { return time.Time{}, false }
+	defer func() { startOf = old }()
+	now := time.Now()
+	h := &Holder{PID: os.Getpid(), Since: now.Add(-7 * time.Hour)}
+	if r := StaleReason(h, now, pidAlive, time.Hour); !strings.Contains(r, "6 hours") {
+		t.Errorf("no start time, 7h old: %q", r)
+	}
+	h.Since = now.Add(-5 * time.Hour)
+	if r := StaleReason(h, now, pidAlive, time.Hour); r != "" {
+		t.Errorf("no start time, 5h old: %s", r)
+	}
+}
+
+// The reviewer's case: a live hub run took e2e, then waited 6h1m by the wall clock. A second holder must not take it.
+func TestALiveHolderOfSixHoursKeepsItsLock(t *testing.T) {
+	old := startOf
+	started := time.Now().Add(-8 * time.Hour)
+	startOf = func(int) (time.Time, bool) { return started, true }
+	defer func() { startOf = old }()
+	dir := t.TempDir()
+	h := Holder{PID: os.Getpid(), RunID: "hub-run-1", Repo: "a", Nonce: "n1", Since: time.Now().UTC().Add(-6*time.Hour - time.Minute)}
+	b, _ := json.Marshal(h)
+	if err := os.WriteFile(Path(dir, "e2e"), append(b, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	rel, err := Acquire(ctx, dir, "e2e", Holder{PID: os.Getpid(), RunID: "other"}, pidAlive, nil)
+	if err == nil {
+		rel()
+		t.Fatal("a second holder took e2e while the live hub run still holds it")
+	}
+}

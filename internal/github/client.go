@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +48,25 @@ func TokenContext(ctx context.Context) (string, error) {
 		return "", errors.New("no GitHub token: set GH_TOKEN or run `gh auth login`")
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// APIBaseFromEnv is IDEM_GITHUB_API, the API endpoint to use instead of api.github.com (tests, or GitHub Enterprise
+// Server's /api/v3), or "" when it is not set. The token is sent with every request, so the endpoint must be https;
+// http is allowed only for this machine.
+func APIBaseFromEnv() (string, error) {
+	base := os.Getenv("IDEM_GITHUB_API")
+	if base == "" {
+		return "", nil
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("IDEM_GITHUB_API %q is not a URL", base)
+	}
+	loopback := u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		return "", fmt.Errorf("IDEM_GITHUB_API must use https (http only for localhost): the token is sent with every request")
+	}
+	return base, nil
 }
 
 // StatusError is a non-2xx response.

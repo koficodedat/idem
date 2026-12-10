@@ -28,6 +28,28 @@ func TestNoticeFormats(t *testing.T) {
 	}
 }
 
+// Describe is the description the hub posts: the prefix naming the tree, then the text its outbox entry holds, as one
+// line of at most MaxDescription characters.
+func TestDescribePrefixesTheTreeAndCuts(t *testing.T) {
+	p := "idem/1 tree=" + tree + " "
+	if got := Describe(tree, "queued"); got != p+"queued" {
+		t.Errorf("got %q", got)
+	}
+	if got := Describe(tree, "failed: e2e,audit"); got != p+"failed: e2e,audit" {
+		t.Errorf("got %q", got)
+	}
+	if got := Describe(tree, "not tested:\n  no space"); got != p+"not tested: no space" {
+		t.Errorf("got %q", got)
+	}
+	long := Describe(tree, strings.Repeat("word ", 60))
+	if n := utf8.RuneCountInString(long); n != MaxDescription || !strings.HasSuffix(long, "…") || !strings.HasPrefix(long, p) {
+		t.Errorf("%d runes: %q", n, long)
+	}
+	if _, ok := ParseNotice(long); !ok {
+		t.Errorf("a cut description no longer parses: %q", long)
+	}
+}
+
 func TestNoticeReasonIsOneShortLine(t *testing.T) {
 	got := FormatNotTested(tree, "docker said:\n  no space\tleft  ")
 	if want := "idem/1 tree=" + tree + " not tested: docker said: no space left"; got != want {

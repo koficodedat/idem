@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -70,17 +68,25 @@ func Open(dir string, out io.Writer) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	state := StateDir()
+	return ForRepo(r, out, nil, StateDir()), nil
+}
+
+// ForRepo builds an App for a repository that is already found. It shares nothing with another App: the output, the
+// view and the Docker client are its own. A nil view is the default one over out. The hub builds one App per run.
+func ForRepo(r *git.Repo, out io.Writer, view ui.View, stateDir string) *App {
+	if view == nil {
+		view = ui.New(out)
+	}
 	return &App{
 		Repo: r, Store: record.Store{Dir: filepath.Join(r.CommonDir, "idem")},
-		Docker:   &docker.CLI{Host: docker.HostID(state)},
+		Docker:   &docker.CLI{Host: docker.HostID(stateDir)},
 		Out:      out,
-		View:     ui.New(out),
-		LockDir:  filepath.Join(state, "locks"),
-		StateDir: state,
+		View:     view,
+		LockDir:  filepath.Join(stateDir, "locks"),
+		StateDir: stateDir,
 		Version:  version.Version,
 		Now:      time.Now,
-	}, nil
+	}
 }
 
 // StateDir is $XDG_STATE_HOME/idem, else ~/.local/state/idem.
@@ -135,6 +141,9 @@ func LoadConfig(path, v string) (*config.Config, error) {
 // ErrTooOld: this idem is older than the commit's `idem:` minimum.
 var ErrTooOld = errors.New("idem is too old for this commit")
 
+// ErrDockerDown: Docker did not answer when a run asked for its platform.
+var ErrDockerDown = errors.New("Docker isn't answering")
+
 // CheckVersion refuses an idem older than the config's minimum (design §5). Development builds pass.
 func (a *App) CheckVersion(c *config.Config) error {
 	return checkMinimum(a.Version, c.Idem)
@@ -160,6 +169,16 @@ type RunOptions struct {
 	Parallel int
 	Ranges   []string // secrets scan ranges
 	NoReuse  bool
+	// The hub's options. Zero values are the sync run's behavior.
+	//
+	// RunLimit replaces limits.run when positive; negative means no run clock. AdmitAlways queues jobs for room even
+	// when the user's scheduler is observe. NoQueueLimit lets a job wait for room or a lock as long as it takes.
+	RunLimit     time.Duration
+	AdmitAlways  bool
+	NoQueueLimit bool
+	// Planned, when set, is called once the run knows whether it reuses a pass, before the first job: the jobs that
+	// will run are the live ones only when reuse is true.
+	Planned func(reuse bool)
 }
 
 // RunOutcome is a run plus the records written for it.
@@ -191,7 +210,7 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	platform := ""
 	if !o.Native {
 		if platform, err = a.Docker.ServerPlatform(ctx); err != nil {
-			return nil, fmt.Errorf("Docker isn't answering (%v). Start Docker Desktop, OrbStack or Colima, or run `idem doctor`", err)
+			return nil, fmt.Errorf("%w (%v). Start Docker Desktop, OrbStack or Colima, or run `idem doctor`", ErrDockerDown, err)
 		}
 		if digest, ok := c.Image.Platforms[platform]; ok && len(o.Only) == 0 && !o.NoReuse {
 			key := record.Key{Tree: tree, Digest: digest, Idem: a.Version}
@@ -215,17 +234,16 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 		header += fmt.Sprintf(" · reusing the pass of %s (same tree); running live checks", short(out.Reused.Sha))
 	}
 	a.View.Header(header)
-	logDir := a.Store.LogsDir(o.Sha, runID)
-	mon := a.Monitor(runID)
-	mon.Sha = o.Sha
-	if c.Limits.Queue > 0 {
-		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
+	if o.Planned != nil {
+		o.Planned(out.Reused != nil)
 	}
+	logDir := a.Store.LogsDir(o.Sha, runID)
+	mon := a.runMonitor(runID, o.Sha, c, o)
 	mon.Start() // a first reading is ready by the time the first job starts
 	defer mon.Stop()
 	res, runErr := runner.Run(ctx, runner.Options{
-		Monitor: mon,
-		Repo:    a.Repo, Config: c, Sha: o.Sha, Tree: tree, Mode: mode, Only: o.Only, Native: o.Native, Keep: o.Keep,
+		Monitor: mon, RunLimit: o.RunLimit,
+		Repo: a.Repo, Config: c, Sha: o.Sha, Tree: tree, Mode: mode, Only: o.Only, Native: o.Native, Keep: o.Keep,
 		Parallel: o.Parallel, Docker: a.Docker, View: a.View, RunID: runID, LockDir: a.LockDir, LogDir: logDir,
 		Alive: holderAlive(a.Docker), Platform: platform, CAFile: os.Getenv("IDEM_CA"),
 		Builtins: map[string]runner.Builtin{"idem/secrets": a.secretsBuiltin(o.Sha, o.Ranges, runID)},
@@ -334,6 +352,17 @@ func (a *App) Run(ctx context.Context, o RunOptions) (*RunOutcome, error) {
 	}
 	_ = a.Store.Prune(a.Now(), c.Retention)
 	return out, runErr
+}
+
+// runMonitor is the run's scheduler view: the user's config, the repo's own queue limit, and the hub's options.
+func (a *App) runMonitor(runID, sha string, c *config.Config, o RunOptions) *load.Monitor {
+	mon := a.Monitor(runID)
+	mon.Sha = sha
+	if c.Limits.Queue > 0 {
+		mon.Queue = c.Limits.Queue // the repo's own wait beats the user config's
+	}
+	mon.AdmitAlways, mon.NoQueueLimit = o.AdmitAlways, o.NoQueueLimit
+	return mon
 }
 
 // withSched adds what the job's containers peaked at and what the scheduler gave it. Only run records carry it: a
@@ -479,16 +508,9 @@ func (a *App) github(ctx context.Context) (*github.Client, error) {
 	if a.GitHub != nil {
 		return a.GitHub, nil
 	}
-	base := os.Getenv("IDEM_GITHUB_API") // another API endpoint: tests, or GitHub Enterprise Server's /api/v3
-	if base != "" {
-		u, err := url.Parse(base)
-		if err != nil || u.Host == "" {
-			return nil, fmt.Errorf("IDEM_GITHUB_API %q is not a URL", base)
-		}
-		loopback := u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
-		if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
-			return nil, fmt.Errorf("IDEM_GITHUB_API must use https (http only for localhost): the token is sent with every request")
-		}
+	base, err := github.APIBaseFromEnv() // another API endpoint: tests, or GitHub Enterprise Server's /api/v3
+	if err != nil {
+		return nil, err
 	}
 	tok, err := github.TokenContext(ctx)
 	if err != nil {
@@ -604,6 +626,12 @@ func (a *App) repairCI(ctx context.Context, owner, name, sha string, waiting boo
 		return
 	}
 	a.repairRuns(ctx, gh, owner, name, sha, a.VerifyWorkflow(sha), waiting)
+}
+
+// RepairCI is what the hub does after it posts a pass: wait for the verify run of sha to finish, then rerun it if it
+// failed. It blocks for up to two minutes, so the hub calls it in its own goroutine. It uses App.GitHub when set.
+func (a *App) RepairCI(ctx context.Context, owner, name, sha string) {
+	a.repairCI(ctx, owner, name, sha, true)
 }
 
 func (a *App) repairRuns(ctx context.Context, gh *github.Client, owner, name, sha, workflow string, waiting bool) {

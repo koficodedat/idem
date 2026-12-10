@@ -18,8 +18,9 @@ import (
 	"github.com/koficodedat/idem/internal/runner"
 )
 
-// PullImage pulls the gate image this machine's platform runs (design §4.2).
-func (a *App) PullImage(ctx context.Context, sha string, progress io.Writer) (string, error) {
+// GateImageRef is the gate image this machine's platform runs for sha, as name@digest (design §4.2). It reads the
+// config at sha and asks Docker for its platform; it pulls nothing.
+func (a *App) GateImageRef(ctx context.Context, sha string) (string, error) {
 	c, err := a.Config(sha)
 	if err != nil {
 		return "", err
@@ -31,11 +32,25 @@ func (a *App) PullImage(ctx context.Context, sha string, progress io.Writer) (st
 	if err != nil {
 		return "", err
 	}
+	return ImageRefFor(c, platform)
+}
+
+// ImageRefFor is the gate image config pins for platform, as name@digest. Pure: for a caller that has already asked
+// Docker for the platform and would not ask twice.
+func ImageRefFor(c *config.Config, platform string) (string, error) {
 	digest, ok := c.Image.Platforms[platform]
 	if !ok {
 		return "", fmt.Errorf("this machine runs %s; .idem.yml pins no image for it", platform)
 	}
-	ref := c.Image.Ref + "@" + digest
+	return c.Image.Ref + "@" + digest, nil
+}
+
+// PullImage pulls the gate image this machine's platform runs (design §4.2).
+func (a *App) PullImage(ctx context.Context, sha string, progress io.Writer) (string, error) {
+	ref, err := a.GateImageRef(ctx, sha)
+	if err != nil {
+		return "", err
+	}
 	if a.Docker.HasImage(ctx, ref) {
 		return ref, nil
 	}

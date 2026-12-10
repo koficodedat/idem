@@ -49,6 +49,18 @@ func ReapWith(d *docker.CLI) func(context.Context, string) {
 	}
 }
 
+// RecoverState clears what an idem that died left behind, for a hub that starts (hub plan section 8): the run-scoped
+// containers and volumes of this host whose idem.pid is gone (the reap every run does at its start), then the leases
+// of holders that are gone, which the scheduler store drops when it reads them. It returns how many Docker objects
+// it removed. A live idem's objects and leases, and install caches, are left alone. Exclusive locks need nothing: a
+// lock whose holder is gone is stale by the lock rule when the next job asks for it.
+func RecoverState(ctx context.Context, d *docker.CLI, stateDir string) (int, error) {
+	n, err := d.Reap(ctx, docker.PIDAlive)
+	st := sched.Store{Dir: filepath.Join(stateDir, "sched"), Alive: holderAlive(d)}
+	st.Leases() // reads the leases and removes the stale ones
+	return n, err
+}
+
 // NewMonitor builds a monitor over the state directory's scheduler files and the user config.
 func NewMonitor(sp MonitorSpec) *load.Monitor {
 	uc, err := userconfig.LoadDefault()
