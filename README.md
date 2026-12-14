@@ -245,7 +245,9 @@ and an earlier status stands; push again when the machine is quieter. A job with
 minutes (`hang:` per job, or `hang: off`) is **hung**: a failure when the job has no network, not tested when it has
 (it may be waiting on the network). A busy job with no output is not hung. A run interrupted by Ctrl-C, SIGTERM or
 SIGHUP is not tested either (exit 2, nothing recorded or posted). With `scheduler: off` a timeout is a failure, as
-before, and there is no hang detection.
+before, and there is no hang detection. A job named `install` with `network: true` that its own timeout stops is
+first tried once more with twice the timeout (at most 20m), and says so ("install timed out after 4m0s, retrying once
+with 8m0s"); a second timeout is not tested as above.
 
 **Setting `timeout:` and `limits.run`.** A timeout is a safety net for a hung job, not a performance budget: set
 a job's `timeout:` to about twice its quiet-machine p90 (`idem report --since 7d` prints it). A timeout at or below
