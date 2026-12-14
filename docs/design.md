@@ -310,7 +310,8 @@ The cache is still writable state shared between runs of different branches; `id
   a job stopped by its `timeout` or by `limits.run` is **not tested** (exit 3, §7.1), and so is a run a signal
   ended (no record, nothing posted). A job with no output and no CPU use for its `hang` window is stopped earlier
   (§4.8.6): a failure with the network off, not tested with it on. With the scheduler `off` a clock stop is a
-  failure, as before, and there is no hang detection.
+  failure, as before, and there is no hang detection. An `install` job that its own timeout stops is tried once more
+  with twice the timeout before it is not tested (§4.8.5).
 
 ### 4.6 Live jobs and the secrets scan
 
@@ -698,6 +699,20 @@ Several unfinished jobs are listed in one message, separated by "; ". The messag
 posted", and, when a clock stopped a working job, "; if it stops on a quiet machine too, it may be hung: see its
 log".
 
+**An install job is tried again once.** A job named `install` with `network: true` fetches packages, so a slow
+network, not the code, decides how long it takes. The job's timeout is never learned from past runs: it is the job's
+own `timeout:` in `.idem.yml`, else `limits.job` (5m), so a repo that set a tight one after some fast installs gets
+`not tested: install too slow` on the first slow network day. When such a job ends because its **own** timeout fell,
+idem removes the containers of that attempt (by their run labels) and runs it once more with twice the timeout, at
+most 20m. Both the log of the job and the run's progress say so: "install timed out after 4m0s, retrying once with
+8m0s". A second timeout ends the job as before ("not tested: install too slow"), with the retry's timeout as the limit
+it names. The retry is not made for a stop the run ended (limits.run, Ctrl-C or a signal, a queue limit), for a hang,
+for a job that failed by itself (a failing install is a real failure), or when the timeout is already at the cap.
+It is made in every scheduler mode, for hub runs, `idem run`, the hooks and post-deploy `jobs` steps alike, because
+they share the runner. The first attempt keeps its own metrics line (`stop: timeout`), so the report still counts the
+slow attempt. The retry's budget still sits inside `limits.run`: a retry the push clock ends is "out of push time".
+The hub's own requeue of a not-tested run (4.10) is a separate, later step.
+
 A job that fails by itself beside a stopped one makes an ordinary failed run (exit 1, failure posted naming only
 that job); the last line lists the stopped job as "not tested" and the run record lists it under `slow`. The stopped
 job's log tail and path are shown, as for a failed job. When the run deadline falls while **no job works**, the
@@ -1070,7 +1085,7 @@ of these:
 | a guard failed | nothing | 2 |
 | anything else that ends the attempt: a `wait`, an `install` or `build` job (also one a later `jobs` step pulled in through `needs`), a job or `run` step idem could not run (no log file, Docker failing to start its container), a `match`, the target's `timeout`, a moved ref | `error`, description `not tested: <reason>` | 2 |
 | the scheduler refused (§4.8.5) or a resource failure (§4.8.6) | `error`, description `not tested: machine busy` | 3 |
-| in `observe` or `enforce`, a job's or a `run` step's own `timeout` stopped it, before the gate point or after it, and no job failed by itself | `error`, description `not tested: too slow on this machine` | 3 |
+| in `observe` or `enforce`, a job's or a `run` step's own `timeout` stopped it, before the gate point or after it, and no job failed by itself (an `install` job is first tried once more with twice its timeout, §4.8.5; this row is its second timeout) | `error`, description `not tested: too slow on this machine` | 3 |
 | in `observe` or `enforce`, a job or `run` step with the network on hung (§4.8.6), and no job failed by itself | `error`, description `not tested: no progress` | 3 |
 
 A memory kill (§4.8.6) with the scheduler on is the "machine busy" row in `observe` as well: it is not retried there,

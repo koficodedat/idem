@@ -572,6 +572,8 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 	}
 	start := time.Now()
 	started := false
+	// memRetried: the memory kill has had its retry. slowRetried: the install's timeout has had its retry.
+	memRetried, slowRetried := false, false
 	for attempt := 0; ; attempt++ {
 		// Observe and off never wait here. Enforce waits for room, and gives up with a *load.BusyError after
 		// limits.queue: the run is refused, not failed.
@@ -698,9 +700,15 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		cancel()
 		hang.wait()
 		r.Ran = time.Since(ran)
+		// An install its own timeout stopped is tried once more with a larger budget (design §4.8.5). Not a stop the
+		// run ended (the push clock, a signal, a queue limit), and not a hang or a failure: only its own clock.
+		var slowRetry time.Duration
+		if !slowRetried && isInstall(job) && r.StoppedBy == StopTimeout && !r.Hung && ctx.Err() == nil {
+			slowRetry, _ = installRetryTimeout(timeout)
+		}
 		if r.Reason == "" {
 			r.OK = true
-		} else if ctx.Err() == nil {
+		} else if ctx.Err() == nil && slowRetry == 0 {
 			o.countFailing(r)
 		}
 		r.Duration = time.Since(start)
@@ -744,6 +752,18 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		slot.Done(load.JobEnd{OK: r.OK, Exit: f.Exit, Resource: r.Resource, Cancelled: stopped, TimedOut: timedOut,
 			NotStarted: r.StartFailed, Stop: r.StoppedBy, Net: r.Net, Hung: r.Hung, IdemErr: f.IdemError,
 			CouldNotStart: r.StartFailed, Attempt: attempt})
+		if slowRetry > 0 && ctx.Err() == nil {
+			// The first attempt's metrics line says it timed out. Its containers go before the retry starts new ones.
+			msg := fmt.Sprintf("%s timed out after %s, retrying once with %s", job.Name, timeout, slowRetry)
+			fmt.Fprintf(logf, "[idem] %s\n", msg)
+			o.View.Note(msg)
+			if d, ok := ex.(discarder); ok {
+				d.discard(ctx, job.Name)
+			}
+			timeout, slowRetried = slowRetry, true
+			r.Stop, r.StoppedBy = "", ""
+			continue
+		}
 		if r.Stop != "" {
 			r.Usage, r.Limit = o.Monitor.Usage(job.Name), timeout
 			if r.Stop == StopNoProgress {
@@ -759,7 +779,8 @@ func runJob(ctx context.Context, o Options, ex executor, job *config.Job) JobRes
 		if !r.Resource || !o.Monitor.Enforcing() {
 			break
 		}
-		if attempt == 0 {
+		if !memRetried {
+			memRetried = true
 			// Killed for memory: once more, admitted for 1.5 times the memory (design §4.8.6).
 			o.Monitor.Boost(job.Name, 1.5)
 			fmt.Fprintf(logf, "[idem] retrying once with 1.5 times the memory weight\n")
@@ -859,6 +880,25 @@ func (o Options) schedMode() string {
 		return string(userconfig.Off)
 	}
 	return string(o.Monitor.Mode)
+}
+
+// maxInstallTimeout caps the budget of an install job's retry (design §4.8.5).
+const maxInstallTimeout = 20 * time.Minute
+
+// installRetryTimeout is the budget of the one retry of an install job its own timeout stopped: twice the timeout, at
+// most maxInstallTimeout. ok is false when that is no more than the timeout, so a retry would change nothing.
+func installRetryTimeout(timeout time.Duration) (retry time.Duration, ok bool) {
+	retry = min(2*timeout, maxInstallTimeout)
+	if retry <= timeout {
+		return 0, false
+	}
+	return retry, true
+}
+
+// isInstall is the job that fetches the repo's packages: named install, with the network on. A slow network, not the
+// code, usually decides how long it takes.
+func isInstall(job *config.Job) bool {
+	return job.Name == "install" && job.Network
 }
 
 // countFailing tells the session that r failed, when Judge says so, as soon as idem knows: before it has finished
