@@ -17,6 +17,17 @@ import (
 	"github.com/koficodedat/idem/internal/hub/store"
 )
 
+// A server shutdown that ran out of its 2 s grace is clients still connected, not the drain's 30 minutes running out.
+func TestShutdownNoteSaysWhatHappened(t *testing.T) {
+	got := shutdownNote(context.DeadlineExceeded)
+	if strings.Contains(got, "deadline") || !strings.Contains(got, "clients still connected after 2s") {
+		t.Errorf("note %q", got)
+	}
+	if got := shutdownNote(errors.New("boom")); got != "shutdown: boom" {
+		t.Errorf("note %q", got)
+	}
+}
+
 func TestARunGoesThroughTheWholeHub(t *testing.T) {
 	h := newHub(t)
 	h.start()

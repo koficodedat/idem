@@ -10,6 +10,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -254,8 +255,8 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	}
 	stopAll()
 	h.unwind()
-	if err := h.srv.Shutdown(2 * time.Second); err != nil {
-		h.logf("shutdown: %v", err)
+	if err := h.srv.Shutdown(shutdownGrace); err != nil {
+		h.logf("%s", shutdownNote(err))
 	}
 	serving.Wait()
 	if o.Close != nil {
@@ -263,6 +264,19 @@ func (h *proc) run(ctx context.Context, st *store.Store, lock *store.Lock) (int,
 	}
 	h.logf("idem hub stopped")
 	return 0, nil
+}
+
+// shutdownGrace is how long the server waits for requests in flight (an `idem wait` or `idem watch` stream follows a
+// run until it ends) once the drain is over. It has nothing to do with the drain limit.
+const shutdownGrace = 2 * time.Second
+
+// shutdownNote words a failed server shutdown. A bare "context deadline exceeded" read as the drain running out; it
+// is only clients that were still connected after shutdownGrace, and the server closed them.
+func shutdownNote(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("shutdown: clients still connected after %v were disconnected (the drain was over)", shutdownGrace)
+	}
+	return fmt.Sprintf("shutdown: %v", err)
 }
 
 func (h *proc) startWatchdog(ctx context.Context) {

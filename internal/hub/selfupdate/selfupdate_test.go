@@ -159,6 +159,48 @@ func TestAMissingBinaryCountsAsAChange(t *testing.T) {
 	}
 }
 
+// After `brew upgrade` the link names the removed version's directory, so the stat fails with "no such file". That is
+// the change the watcher is looking for: it triggers OnChange and is not reported as an error. A missing file before
+// any baseline is still reported.
+func TestAMissingBinaryIsNotReportedAsAnError(t *testing.T) {
+	gone := &os.PathError{Op: "lstat", Path: "/opt/homebrew/Caskroom/idem/0.5.0", Err: fs.ErrNotExist}
+	run := func(steps []result, ticks int) (changed bool, errs []error) {
+		clk := hubtest.NewClock(epoch)
+		st := &script{steps: steps}
+		var mu sync.Mutex
+		done := make(chan struct{})
+		w := &Watcher{Stat: st.stat, Every: 30 * time.Second, Clock: clk,
+			OnChange: func() { mu.Lock(); changed = true; mu.Unlock() },
+			OnError:  func(err error) { mu.Lock(); errs = append(errs, err); mu.Unlock() }}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { w.Run(ctx); close(done) }()
+		for i := 0; i < ticks; i++ {
+			tick(t, clk, 30*time.Second)
+			for j := 0; j < 500 && st.called() < i+2; j++ {
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+		cancel()
+		<-done
+		mu.Lock()
+		defer mu.Unlock()
+		return changed, append([]error(nil), errs...)
+	}
+	t.Run("after the baseline", func(t *testing.T) {
+		changed, errs := run([]result{{s: stamp("/b/idem", 1)}, {err: gone}}, 1)
+		if !changed || len(errs) != 0 {
+			t.Errorf("changed %v, errors %v: want a change and no error", changed, errs)
+		}
+	})
+	t.Run("before any baseline", func(t *testing.T) {
+		changed, errs := run([]result{{err: gone}, {err: gone}}, 1)
+		if changed || len(errs) != 2 {
+			t.Errorf("changed %v, errors %v: want no change and both reported", changed, errs)
+		}
+	})
+}
+
 func TestRunStopsWithTheContext(t *testing.T) {
 	clk := hubtest.NewClock(epoch)
 	st := &script{steps: []result{{s: stamp("/b/idem", 1)}}}

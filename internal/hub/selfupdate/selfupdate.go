@@ -61,15 +61,17 @@ func (w *Watcher) Run(ctx context.Context) {
 	if every <= 0 {
 		every = DefaultEvery
 	}
-	base, haveBase := w.stamp()
+	base, haveBase := w.stamp(false)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.Clock.After(every):
 		}
-		cur, ok := w.stamp()
+		cur, ok := w.stamp(haveBase)
 		if !ok {
+			// After `brew upgrade` the link still names the old version's directory, which brew removed: the file is
+			// gone, and that is the change this watcher exists to see.
 			if haveBase && w.gone {
 				w.OnChange()
 				return
@@ -87,11 +89,13 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 }
 
-func (w *Watcher) stamp() (Stamp, bool) {
+// stamp reads the stamp. A file that is missing after the baseline was taken is the change itself, not an error to
+// report (haveBase); every other failed stat is reported.
+func (w *Watcher) stamp(haveBase bool) (Stamp, bool) {
 	s, err := w.Stat()
 	w.gone = errors.Is(err, fs.ErrNotExist)
 	if err != nil {
-		if w.OnError != nil {
+		if w.OnError != nil && !(haveBase && w.gone) {
 			w.OnError(err)
 		}
 		return Stamp{}, false
