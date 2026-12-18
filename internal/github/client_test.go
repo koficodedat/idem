@@ -151,6 +151,55 @@ func TestSelectRerun(t *testing.T) {
 	}
 }
 
+func TestSelectRerunPullRequestTarget(t *testing.T) {
+	ci := ".github/workflows/ci.yml"
+	runs := []Run{
+		{ID: 1, Path: ci, Event: "pull_request_target", Conclusion: "failure"},
+		{ID: 2, Path: ci, Event: "pull_request_target", Conclusion: "success"},
+		{ID: 3, Path: ci, Event: "pull_request_target", Conclusion: "cancelled"},
+		{ID: 4, Path: ci, Event: "pull_request_target", Conclusion: ""},
+	}
+	rerun, push := SelectRerun(runs, ci)
+	if len(rerun) != 1 || rerun[0].ID != 1 {
+		t.Errorf("rerun %v: only the failed pull_request_target run", rerun)
+	}
+	if len(push) != 0 {
+		t.Errorf("push %v", push)
+	}
+}
+
+func TestSelectRerunMixedEvents(t *testing.T) {
+	ci := ".github/workflows/ci.yml"
+	runs := []Run{
+		{ID: 1, Path: ci, Event: "pull_request", Conclusion: "failure"},
+		{ID: 2, Path: ci, Event: "pull_request_target", Conclusion: "failure"},
+		{ID: 3, Path: ci, Event: "push", Conclusion: "failure"},
+		{ID: 4, Path: ".github/workflows/other.yml", Event: "pull_request_target", Conclusion: "failure"},
+		{ID: 5, Path: ci, Event: "pull_request_target", Conclusion: "success"},
+	}
+	rerun, push := SelectRerun(runs, ci)
+	if len(rerun) != 2 || rerun[0].ID != 1 || rerun[1].ID != 2 {
+		t.Errorf("rerun %v: want runs 1 and 2, in order", rerun)
+	}
+	if len(push) != 1 || push[0].ID != 3 {
+		t.Errorf("push %v: a push run is reported, never rerun", push)
+	}
+}
+
+// Events that look like pull_request_target but are not it, and other triggers, are never rerun.
+func TestSelectRerunIgnoresOtherEvents(t *testing.T) {
+	ci := ".github/workflows/ci.yml"
+	var runs []Run
+	for i, ev := range []string{"workflow_run", "workflow_dispatch", "schedule", "pull_request_review", "pull_request_review_comment",
+		"pull_request_target_x", "Pull_Request_Target", " pull_request_target", ""} {
+		runs = append(runs, Run{ID: int64(i + 1), Path: ci, Event: ev, Conclusion: "failure"})
+	}
+	rerun, push := SelectRerun(runs, ci)
+	if len(rerun) != 0 || len(push) != 0 {
+		t.Errorf("rerun %v push %v: nothing to select", rerun, push)
+	}
+}
+
 func TestRunActive(t *testing.T) {
 	for status, want := range map[string]bool{"queued": true, "in_progress": true, "waiting": true, "requested": true,
 		"pending": true, "completed": false, "": false} {
