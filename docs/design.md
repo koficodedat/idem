@@ -56,7 +56,7 @@ git push
   └─ .githooks/reference-transaction ─► idem hook posted   (never fails; exit 0)
         refs/remotes/<remote>/<branch> updated to a sha that may be attested (§6.4)
         → post status `idem` = success to the GitHub repo of <remote>'s URL
-        then rerun any failed `pull_request` ci run on that sha
+        then rerun any failed `pull_request` or `pull_request_target` ci run on that sha
 
 GitHub Actions (ci.yml, the required `ci` check)
   └─ uses: koficodedat/idem/verify@<commit sha>
@@ -1531,7 +1531,7 @@ Commands (v0):
 | Command | What it does |
 |---|---|
 | `idem init [--profile <name>] [--force]` | Detects the repo (or takes the profile named, §3), writes `.idem.yml`, `.githooks/*`, the image workflow + `Dockerfile` (§8), and the verify step; prints what it wrote and the repo settings to add by hand (§7.4). Never overwrites without asking. Changes no GitHub settings. |
-| `idem run [--native] [--keep] [job…]` | Runs jobs on HEAD. A **full** container-mode run writes a run record and, if green, a pass record; if HEAD is already on a GitHub remote it posts the status, success or failure, and reruns a failed `pull_request` ci run (today's `pnpm local-ci`). Partial runs (`idem run unit`) and native runs never post and don't count as the latest run for §6.4. The secrets scan of a run without a push covers `<remote>/<default branch>..HEAD`. |
+| `idem run [--native] [--keep] [job…]` | Runs jobs on HEAD. A **full** container-mode run writes a run record and, if green, a pass record; if HEAD is already on a GitHub remote it posts the status, success or failure, and reruns a failed `pull_request` or `pull_request_target` ci run (today's `pnpm local-ci`). Partial runs (`idem run unit`) and native runs never post and don't count as the latest run for §6.4. The secrets scan of a run without a push covers `<remote>/<default branch>..HEAD`. |
 | `idem attest [sha]` | Posts success from records, if §6.4 allows (idempotent). |
 | `idem status [sha]` | Shows the local records and the GitHub status for a commit. |
 | `idem doctor [--pull]` | Checks runtime, image pulled, `gh` login and scopes, hooks, trusted posters, ruleset settings, remotes, platform, idem version against `.idem.yml`; one fix per problem. |
@@ -1699,8 +1699,19 @@ A failing pre-push of a sha GitHub doesn't have yet posts nothing (GitHub can't 
 
 ### 7.2 After posting
 
-Rerun failed `pull_request` runs of the workflow containing the verify step on that sha. Never rerun a `push`
-run (it may deploy); name it with the exact `gh run rerun` command instead (today's behaviour).
+Rerun failed `pull_request` and `pull_request_target` runs of the workflow containing the verify step on that sha.
+Never rerun a `push` run (it may deploy); name it with the exact `gh run rerun` command instead (today's
+behaviour). Any other event is left alone.
+
+The rerun is made by whatever posts the pass (the git hook, `idem run`, `idem attest`, the hub) with the owner's
+GitHub token (`GH_TOKEN`, else `gh auth token`), through `POST /actions/runs/{id}/rerun-failed-jobs`. That call needs
+write access to Actions (a classic token's `repo` scope, or a fine-grained token's `actions: write`). The verify
+action's own `GITHUB_TOKEN` stays read-only and never reruns anything. `pull_request_target` does not change this.
+A rerun runs the same workflow file from the same ref as the first run, so a `pull_request_target` rerun runs the
+base branch's definition, never one from the PR. The run is found by its head sha, which is data a PR author
+controls: it only selects which of the repo's own runs to rerun, and it is checked to be a full hex commit sha before it
+reaches the API. A run found that way is rerun only when it belongs to the verify workflow, has failed, and has one
+of the two events above.
 
 First wait for that workflow's queued and running runs on the sha to finish, polling every 5 seconds for up to 2
 minutes. A run that was still running when the pass was posted has no conclusion yet, and the check for failed runs
@@ -1772,7 +1783,7 @@ say why it is refused. Logins are compared without regard to case, as GitHub doe
 
 A queued or running commit can wait much longer than the poll, so polling would only spend runner minutes on a
 check that fails anyway. Failing at once is the same outcome, sooner. The message says that the check is rerun when
-idem posts a pass: a post of `success` reruns failed `pull_request` runs of the workflow that holds the verify step
+idem posts a pass: a post of `success` reruns failed `pull_request` and `pull_request_target` runs of the workflow that holds the verify step
 (§7.2), exactly as it does today after a late status. A `failure` or `error` post does not rerun anything: the check
 stays red, and a later pass reruns it. Only a `pending` from a trusted login fails the check at once. Another login's
 `pending` is ignored. A trusted pending is the newest trusted status, so it fails the check even when an older pass
