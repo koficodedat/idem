@@ -436,16 +436,18 @@ func (c *Client) OwnerType(ctx context.Context, owner, repo string) (string, err
 	return out.Owner.Type, err
 }
 
-// SelectRerun picks the runs a repair reruns by itself: failed pull_request runs of the workflow that holds the
-// verify step (workflowPath, e.g. ".github/workflows/ci.yml"), and nothing else (design §7.2). A failed push run
-// of that workflow is returned separately: rerunning it may deploy, which stays the owner's call (runs.ts).
+// SelectRerun picks the runs a repair reruns by itself: failed pull_request and pull_request_target runs of the
+// workflow that holds the verify step (workflowPath, e.g. ".github/workflows/ci.yml"), and nothing else (design
+// §7.2). A rerun re-executes the workflow file from the same ref as the first run, so a pull_request_target rerun
+// still runs the base branch's definition, not the PR's. A failed push run of that workflow is returned
+// separately: rerunning it may deploy, which stays the owner's call (runs.ts).
 func SelectRerun(runs []Run, workflowPath string) (rerun, pushOnly []Run) {
 	for _, r := range runs {
 		if r.Conclusion != "failure" || r.Path != workflowPath {
 			continue
 		}
 		switch r.Event {
-		case "pull_request":
+		case "pull_request", "pull_request_target":
 			rerun = append(rerun, r)
 		case "push":
 			pushOnly = append(pushOnly, r)

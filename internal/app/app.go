@@ -648,7 +648,7 @@ const (
 	defaultRepairPoll = 5 * time.Second
 )
 
-// repairCI reruns failed pull_request runs of the workflow holding the verify step, and names failed push
+// repairCI reruns failed pull_request and pull_request_target runs of the workflow holding the verify step, and names failed push
 // runs (rerunning those may deploy). With waiting, it first waits up to two minutes for queued and running runs of
 // that workflow to finish: a run still in progress has no conclusion yet, and would be missed. The git hook does not
 // wait: git is held up until it returns, and only the hub posts a pending that fails a run before the pass.
@@ -739,7 +739,7 @@ func activeRun(runs []github.Run, workflow string) bool {
 }
 
 // VerifyWorkflow is the workflow file of sha's tree that uses the idem verify action (the workflow whose failed
-// pull_request runs a post may rerun); ci.yml when none is found.
+// pull_request and pull_request_target runs a post may rerun); ci.yml when none is found.
 func (a *App) VerifyWorkflow(sha string) string {
 	list, err := a.Repo.Run("ls-tree", "--name-only", "--end-of-options", sha, ".github/workflows/")
 	if err == nil {
